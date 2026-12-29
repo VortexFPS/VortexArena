@@ -669,7 +669,8 @@ public sealed partial class BotBrain
         && Bot.OwnedWeaponSet.Has(blaster);
 
     private BotMovementGrade MovementWeaponGrade =>
-        Cvars.Bool("bot_nofire") || Cvars.Bool("_independent_players") ? default :
+        Cvars.Bool("bot_nofire") || Cvars.Bool("_independent_players")
+            || Locomotor?.AdvancedStage == CourseGenerator.Stage.SpeedCorridor ? default :
         Locomotor is { AdvancedStage: not 0 } || Cvars.Bool("bot_neural_w26_weapons")
             ? BotMovementGrade.Speedrunner : IsTrainingOrBench ? default : Difficulty.Movement;
 
@@ -1358,7 +1359,9 @@ public sealed partial class BotBrain
     // Damage and other players can change angles or invalidate targets after input was emitted.
     internal void BoundNeuralPitchAfterPhysics()
     {
-        if (Locomotor is not { GazeOn: true } loco || Bot.IsDead || Bot.IsObserver) return;
+        if (Locomotor is not { } loco) return;
+        loco.MovementWeapons.AfterPhysics(Bot);
+        if (!loco.GazeOn || Bot.IsDead || Bot.IsObserver) return;
         float pitch = TraversalController.WrapAngle180(Bot.ViewAngles.X);
         float boundedPitch = pitch;
         if (MathF.Abs(pitch) > 22f)
@@ -1374,7 +1377,7 @@ public sealed partial class BotBrain
         if (!IsTrainingOrBench && Api.Services is not null)
         {
             float now = Api.Clock.Time;
-            bool reset = !_spinSeeded
+            bool reset = loco.MovementWeapons.Claimed || !_spinSeeded
                 || now < _spinLastTime
                 || now - _spinLastTime > 0.25f
                 || Bot.LastTeleportTime != _spinLastTeleport
@@ -1472,9 +1475,7 @@ public sealed partial class BotBrain
         // danger scans because the environment supplies the authoritative MoveIntent directly.
         if (IntentOverride is not null)
         {
-            if (loco.AdvancedStage == 0)
-                loco.LiveMovementTuning = loco.WeaponGrade >= BotMovementGrade.Pro
-                    ? BotDifficultyProfile.GetMovementTuning(loco.WeaponGrade) : null;
+            loco.LiveMovementTuning = null;
             ReadWeaponSlotTiming(bot, now, out bool trFireReady, out bool trSwitchPending);
             var ovIntent = new MoveIntent
             {
@@ -1571,7 +1572,7 @@ public sealed partial class BotBrain
                 _jumpTime = float.NegativeInfinity;
                 ovJump = false;
             }
-            else if (loco.LastUnsafeHopCancelled)
+            else if (loco.CancelFinalJump)
             {
                 _jumpTime = float.NegativeInfinity;
                 ovJump = false;
@@ -1774,7 +1775,7 @@ public sealed partial class BotBrain
             finalJump = false;
             finalCrouch = input.ButtonCrouch;
         }
-        else if (loco.LastUnsafeHopCancelled)
+        else if (loco.CancelFinalJump)
         {
             _jumpTime = float.NegativeInfinity;
             finalJump = false;

@@ -39,12 +39,22 @@ public sealed class NeuralLocomotor
 
     /// <summary>
     /// Optional 5-grade live movement profile (Basic .. Speedrunner) injected by <see cref="BotBrain"/> on
-    /// live matches and by the advanced movement stages. Null for earlier training stages.
+    /// live matches. Null during training and benchmarks.
     /// </summary>
     public BotMovementTuning? LiveMovementTuning { get; set; }
 
+    internal void AdoptMovementWeaponView(Vector3 view)
+    {
+        _traversal.LastPitch = view.X;
+        _traversal.LastYaw = view.Y;
+        _traversal.PitchRate = 0;
+    }
+
     /// <summary>True when the safety check vetoed an optional speed hop.</summary>
     public bool LastUnsafeHopCancelled => _traversal.UnsafeHopCancelled;
+
+    // The optional-hop veto runs before the movement controller validates a mandatory launch.
+    internal bool CancelFinalJump => LastUnsafeHopCancelled && !MovementWeapons.Claimed;
 
     /// <summary>True when W22-F3a landing-validated climb-restricted stagnant recovery engaged on the most recent decision.</summary>
     public bool LastClimbRecoveryActive => _traversal.ClimbRecoveryActive;
@@ -479,7 +489,8 @@ public sealed class NeuralLocomotor
                 ref move,
                 ref effectiveJump,
                 features: features,
-                movementTuning: LiveMovementTuning);
+                movementTuning: LiveMovementTuning,
+                weaponPitchLimit: MovementWeapons.PitchLimit);
 
             if (!_traversal.UnsafeHopCancelled
                 && ShouldVetoHighSpeedMovementWeaponHop(
@@ -593,7 +604,8 @@ public sealed class NeuralLocomotor
             ref move,
             ref buttonJump,
             features: features,
-            movementTuning: LiveMovementTuning);
+            movementTuning: LiveMovementTuning,
+            weaponPitchLimit: MovementWeapons.PitchLimit);
         if (!_traversal.UnsafeHopCancelled
             && ShouldVetoHighSpeedMovementWeaponHop(
                 bot, field, features, strafeOn, buttonJump, preserveMaskedMove,

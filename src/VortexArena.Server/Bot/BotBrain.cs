@@ -784,7 +784,7 @@ public sealed partial class BotBrain
                         else
                             repeat.ViewAngles = new(CombatPitch(bot, bot.Enemy, repeat.ViewAngles.X), repeat.ViewAngles.Y, 0f);
                     }
-                    if (Locomotor.LastUnsafeHopCancelled)
+                    if (Locomotor.CancelFinalJump)
                     {
                         _jumpTime = float.NegativeInfinity;
                         repeat.ButtonJump = false;

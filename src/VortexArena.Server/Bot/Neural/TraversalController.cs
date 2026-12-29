@@ -114,7 +114,7 @@ public struct TraversalState
     public Vector3 NearRoutePt0;
     public Vector3 NearRoutePt1;
     public bool HasNearRoutePts;
-    public int SweepTicks;
+    public int SweepTicks, LaunchTicks;
     public bool Carving;
 }
 
@@ -774,7 +774,8 @@ public static class TraversalController
         ref Vector3 moveValues,
         ref bool buttonJump,
         MapFeatures? features = null,
-        BotMovementTuning? movementTuning = null)
+        BotMovementTuning? movementTuning = null,
+        float weaponPitchLimit = 0f)
     {
         using var _prof = Prof.Sample(ProfScopeName);
 
@@ -785,6 +786,8 @@ public static class TraversalController
         state.LastDecisionShadowOnly = shadowEnabled && !applyGaze && !applyStrafe;
         state.UnsafeHopCancelled = false;
         state.SpeedBhopAutoJumped = false;
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        if (!bot.OnGround || xySpeed < 120f) state.LaunchTicks = 0;
 
         // Adopt external perturbations (damage shake, teleporter, pad, knockback) first.
         bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, viewAngles, now);
@@ -801,7 +804,7 @@ public static class TraversalController
             {
                 state.WeaponCameraActive = false;
                 if (applyGaze && state.OwnerMode != TraversalOwnerMode.ExpertCombat)
-                    viewAngles.X = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -22f, 22f);
+                    viewAngles.X = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -22f, MathF.Max(22f, weaponPitchLimit));
                 state.YawRate = 0f;
                 state.PitchRate = 0f;
                 state.StrafeOffset = 0f;
@@ -834,7 +837,6 @@ public static class TraversalController
 
         // Pre-check pro-strafe airborne runway eligibility so smooth human gaze can lead gently into the
         // optimal strafe side (while remaining strictly bounded by 175 deg/s, 2,400 deg/s^2, and +/-45 deg route cone).
-        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
         bool tickStrafeCandidate = (proStrafeEnabled || shadowEnabled)
             && !preserveMaskedMove
             && state.AllowRepeatProjection
@@ -902,7 +904,8 @@ public static class TraversalController
             && state.AllowRepeatProjection && !state.RouteRequiresGapJump && !state.RouteRequiresJumpOrTransit
             && !state.RouteRequiresImminentClimb && !state.WeaponCameraActive && !bot.IsDucked
             && bot.WaterLevel == 0 && bot.LadderEntity == null && !bot.UsingJetpack;
-        bool launch = runner && bot.OnGround && state.LastRunwaySafe && xySpeed < 380;
+        bool launch = runner && bot.OnGround && state.LastRunwaySafe && xySpeed < 355f && state.LaunchTicks < 4;
+        if (launch) state.LaunchTicks++;
         bool sweep = runner && (launch || tickStrafeCandidate && runwaySafe);
         bool carve = false;
         if (runner && xySpeed > 260 && state.RoutePtCount >= 2)
@@ -975,12 +978,13 @@ public static class TraversalController
             pitchError -= Math.Clamp(pitchError, -1.8f, 1.8f);
         }
         float dyaw = AdvanceAxis(yawError, ref yawRate, dt, effMaxYawRate, effMaxYawAccel,
-            sweep || carve ? 26f : strafeLead || state.SmoothAimConstraint ? YawGain : 7f, strafeLead);
+            sweep || carve ? 14f : strafeLead || state.SmoothAimConstraint ? YawGain : 7f, strafeLead);
         float dpitch = AdvanceAxis(pitchError, ref pitchRate, dt, MaxPitchRate, MaxPitchAccel,
             state.PrecisionLaunch || pitchRecovering ? PitchGain : 5f, state.PrecisionLaunch);
 
         float proposedYaw = WrapAngle360(curYaw + dyaw);
-        float proposedPitch = Math.Clamp(curPitch + dpitch, -22f, state.WeaponCameraActive ? 58f : 22f);
+        float proposedPitch = Math.Clamp(curPitch + dpitch, -22f,
+            MathF.Max(weaponPitchLimit, state.WeaponCameraActive ? 58f : 22f));
         if (state.WeaponCameraActive && state.GroundedFloorShot)
             proposedPitch = 90f;
         // External damage / forced view changes already outside the band must slew back
@@ -1356,7 +1360,8 @@ public static class TraversalController
         Vector3 routeDir = state.RouteDirection;
         float routeDotVel = velDir.X * routeDir.X + velDir.Y * routeDir.Y;
         // Penalize lateral drift more heavily as velocity diverges from the route.
-        // The camera keeps its cadence while the keys can countersteer on any tick.
+        // Hold the side for 125 ms on straights. Allow immediate countersteering into a bend.
+        int heldSide = routeDotVel >= 0.96f && state.SideTicks < ProStrafeMinSideTicks ? state.StrafeSide : 0;
         float alignWeight = (enableCornerAirControl && routeDotVel < 0.98f) ? 2f : 0.65f;
 
         float bestScore = float.NegativeInfinity;
@@ -1366,6 +1371,7 @@ public static class TraversalController
 
         for (int k = -FineStrafeHalfSteps; k <= FineStrafeHalfSteps; k++)
         {
+            if (heldSide != 0 && k * heldSide <= 0) continue;
             int idx = k + FineStrafeHalfSteps;
             float cs = FineStrafeCos[idx];
             float sn = FineStrafeSin[idx];
@@ -1402,6 +1408,7 @@ public static class TraversalController
             if (ci == 4 && !enableCornerAirControl) continue;
             int candSide = (ci == 0 || ci == 2) ? 1 : ((ci == 1 || ci == 3) ? -1 : 0);
 
+            if (heldSide != 0 && candSide != heldSide) continue;
             Vector3 candMove = pureCandidates[ci];
             Vector3 next = PlayerPhysics.EvaluateAirAcceleration(vel, in mp, bot.IsDucked, finalView, candMove, dt);
             float nSpd = MathF.Sqrt(next.X * next.X + next.Y * next.Y);
@@ -3263,7 +3270,7 @@ public static class TraversalController
         return new Vector3(v.X * c - v.Y * s, v.X * s + v.Y * c, 0f);
     }
 
-    private static Vector3 ProjectWorldWishToView(Vector3 worldWish, float viewYaw, float maxSpeed)
+    internal static Vector3 ProjectWorldWishToView(Vector3 worldWish, float viewYaw, float maxSpeed)
     {
         QMath.AngleVectors(new Vector3(0f, viewYaw, 0f), out Vector3 vf, out Vector3 vr, out _);
         return new Vector3(QMath.Dot(worldWish, vf), QMath.Dot(worldWish, vr), 0f) * maxSpeed;

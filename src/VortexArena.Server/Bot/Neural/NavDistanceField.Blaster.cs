@@ -28,18 +28,22 @@ public sealed partial class NavDistanceField
                 {
                     if (!Safe(b)) continue;
                     int bx = FlatToCell[b] % field.Width, by = FlatToCell[b] / field.Width;
+                    if (FlatNeighbor(bx - 1, by, b) && FlatNeighbor(bx + 1, by, b)
+                        && FlatNeighbor(bx, by - 1, b) && FlatNeighbor(bx, by + 1, b)) continue;
                     Vector3 landing = Anchor(b);
-                    for (int y = Math.Max(0, by - 6); y <= Math.Min(field.Height - 1, by + 6); y++)
-                    for (int x = Math.Max(0, bx - 6); x <= Math.Min(field.Width - 1, bx + 6); x++)
+                    for (int y = Math.Max(0, by - 3); y <= Math.Min(field.Height - 1, by + 3); y++)
+                    for (int x = Math.Max(0, bx - 3); x <= Math.Min(field.Width - 1, bx + 3); x++)
                     {
                         int cell = y * field.Width + x;
                         int r2 = (x - bx) * (x - bx) + (y - by) * (y - by);
-                        if (r2 is 0 or > 36) continue;
+                        if (r2 is 0 or > 9) continue;
                         for (int a = Start[cell]; a < Start[cell] + Count[cell]; a++)
                         {
                             if (FlatFloorZ[b] - FlatFloorZ[a] is <= 72 or > 380 || !Safe(a)) continue;
                             Vector3 launch = Anchor(a);
                             if (landing.Z - launch.Z is <= 72 or > 380) continue;
+                            float horizDist = new Vector2(landing.X - launch.X, landing.Y - launch.Y).Length();
+                            if (horizDist > 96) continue;
                             Vector3 top = new(launch.X, launch.Y, landing.Z + 2);
                             if (!IsHullSweepClear(trace, field.LethalHurtBoxes, launch, top)
                                 || !IsHullSweepClear(trace, field.LethalHurtBoxes, top, landing)) continue;
@@ -49,11 +53,21 @@ public sealed partial class NavDistanceField
                                 || (floor.DpHitContents & SuperContents.Solid) == 0
                                 || (floor.DpHitQ3SurfaceFlags & Q3SurfaceFlags.Sky) != 0) continue;
                             if (!edges.TryGetValue(b, out var incoming)) edges.Add(b, incoming = new());
-                            incoming.Add((a, 1.35f * Vector3.Distance(launch, landing) + 140f));
+                            incoming.Add((a, 1.35f * (landing.Z - launch.Z) + 3f * horizDist + 140f));
                         }
                     }
                 }
                 return _climbs = edges;
+            }
+
+            bool FlatNeighbor(int x, int y, int b)
+            {
+                if ((uint)x >= field.Width || (uint)y >= field.Height) return false;
+                int cell = y * field.Width + x;
+                for (int i = Start[cell]; i < Start[cell] + Count[cell]; i++)
+                    if (MathF.Abs(SettledFloorZ[i] - SettledFloorZ[b]) <= 18 && field.SpanAt(i).Has(NavContent.Standable))
+                        return true;
+                return false;
             }
 
             bool Safe(int i) => field.SpanAt(i).Has(NavContent.Standable)

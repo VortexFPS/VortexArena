@@ -429,8 +429,8 @@ public sealed partial class TrainingEnv
         public MapCourseSource.HazardRouteCategory RequestedHazardCategory;
         public bool HazardFellBackToOrdinary;
         public float SafetyVerifierPenalty;
-        public float PreviousSpeed, SpeedYaw, SpeedYawStep, SpeedYawAccel, SpeedJerk;
-        public bool RewardedLanding;
+        public float PreviousSpeed;
+        public bool RewardedLaunch, RewardedLanding;
         public int RewardedPulls;
         public SafetyVerificationResult LastSafetyVerification;
         public byte LastTrainSupFlags;
@@ -836,7 +836,6 @@ public sealed partial class TrainingEnv
         Cvars.Set("skill", "10");
         Cvars.Set("g_balance_selfdamagepercent", "0.65");
         Cvars.Set("bot_nofire", "0");
-        if (Stage == CourseGenerator.Stage.SpeedCorridor) Cvars.Set("bot_neural_corridor_frame", "1");
         bool combatEnabledStage = _cfg.Stage is CourseGenerator.Stage.CombatTraversal
             or CourseGenerator.Stage.RealCtf or CourseGenerator.Stage.FastCaptureAndCamera;
         Cvars.Set("bot_ignore_bots", combatEnabledStage ? "0" : "1");
@@ -883,7 +882,7 @@ public sealed partial class TrainingEnv
         foreach (KeyValuePair<string, string> kv in ExtraCvars)
             Cvars.Set(kv.Key, kv.Value);
 
-        if (TimedCapture)
+        if (TimedCapture || AdvancedMovement)
         {
             Cvars.Set("bot_neural_traversal_gaze", "1");
             Cvars.Set("bot_neural_pro_strafe", "1");
@@ -1595,7 +1594,7 @@ public sealed partial class TrainingEnv
 
         if (a.EpisodeSpeedDrill || AdvancedMovement)
         {
-            a.WeaponPermit = AdvancedMovement;
+            a.WeaponPermit = AdvancedMovement && Stage != CourseGenerator.Stage.SpeedCorridor;
             a.PermitFlipStep = -1;
             a.AimConstraint = false;
             a.AimTarget = Vector3.Zero;
@@ -1839,10 +1838,9 @@ public sealed partial class TrainingEnv
 
         if (ClimbRoutes && a.WeaponPermit && !a.Distance.AllowsBlasterClimb)
             a.Distance = NavDistanceField.Build(_field, a.Target, allowBlasterClimb: true);
+        a.Loco.AdvancedStage = AdvancedMovement ? Stage : default;
         if (AdvancedMovement)
         {
-            a.Loco.AdvancedStage = Stage;
-            a.Loco.LiveMovementTuning = BotDifficultyProfile.GetMovementTuning(BotMovementGrade.Speedrunner);
             Player p = a.Player;
             p.Health = 100;
             p.SetResource(ResourceType.Armor, Stage == CourseGenerator.Stage.SpeedCorridor ? 0 : 50);
@@ -1869,8 +1867,7 @@ public sealed partial class TrainingEnv
                 p.Velocity = new(500, 0, 0);
             p.ViewAngles = p.Angles = Vector3.Zero;
             a.PreviousSpeed = p.Velocity.X;
-            a.SpeedYaw = a.SpeedYawStep = a.SpeedYawAccel = a.SpeedJerk = 0;
-            a.RewardedLanding = false;
+            a.RewardedLaunch = a.RewardedLanding = false;
             a.RewardedPulls = 0;
         }
         a.Brain.Aim.ViewAngles = a.Player.ViewAngles;
@@ -2332,19 +2329,7 @@ public sealed partial class TrainingEnv
                 Agent a = _agents[i];
                 if (a.Done) continue;
                 if (AdvancedMovement)
-                {
                     a.Brain.BoundNeuralPitchAfterPhysics();
-                    if (Stage == CourseGenerator.Stage.SpeedCorridor)
-                    {
-                        float yaw = a.Player.ViewAngles.Y;
-                        float step = TraversalController.WrapAngle180(yaw - a.SpeedYaw);
-                        float accel = step - a.SpeedYawStep;
-                        a.SpeedJerk += MathF.Abs(accel - a.SpeedYawAccel);
-                        a.SpeedYaw = yaw;
-                        a.SpeedYawStep = step;
-                        a.SpeedYawAccel = accel;
-                    }
-                }
                 if (a.Player.OnGround)
                     a.LastGroundedZ = a.Player.Origin.Z;
                 if (a.TickOriginCount < a.TickOrigins.Length)
@@ -2835,12 +2820,21 @@ public sealed partial class TrainingEnv
         return scale * stageExcess * dtScale;
     }
 
+    internal static float SpeedCorridorGain(float speed) => Math.Clamp((speed - 420f) / (880f - 420f), 0f, 1f);
+
     private float AdvancedMovementReward(Agent a, float progress, float newProgress)
     {
         Player p = a.Player;
         ref var shots = ref a.Loco.MovementWeapons;
         if (Stage is CourseGenerator.Stage.BlasterHighClimb or CourseGenerator.Stage.DevastatorVoidSave)
         {
+            if (!a.RewardedLaunch && !p.IsDead && (Stage == CourseGenerator.Stage.BlasterHighClimb
+                ? shots.Launches > 0 && p.Velocity.Z > 400
+                : shots.Detonations > 0 && p.Velocity.Z > 100))
+            {
+                a.RewardedLaunch = true;
+                return 3f;
+            }
             if (a.RewardedLanding || !p.OnGround || p.IsDead || shots.Launches == 0
                 || MathF.Abs(p.Origin.Z - a.Target.Z) > 8
                 || Stage == CourseGenerator.Stage.DevastatorVoidSave && shots.Detonations == 0)
@@ -2852,9 +2846,8 @@ public sealed partial class TrainingEnv
         // Only pay for new distance. Oscillation, firing into walls and repeatedly
         // crossing the same stretch of runway cannot farm a speed bonus.
         float speed = new Vector2(p.Velocity.X, p.Velocity.Y).Length();
-        float threshold = Stage == CourseGenerator.Stage.SpeedCorridor ? 600 : 750;
-        float band = Stage == CourseGenerator.Stage.SpeedCorridor ? 280 : 400;
-        float gain = Math.Clamp((speed - threshold) / band, 0, 1);
+        float gain = Stage == CourseGenerator.Stage.SpeedCorridor
+            ? SpeedCorridorGain(speed) : Math.Clamp((speed - 750f) / 400f, 0, 1);
         float bonus = Math.Clamp(MathF.Min(progress, newProgress), 0, 24 * _cfg.TicksPerStep) * gain * 0.006f;
         if (Stage == CourseGenerator.Stage.CrylinkSpeedPull && shots.Pulls > a.RewardedPulls
             && speed > 750 && progress > 0)
@@ -2865,8 +2858,7 @@ public sealed partial class TrainingEnv
         if (a.PreviousSpeed > speed + 96 || speed < 8 && a.Loco.LastAction.MoveForward > 0)
             bonus -= 0.3f;
         a.PreviousSpeed = speed;
-        bonus -= 0.004f * a.Loco.TraversalDecisionMeanYawAccelNorm + 0.002f * a.SpeedJerk;
-        a.SpeedJerk = 0;
+        bonus -= 0.004f * a.Loco.TraversalDecisionMeanYawAccelNorm;
         return bonus;
     }
 

@@ -632,7 +632,19 @@ public sealed partial class TrainingEnv
             return;
         }
 
-        if (a.WeaponPermit)
+        if (Stage == CourseGenerator.Stage.SpeedCorridor)
+        {
+            // Strip even the spawn loadout, including the default Blaster.
+            for (int i = 0; i < NeuralObservation.MovementWeapons.Length; i++)
+            {
+                if (NeuralObservation.MovementWeaponAt(i) is not { } weapon) continue;
+                p.OwnedWeaponSet.Remove(weapon);
+                if (weapon.AmmoType != ResourceType.None) p.SetResource(weapon.AmmoType, 0);
+                if (p.ActiveWeaponId == weapon.RegistryId) p.ActiveWeaponId = -1;
+                if (p.SwitchWeaponId == weapon.RegistryId) p.SwitchWeaponId = -1;
+            }
+        }
+        else if (a.WeaponPermit)
             GrantMovementWeapons(p);
     }
 

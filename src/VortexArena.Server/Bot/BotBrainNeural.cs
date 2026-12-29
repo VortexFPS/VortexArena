@@ -1185,26 +1185,140 @@ public sealed partial class BotBrain
 
     private Vector3 _combatAimTarget;
     private float _combatYawRate, _combatPitchRate;
+    private Entity? _combatTrackedEnemy;
+    private float _combatTargetAcquiredTime;
+    private bool _combatLosClear;
 
-    // Keep expert target selection and the final-view fire gate. Apply the turn across
-    // all simulation ticks instead of snapping to each new enemy on a decision tick.
-    private Vector3 AdvanceLiveCombatView(Vector3 view, float dt)
+    // Zero-allocation 2-second unwrapped-yaw spin guard for live neural play: lets bots flick fast
+    // (<=180 deg) and track strafing targets cleanly at Grade 5 Aimbot / Speedrunner rates while
+    // smoothly preventing robotic >=360 deg tornado spins inside any 2.0-second window.
+    private bool _spinSeeded;
+    private float _spinLastTime;
+    private float _spinLastYaw;
+    private float _spinLastTeleport;
+    private int _spinLastPads;
+    private Vector3 _spinLastOrigin;
+    private float _spinUnwrapped;
+    private float _spinBucketAnchor;
+    private float _spinB0Min, _spinB0Max;
+    private float _spinB1Min, _spinB1Max;
+    private float _spinB2Min, _spinB2Max;
+
+    /// <summary>
+    /// Compute the live fire solution (aim direction, fire cone, lobbed flag) for <paramref name="enemy"/>
+    /// using the active 5-grade <see cref="BotWeaponTuning"/>. Shared by both 16 Hz think ticks and 64 Hz
+    /// combat repeat ticks so Grade 4–5 bots never chase stale 16 Hz lead vectors.
+    /// </summary>
+    private void ComputeLiveCombatFireSolution(
+        Player bot, Entity enemy, in BotWeaponTuning wt,
+        out Vector3 fireDir, out float maxDev, out bool lobbed, out Vector3 aimPoint)
     {
+        Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+            ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
+            : enemy.Origin + enemy.ViewOfs;
+
+        // Grade 4–5 splash-at-feet: when holding an explosive splash weapon (Devastator/Mortar) against a
+        // grounded opponent at close-to-mid range, aim at their feet so near-misses still deal splash damage.
+        aimPoint = enemyCenter;
+        if (wt.SplashAtFeet && ChosenWeapon is { } cw && (cw.SpawnFlags & WeaponFlags.TypeSplash) != 0
+            && (enemy.Flags & EntFlags.OnGround) != 0)
+        {
+            float distSq = Vector3.DistanceSquared(enemy.Origin, bot.Origin);
+            if (distSq <= 750f * 750f && distSq >= 110f * 110f)
+                aimPoint = new Vector3(enemyCenter.X, enemyCenter.Y, enemy.Origin.Z - 18f);
+        }
+
+        Aim.UpdateShotVectors(bot.Origin);
+        float shotSpeed = CurrentShotSpeed();
+        Vector3 lead = Aim.IterativeShotLead(aimPoint, enemy.Velocity, shotSpeed, wt.LeadFactor, wt.IterativeLead);
+        fireDir = lead - Aim.ShotOrigin;
+        lobbed = shotSpeed > 0f && CurrentWeaponIsLobbed();
+        if (lobbed)
+            fireDir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity());
+
+        maxDev = Aim.MaxFireDeviation(lead, Skill, ChosenWeapon?.BotAimAccurate() ?? true);
+    }
+
+    // Skill-scaled 64 Hz live combat aiming & trigger update (fixes the 175 deg/s Unhuman regression).
+    private Vector3 AdvanceLiveCombatView(Vector3 view, float dt, float now, Entity? enemy, bool updateFireButtons, ref MovementInput repeat)
+    {
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        if (enemy is { IsFreed: false, DeadState: DeadFlag.No })
+        {
+            if (!ReferenceEquals(_combatTrackedEnemy, enemy))
+            {
+                _combatTrackedEnemy = enemy;
+                _combatTargetAcquiredTime = now;
+            }
+
+            Aim.ViewAngles = view;
+            ComputeLiveCombatFireSolution(Bot, enemy, in wt, out Vector3 fireDir, out float maxDev, out bool lobbed, out Vector3 aimPoint);
+            Aim.AdvanceCombatTrack(
+                fireDir, Bot.Origin, in wt, Skill, dt, now, maxDev,
+                ref _combatYawRate, ref _combatPitchRate, _combatTargetAcquiredTime, enemy);
+
+            if (updateFireButtons)
+            {
+                bool fireAllowed = !Cvars.Bool("bot_nofire") && !Cvars.Bool("_independent_players");
+                ReadWeaponSlotTiming(Bot, now, out _, out bool switchPending);
+                if (fireAllowed && !switchPending && (_combatLosClear || lobbed || LineOfFireClear(aimPoint, enemy)))
+                {
+                    bool want1 = Aim.ShouldFire(now);
+                    bool want2 = false;
+                    if (want1 && ChosenWeapon is { } w)
+                    {
+                        _botAimState.Random01 = (float)_rng.NextDouble();
+                        _botAimState.Actor = Bot;
+                        if (w.BotWantsSecondary((enemy.Origin - Bot.Origin).Length(), Skill, ref _botAimState))
+                        {
+                            want1 = false;
+                            want2 = true;
+                        }
+                    }
+                    if (ChosenWeapon is { } dw
+                        && dw.BotWantsDetonate(Bot, new WeaponSlot(0), Skill, Players(), ShouldAttackDelegate))
+                    {
+                        want1 = false;
+                        want2 = true;
+                    }
+                    if (ChosenWeapon is { } fw && fw.BotForbidsFire((enemy.Origin - Bot.Origin).Length(), Skill))
+                    {
+                        want1 = false;
+                        want2 = false;
+                    }
+                    repeat.ButtonAttack1 = want1;
+                    repeat.ButtonAttack2 = want2;
+                    if (want1 || want2)
+                    {
+                        _lastAttackTime = now;
+                        LastFiredWeapon = ActualEquippedWeapon(Bot) ?? ChosenWeapon;
+                    }
+                }
+                else
+                {
+                    repeat.ButtonAttack1 = false;
+                    repeat.ButtonAttack2 = false;
+                }
+            }
+            return Aim.ViewAngles;
+        }
+
         float yaw = TraversalController.WrapAngle180(_combatAimTarget.Y - view.Y);
         float pitch = TraversalController.WrapAngle180(view.X);
         float target = CombatPitch(Bot, Bot.Enemy, _combatAimTarget.X);
         view.Y = TraversalController.WrapAngle360(view.Y + TraversalController.AdvanceAxis(
-            yaw, ref _combatYawRate, dt, TraversalController.MaxYawRate, TraversalController.MaxYawAccel, TraversalController.YawGain));
+            yaw, ref _combatYawRate, dt, wt.MaxYawRateDegPerSec, wt.MaxYawAccelDegPerSec2, wt.TrackingGain, precision: true));
         view.X = CombatPitch(Bot, Bot.Enemy, pitch + TraversalController.AdvanceAxis(
-            target - pitch, ref _combatPitchRate, dt, TraversalController.MaxPitchRate, TraversalController.MaxPitchAccel, TraversalController.PitchGain));
+            target - pitch, ref _combatPitchRate, dt, wt.MaxPitchRateDegPerSec, wt.MaxPitchAccelDegPerSec2, wt.TrackingGain, precision: true));
         return view;
     }
 
-    private static float CombatPitch(Player bot, Entity? enemy, float pitch)
+    private float CombatPitch(Player bot, Entity? enemy, float pitch)
     {
         Vector3 offset = enemy is { IsFreed: false, DeadState: DeadFlag.No }
             ? enemy.Origin - bot.Origin : Vector3.Zero;
-        return BotAim.TrackingPitch(pitch, offset.Z, new Vector2(offset.X, offset.Y).Length());
+        float maxPitch = Difficulty.WeaponTuning.MaxCombatPitchDeg;
+        return BotAim.TrackingPitch(pitch, offset.Z, new Vector2(offset.X, offset.Y).Length(), maxPitch);
     }
 
     // Damage and other players can change angles or invalidate targets after input was emitted.
@@ -1212,13 +1326,77 @@ public sealed partial class BotBrain
     {
         if (Locomotor is not { GazeOn: true } loco || Bot.IsDead || Bot.IsObserver) return;
         float pitch = TraversalController.WrapAngle180(Bot.ViewAngles.X);
-        if (MathF.Abs(pitch) <= 22f) return;
-        float bounded = LastControlMode == NeuralControlMode.CombatTracking
-            ? CombatPitch(Bot, Bot.Enemy, pitch)
-            : Math.Clamp(pitch, -22f, loco.Traversal.WeaponCameraActive ? 58f : 22f);
-        if (pitch != bounded)
+        float boundedPitch = pitch;
+        if (MathF.Abs(pitch) > 22f)
         {
-            Vector3 view = new(bounded, Bot.ViewAngles.Y, 0f);
+            boundedPitch = LastControlMode == NeuralControlMode.CombatTracking
+                ? CombatPitch(Bot, Bot.Enemy, pitch)
+                : Math.Clamp(pitch, -22f, loco.Traversal.WeaponCameraActive ? 58f : 22f);
+        }
+
+        float yaw = TraversalController.WrapAngle360(Bot.ViewAngles.Y);
+        float boundedYaw = yaw;
+        if (IntentOverride is null && ScenarioDestinationProvider is null && Api.Services is not null)
+        {
+            float now = Api.Clock.Time;
+            bool reset = !_spinSeeded
+                || now < _spinLastTime
+                || now - _spinLastTime > 0.25f
+                || Bot.LastTeleportTime != _spinLastTeleport
+                || Bot.JumpPadCount > _spinLastPads
+                || Vector3.DistanceSquared(Bot.Origin, _spinLastOrigin) > 256f * 256f;
+            if (reset)
+            {
+                _spinSeeded = true;
+                _spinUnwrapped = 0f;
+                _spinBucketAnchor = now;
+                _spinB0Min = _spinB0Max = 0f;
+                _spinB1Min = _spinB1Max = 0f;
+                _spinB2Min = _spinB2Max = 0f;
+            }
+            else
+            {
+                // Three 1.05s buckets always cover at least [now - 2.10s, now] with zero allocations.
+                if (now - _spinBucketAnchor >= 1.05f)
+                {
+                    _spinB2Min = _spinB1Min; _spinB2Max = _spinB1Max;
+                    _spinB1Min = _spinB0Min; _spinB1Max = _spinB0Max;
+                    _spinB0Min = _spinUnwrapped; _spinB0Max = _spinUnwrapped;
+                    _spinBucketAnchor = now;
+                }
+                float winMin = MathF.Min(_spinB0Min, MathF.Min(_spinB1Min, _spinB2Min));
+                float winMax = MathF.Max(_spinB0Max, MathF.Max(_spinB1Max, _spinB2Max));
+                float dyaw = TraversalController.WrapAngle180(yaw - _spinLastYaw);
+                float cand = _spinUnwrapped + dyaw;
+                const float MaxSpanDeg = 345f;
+                if (cand - winMin > MaxSpanDeg)
+                {
+                    float clamped = MathF.Max(0f, winMin + MaxSpanDeg - _spinUnwrapped);
+                    dyaw = MathF.Min(dyaw, clamped);
+                    boundedYaw = TraversalController.WrapAngle360(_spinLastYaw + dyaw);
+                    _combatYawRate = MathF.Min(_combatYawRate, 0f);
+                }
+                else if (winMax - cand > MaxSpanDeg)
+                {
+                    float clamped = MathF.Min(0f, winMax - MaxSpanDeg - _spinUnwrapped);
+                    dyaw = MathF.Max(dyaw, clamped);
+                    boundedYaw = TraversalController.WrapAngle360(_spinLastYaw + dyaw);
+                    _combatYawRate = MathF.Max(_combatYawRate, 0f);
+                }
+                _spinUnwrapped += dyaw;
+                if (_spinUnwrapped < _spinB0Min) _spinB0Min = _spinUnwrapped;
+                if (_spinUnwrapped > _spinB0Max) _spinB0Max = _spinUnwrapped;
+            }
+            _spinLastTime = now;
+            _spinLastYaw = boundedYaw;
+            _spinLastTeleport = Bot.LastTeleportTime;
+            _spinLastPads = Bot.JumpPadCount;
+            _spinLastOrigin = Bot.Origin;
+        }
+
+        if (pitch != boundedPitch || yaw != boundedYaw)
+        {
+            Vector3 view = new(boundedPitch, boundedYaw, 0f);
             Bot.Angles = Bot.ViewAngles = Aim.ViewAngles = view;
             var next = LastInput;
             next.ViewAngles = view;
@@ -1393,23 +1571,30 @@ public sealed partial class BotBrain
 
         if (combatTracking)
         {
-            // Expert owns view angles and combat weapon; turn ONE skill step toward RequiredAimAngles.
-            Aim.TurnTowardDesired(intent.RequiredAimAngles, Skill, hasEnemy: true);
-            if (loco.LiveGaze)
+            _combatLosClear = losClear;
+            if (loco.LiveGaze && enemy is { IsFreed: false, DeadState: DeadFlag.No } && ScenarioDestinationProvider is null)
             {
                 if (LastControlMode != NeuralControlMode.CombatTracking)
                     _combatYawRate = _combatPitchRate = 0f;
+                MovementInput dummy = default;
+                Aim.ViewAngles = AdvanceLiveCombatView(preTurnView, dt, now, enemy, updateFireButtons: false, ref dummy);
                 _combatAimTarget = Aim.ViewAngles;
-                Aim.ViewAngles = AdvanceLiveCombatView(preTurnView, dt);
             }
-            else if (loco.GazeOn)
-                Aim.ViewAngles.X = CombatPitch(bot, enemy, Aim.ViewAngles.X);
+            else
+            {
+                // Scenario / non-LiveGaze path: preserve exact single-step expert BotAim turn.
+                Aim.TurnTowardDesired(intent.RequiredAimAngles, Skill, hasEnemy: true);
+                if (loco.GazeOn)
+                    Aim.ViewAngles.X = CombatPitch(bot, enemy, Aim.ViewAngles.X);
+            }
             finalViewOverride = Aim.ViewAngles;
             intent.WeaponMovementAllowed = false;
             LastControlMode = settled ? NeuralControlMode.SettledHold : NeuralControlMode.CombatTracking;
         }
         else if (settled)
         {
+            _combatTrackedEnemy = null;
+            _combatLosClear = false;
             // Settled hold: hold current view steady, deny movement weapons.
             finalViewOverride = Aim.ViewAngles;
             intent.WeaponMovementAllowed = false;
@@ -1417,10 +1602,17 @@ public sealed partial class BotBrain
         }
         else
         {
+            _combatTrackedEnemy = null;
+            _combatLosClear = false;
             LastControlMode = NeuralControlMode.FreeTraversal;
         }
 
         // ---- 4. run the policy (ToMoveValues projects into finalViewOverride when expert/guard owns view) ----
+        // Live matches use the 5-grade Movement profile (Basic .. Speedrunner); training/scenario harnesses leave
+        // LiveMovementTuning null so Wave 14-25 eval contracts stay 100% bit-exact.
+        loco.LiveMovementTuning = (ScenarioDestinationProvider is null && IntentOverride is null)
+            ? Difficulty.MovementTuning
+            : null;
         MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
             preTurnView, now, thinkDt, Nav.MaxSpeed, traceFan: Cvars.Bool("bot_neural_tracefan"),
             finalViewOverride: finalViewOverride, tickDt: dt,
@@ -1441,7 +1633,8 @@ public sealed partial class BotBrain
         bool wantAttack = false, wantAttack2 = false;
         if (enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy && ShouldAttack(bot, liveEnemy))
         {
-            Aim.ArmFireTimer(fireDir, bot.Origin, Skill, now, maxDev);
+            if (!(loco.LiveGaze && combatTracking && ScenarioDestinationProvider is null))
+                Aim.ArmFireTimer(fireDir, bot.Origin, Skill, now, maxDev);
             ReadWeaponSlotTiming(bot, now, out _, out bool combatSwitchPending);
 
             // Suppress firing while dropping an outgoing weapon during a combat handoff (Wave 7 F6 / C4).
@@ -1534,6 +1727,15 @@ public sealed partial class BotBrain
             finalJump = false;
             finalCrouch = input.ButtonCrouch;
         }
+        else if (loco.LiveMovementTuning.HasValue)
+        {
+            finalJump = input.ButtonJump;
+            if (input.ButtonJump)
+                _jumpTime = now;
+            else
+                _jumpTime = float.NegativeInfinity;
+            finalCrouch = input.ButtonCrouch;
+        }
         else
         {
             finalJump = input.ButtonJump || jumpHeld;
@@ -1592,7 +1794,7 @@ public sealed partial class BotBrain
 
         if (now >= _chooseWeaponTime && (combatWeaponClaim || now >= _neuralWeaponCommitUntil))
         {
-            _chooseWeaponTime = now + ChooseWeaponIntervalLive;
+            _chooseWeaponTime = now + Difficulty.WeaponTuning.ChooseWeaponIntervalSec;
             ChooseWeapon(bot.Enemy);
         }
 
@@ -1641,22 +1843,13 @@ public sealed partial class BotBrain
 
         if (enemy is not null)
         {
-            Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
-                ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
-                : enemy.Origin + enemy.ViewOfs;
+            BotWeaponTuning wt = Difficulty.WeaponTuning;
+            ComputeLiveCombatFireSolution(bot, enemy, in wt, out fireDir, out maxDev, out bool lobbed, out Vector3 aimPoint);
 
-            float shotSpeed = CurrentShotSpeed();
-            Vector3 lead = Aim.ShotLead(enemyCenter, enemy.Velocity, shotSpeed);
-            fireDir = lead - Aim.ShotOrigin;
-            bool lobbed = shotSpeed > 0f && CurrentWeaponIsLobbed();
-            if (lobbed)
-                fireDir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity());
-
-            maxDev = Aim.MaxFireDeviation(lead, Skill, ChosenWeapon?.BotAimAccurate() ?? true);
             // Execute ComputeDesiredAngles ONCE per think (Wave 7 F4).
             intent.RequiredAimAngles = Aim.ComputeDesiredAngles(fireDir, Skill, now, hasEnemy: true);
             intent.AimRequired = true;
-            losClear = lobbed || LineOfFireClear(enemyCenter, enemy);
+            losClear = lobbed || LineOfFireClear(aimPoint, enemy);
             intent.AimWeight = losClear ? 1f : 0.35f;
 
             if (expertAimOwnership)
@@ -1686,7 +1879,8 @@ public sealed partial class BotBrain
                 IdleReload(bot, now);
         }
 
-        if (Vitality(bot) <= WeaponMovementMinHealth)
+        if (Vitality(bot) <= WeaponMovementMinHealth
+            || (ScenarioDestinationProvider is null && Difficulty.Movement <= BotMovementGrade.Casual))
             intent.WeaponMovementAllowed = false;
 
         // ---- 3. the destination (live tactician, expert route plan, or scenario provider) ----
@@ -2014,9 +2208,12 @@ public sealed partial class BotBrain
 
     private float ResolveUrgency(Entity? enemy)
     {
+        if (GameType is Ctf ctf && ctf.CarriedBy(Bot) is not null) return 1f;
         if (Nav.GoalEntity is Player) return 1f;
+        if (Nav.FinalGoal is Vector3 fg && Vector3.DistanceSquared(Bot.Origin, fg) > 256f * 256f)
+            return enemy is not null ? 0.90f : 0.85f;
         if (enemy is not null) return 0.75f;
-        if (Nav.RouteLength > 6) return 0.6f;
-        return 0.45f;
+        if (Nav.RouteLength > 6) return 0.75f;
+        return 0.65f;
     }
 }

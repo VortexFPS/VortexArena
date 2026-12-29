@@ -105,6 +105,15 @@ public struct TraversalState
     public bool ImmediateEdgesOrdinaryWalkOrRamp;
     public bool RouteRequiresImminentClimb;
     public Vector3 ImminentClimbDir;
+
+    // 5-grade Movement skill state (zero heap allocations).
+    public int GroundedBhopTicks;
+    public int BasicJumpGateCounter;
+    public float BasicJumpCooldownUntil;
+    public bool SpeedBhopAutoJumped;
+    public Vector3 NearRoutePt0;
+    public Vector3 NearRoutePt1;
+    public bool HasNearRoutePts;
 }
 
 /// <summary>
@@ -164,6 +173,23 @@ public static class TraversalController
         {
             float a = (k * ProStrafeStepDeg) * Deg2Rad;
             arr[k + ProStrafeHalfSteps] = cos ? MathF.Cos(a) : MathF.Sin(a);
+        }
+        return arr;
+    }
+
+    // Precomputed fine 4-degree unit rotations (-80..+80 deg) for Pro/Speedrunner air-accel optimizer (0 allocs).
+    private const int FineStrafeHalfSteps = 20;
+    private const float FineStrafeStepDeg = 4f;
+    private static readonly float[] FineStrafeCos = BuildFineStrafeTable(cos: true);
+    private static readonly float[] FineStrafeSin = BuildFineStrafeTable(cos: false);
+
+    private static float[] BuildFineStrafeTable(bool cos)
+    {
+        var arr = new float[FineStrafeHalfSteps * 2 + 1];
+        for (int k = -FineStrafeHalfSteps; k <= FineStrafeHalfSteps; k++)
+        {
+            float a = (k * FineStrafeStepDeg) * Deg2Rad;
+            arr[k + FineStrafeHalfSteps] = cos ? MathF.Cos(a) : MathF.Sin(a);
         }
         return arr;
     }
@@ -261,7 +287,8 @@ public static class TraversalController
         bool recenterActive,
         bool excludeProStrafe,
         MapFeatures? features = null,
-        float jumpArcScore = 1f, float forwardClearance = 0f, float continueScore = 0f)
+        float jumpArcScore = 1f, float forwardClearance = 0f, float continueScore = 0f,
+        BotMovementTuning? movementTuning = null)
     {
         using var _prof = Prof.Sample(ProfScopeName);
 
@@ -559,19 +586,28 @@ public static class TraversalController
         state.AllowRepeatProjection = !earlyBrakeActive && !recenterActive && state.CachedMoveMagnitude > 1e-4f;
 
         // Evaluate F4 / W18-C safe pro-strafe eligibility at decision boundary (re-checked dynamically every tick).
+        bool moveTuningActive = movementTuning.HasValue;
+        bool passiveWeapon = newMode == TraversalOwnerMode.MovementWeapon && !state.WeaponCameraActive
+            && !state.ValidatedWeaponGapActive
+            && (moveTuningActive || (!action.Attack1 && !action.Attack2));
+        bool allowCombatBhop = moveTuningActive && movementTuning!.Value.EnableProStrafe && newMode == TraversalOwnerMode.ExpertCombat;
+        bool strafeOwnerOk = newMode == TraversalOwnerMode.OrdinaryTraversal
+            || allowCombatBhop
+            || (moveTuningActive && passiveWeapon);
+
         state.ProStrafeDecisionEligible = !excludeProStrafe
             && !impulseVeto
-            && newMode == TraversalOwnerMode.OrdinaryTraversal
+            && strafeOwnerOk
             && !action.Crouch
             && !bot.IsDucked
             && state.CachedMoveMagnitude > 0.1f
-            && EvaluateProStrafeDecisionSafety(ref state, bot, in intent, field, worldWish, routeDir, action.Jump);
+            && (moveTuningActive
+                ? EvaluateLiveGradedMovementSafety(ref state, bot, in intent, field, worldWish, routeDir, movementTuning!.Value)
+                : EvaluateProStrafeDecisionSafety(ref state, bot, in intent, field, worldWish, routeDir, action.Jump));
 
         // A verified arc and clearance allow gentle bends while retaining the full
         // velocity, hull, landing and braking checks. Never accelerate into a stop.
-        bool passiveWeapon = newMode == TraversalOwnerMode.MovementWeapon && !state.WeaponCameraActive
-            && !state.ValidatedWeaponGapActive && !action.Attack1 && !action.Attack2;
-        if (!intent.PrecisionLaunch && !excludeProStrafe && !impulseVeto
+        if (!moveTuningActive && !intent.PrecisionLaunch && !excludeProStrafe && !impulseVeto
             && (newMode == TraversalOwnerMode.OrdinaryTraversal || passiveWeapon)
             && !action.Crouch && !bot.IsDucked && forwardSpeed > 260f
             && forwardSpeed >= (intent.CarryingFlag ? 0.85f : 0.90f) * xySpeed
@@ -711,19 +747,29 @@ public static class TraversalController
         ref Vector3 viewAngles,
         ref Vector3 moveValues,
         ref bool buttonJump,
-        MapFeatures? features = null)
+        MapFeatures? features = null,
+        BotMovementTuning? movementTuning = null)
     {
         using var _prof = Prof.Sample(ProfScopeName);
 
+        bool hasMoveTuning = movementTuning.HasValue;
+        BotMovementTuning mt = movementTuning ?? default;
         bool applyGaze = gazeEnabled;
         bool applyStrafe = proStrafeEnabled && !preserveMaskedMove;
         state.LastDecisionShadowOnly = shadowEnabled && !applyGaze && !applyStrafe;
         state.UnsafeHopCancelled = false;
+        state.SpeedBhopAutoJumped = false;
 
         // Adopt external perturbations (damage shake, teleporter, pad, knockback) first.
         bool discontinuity = AdoptExternalViewAndDiscontinuities(ref state, bot, viewAngles, now);
         bool impulseVeto = IsImpulseVetoActive(ref state, bot, now);
-        if (discontinuity || state.OwnerMode is TraversalOwnerMode.ExpertCombat or TraversalOwnerMode.Inactive)
+        bool combatMovementOnly = !discontinuity
+            && hasMoveTuning
+            && state.OwnerMode == TraversalOwnerMode.ExpertCombat
+            && !preserveMaskedMove
+            && state.AllowRepeatProjection;
+        if (discontinuity || state.OwnerMode == TraversalOwnerMode.Inactive
+            || (state.OwnerMode == TraversalOwnerMode.ExpertCombat && !combatMovementOnly))
         {
             if (discontinuity)
             {
@@ -744,6 +790,12 @@ public static class TraversalController
             state.LastPitch = state.ShadowProposedPitch;
             state.HasView = true;
             return;
+        }
+        if (combatMovementOnly)
+        {
+            // During active combat on live graded bots, never override ExpertCombat's camera — only run
+            // safe graded bunnyhopping and air-strafe movement projected onto the combat view!
+            applyGaze = false;
         }
 
         if (state.WeaponCameraActive && (Vector3.Dot(state.RouteDirection, bot.Velocity) < 24f
@@ -774,14 +826,24 @@ public static class TraversalController
             && state.CachedMoveMagnitude > 0.1f
             && xySpeed > 180f;
 
+        float lateralMargin = hasMoveTuning ? mt.CorridorLateralMarginQu : ProStrafeLateralMarginQu;
+        float minClearance = hasMoveTuning ? mt.MinCorridorClearanceQu : ProStrafeMinClearanceQu;
+
         bool runwaySafe = false;
+        bool passiveWeaponTick = hasMoveTuning && state.OwnerMode == TraversalOwnerMode.MovementWeapon
+            && !state.WeaponCameraActive && !state.ValidatedWeaponGapActive;
+        bool bhopOwnerOk = state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+            || combatMovementOnly || passiveWeaponTick;
         if (tickStrafeCandidate)
         {
-            runwaySafe = IsRunwayAndLandingEnvelopeSafe(
-                bot, field, in state, xySpeed, assumeJumpIfGrounded: false);
+            runwaySafe = hasMoveTuning
+                ? IsLiveGradedRunwaySafe(bot, field, in state, xySpeed, mt)
+                : IsRunwayAndLandingEnvelopeSafe(
+                    bot, field, in state, xySpeed, assumeJumpIfGrounded: false,
+                    lateralMarginQu: lateralMargin, minClearanceQu: minClearance);
             state.LastRunwaySafe = runwaySafe;
         }
-        else if (state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+        else if (bhopOwnerOk
                  && state.ProStrafeDecisionEligible
                  && bot.OnGround
                  && !impulseVeto
@@ -789,17 +851,24 @@ public static class TraversalController
         {
             // Keep LastRunwaySafe current on grounded ticks (fixing the grounded ballistic airtime gap
             // when a hop is imminent) so reward shaping and launch checks never read stale state.
-            state.LastRunwaySafe = IsRunwayAndLandingEnvelopeSafe(
-                bot, field, in state, MathF.Max(xySpeed, maxSpeed), assumeJumpIfGrounded: buttonJump || xySpeed > 180f);
+            state.LastRunwaySafe = hasMoveTuning
+                ? IsLiveGradedRunwaySafe(bot, field, in state, MathF.Max(xySpeed, maxSpeed), mt)
+                : IsRunwayAndLandingEnvelopeSafe(
+                    bot, field, in state, MathF.Max(xySpeed, maxSpeed), assumeJumpIfGrounded: buttonJump || xySpeed > 180f,
+                    lateralMarginQu: lateralMargin, minClearanceQu: minClearance);
         }
         else
         {
             state.LastRunwaySafe = false;
         }
 
-        // ---- F3 tick-rate camera integration (preserving human 175 deg/s, 2400 deg/s^2, 120 deg/s, 1440 deg/s^2 limits) ----
+        // ---- F3 tick-rate camera integration (smooth human mouse; graded up to 320 deg/s for Speedrunner) ----
         float curYaw = WrapAngle360(viewAngles.Y);
         float curPitch = Math.Clamp(QMath.NormalizeSignedAngle(viewAngles.X), -90f, 90f);
+        float effMaxYawRate = hasMoveTuning ? mt.StrafeMaxYawRate : MaxYawRate;
+        float effMaxYawAccel = hasMoveTuning ? mt.StrafeMaxYawAccel : MaxYawAccel;
+        float effGazeLead = hasMoveTuning ? mt.StrafeGazeLeadDeg : ProStrafeGazeLeadDeg;
+        float maxRouteCone = hasMoveTuning && mt.Grade >= BotMovementGrade.Pro ? 55f : 45f;
 
         float effectiveTargetYaw = state.TargetYaw;
         if (applyGaze && applyStrafe && tickStrafeCandidate && runwaySafe && !state.SmoothAimConstraint)
@@ -808,10 +877,19 @@ public static class TraversalController
             float routeYaw = WrapAngle360(MathF.Atan2(routeDir.Y, routeDir.X) * Rad2Deg);
             float velYaw = WrapAngle360(MathF.Atan2(bot.Velocity.Y, bot.Velocity.X) * Rad2Deg);
             float velVsRoute = WrapAngle180(routeYaw - velYaw);
-            int leadSide = state.StrafeSide != 0 ? state.StrafeSide : (velVsRoute >= 0f ? 1 : -1);
-            float leadYaw = WrapAngle360(velYaw + ProStrafeGazeLeadDeg * leadSide);
-            float relRoute = Math.Clamp(WrapAngle180(leadYaw - routeYaw), -45f, 45f);
-            effectiveTargetYaw = WrapAngle360(routeYaw + relRoute);
+            if (hasMoveTuning && mt.EnableCornerAirControl && MathF.Abs(velVsRoute) > 18f)
+            {
+                // Approaching/rounding a corner: aim smoothly along routeYaw so pure-W CPM AirControl
+                // bends high-speed momentum cleanly around the hallway turn like a human player!
+                effectiveTargetYaw = routeYaw;
+            }
+            else
+            {
+                int leadSide = state.StrafeSide != 0 ? state.StrafeSide : (velVsRoute >= 0f ? 1 : -1);
+                float leadYaw = WrapAngle360(velYaw + effGazeLead * leadSide);
+                float relRoute = Math.Clamp(WrapAngle180(leadYaw - routeYaw), -maxRouteCone, maxRouteCone);
+                effectiveTargetYaw = WrapAngle360(routeYaw + relRoute);
+            }
         }
 
         float yawRate = state.YawRate;
@@ -831,7 +909,7 @@ public static class TraversalController
             yawError -= Math.Clamp(yawError, -5f, 5f);
             pitchError -= Math.Clamp(pitchError, -1.8f, 1.8f);
         }
-        float dyaw = AdvanceAxis(yawError, ref yawRate, dt, MaxYawRate, MaxYawAccel,
+        float dyaw = AdvanceAxis(yawError, ref yawRate, dt, effMaxYawRate, effMaxYawAccel,
             strafeLead || state.SmoothAimConstraint ? YawGain : 7f, strafeLead);
         float dpitch = AdvanceAxis(pitchError, ref pitchRate, dt, MaxPitchRate, MaxPitchAccel,
             state.PrecisionLaunch || pitchRecovering ? PitchGain : 5f, state.PrecisionLaunch);
@@ -917,6 +995,66 @@ public static class TraversalController
         if (applyStrafe && state.ChainHop && bot.OnGround && !impulseVeto && state.LastRunwaySafe)
             buttonJump = true;
 
+        // ---- 5-grade Movement skill bunnyhop cadence (Basic rare hops -> Speedrunner 0-friction-tick chaining) ----
+        if (hasMoveTuning
+            && !preserveMaskedMove
+            && !impulseVeto
+            && !state.ExcludedProStrafe
+            && bhopOwnerOk
+            && bot.WaterLevel == 0
+            && (bot.Flags & EntFlags.WaterJump) == 0
+            && bot.LadderEntity is null
+            && !bot.UsingJetpack
+            && bot.JumpPadCount == 0)
+        {
+            bool ordinaryFlat = !transitExempt && !climbJumpExempt && !gapJumpExempt
+                && state.ImmediateEdgesOrdinaryWalkOrRamp;
+
+            if (!bot.OnGround)
+            {
+                state.GroundedBhopTicks = 0;
+                // Release jump while airborne on safe auto-bhop grades so EntFlags.JumpReleased is primed
+                // for a 0-friction-tick frame-0 jump on touchdown.
+                if (mt.AutoBhopOnSafeRunway && !transitExempt && !gapJumpExempt && bot.Velocity.Z < 160f)
+                    buttonJump = false;
+            }
+            else
+            {
+                state.GroundedBhopTicks++;
+                if (mt.NonObstacleJumpSuppressChance > 0f && !transitExempt && !climbJumpExempt && !gapJumpExempt && buttonJump)
+                {
+                    // Basic / Casual movement: enforce a time-based cooldown on voluntary flat-ground bunnyhops
+                    // so Basic noobs walk normally (~360 qu/s) and rarely bunnyhop, while STILL jumping
+                    // immediately over any real obstacle, step, gap, or stuck edge (xySpeed < 160).
+                    if (xySpeed > 160f)
+                    {
+                        if (now < state.BasicJumpCooldownUntil)
+                        {
+                            buttonJump = false;
+                        }
+                        else
+                        {
+                            float cooldown = mt.NonObstacleJumpSuppressChance >= 0.8f ? 5.5f : 0.90f;
+                            state.BasicJumpCooldownUntil = now + cooldown;
+                        }
+                    }
+                }
+                else if (mt.AutoBhopOnSafeRunway
+                         && applyStrafe
+                         && state.ProStrafeDecisionEligible
+                         && state.LastRunwaySafe
+                         && xySpeed >= 220f
+                         && xySpeed < mt.TargetSpeedCapQu
+                         && state.GroundedBhopTicks > mt.BhopFrictionDelayTicks)
+                {
+                    // Frame-perfect 64 Hz safe bunnyhop (0 friction ticks lost at Pro/Speedrunner).
+                    // Note: IsHighConfidenceUnsafeOptionalJump directly below still vetoes any unsafe launch.
+                    buttonJump = true;
+                    state.SpeedBhopAutoJumped = true;
+                }
+            }
+        }
+
         if (applyStrafe && state.ClimbRecoveryActive && state.ClimbRecoveryJump && bot.OnGround)
             buttonJump = true;
 
@@ -960,10 +1098,26 @@ public static class TraversalController
 
         Vector3 baseWish = state.ClimbRecoveryActive ? state.ClimbRecoveryWorldWish : state.WorldWish;
         Vector3 selectedWish = baseWish;
+        Vector3? directMoveOverride = null;
 
         if (!state.ClimbRecoveryActive && tickStrafeCandidate && runwaySafe && !state.UnsafeHopCancelled)
         {
-            selectedWish = RefineAirWish(ref state, bot, finalView, baseWish, maxSpeed, dt, applyStrafe);
+            if (hasMoveTuning && mt.EnableFineStrafeSearch && xySpeed < mt.TargetSpeedCapQu)
+            {
+                directMoveOverride = RefineAirMoveSpeedrunner(
+                    ref state, bot, finalView, baseWish, maxSpeed, dt, applyStrafe, mt.EnableCornerAirControl);
+            }
+            else if (!hasMoveTuning || xySpeed < mt.TargetSpeedCapQu)
+            {
+                selectedWish = RefineAirWish(ref state, bot, finalView, baseWish, maxSpeed, dt, applyStrafe);
+            }
+        }
+        else if (hasMoveTuning && mt.EnableCircleJump && applyStrafe && bot.OnGround && !state.ClimbRecoveryActive
+                 && state.LastRunwaySafe && xySpeed is >= 140f and <= 390f && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal)
+        {
+            // Circle-jump pre-turn launch on grounded starts: gentle diagonal wish right before Jump #1.
+            float cjSide = state.StrafeSide != 0 ? state.StrafeSide : 1f;
+            selectedWish = RotateXY(baseWish, cjSide * (24f * Deg2Rad));
         }
         else
         {
@@ -973,7 +1127,7 @@ public static class TraversalController
             state.SideTicks = 0;
         }
 
-        Vector3 proposedMove = ProjectWorldWishToView(selectedWish, finalYaw, maxSpeed);
+        Vector3 proposedMove = directMoveOverride ?? ProjectWorldWishToView(selectedWish, finalYaw, maxSpeed);
         state.ShadowProposedMove = proposedMove;
 
         if (applyStrafe)
@@ -1098,6 +1252,132 @@ public static class TraversalController
         }
 
         return bestWish;
+    }
+
+    /// <summary>
+    /// Pro / Speedrunner 64 Hz air-acceleration + CPM air-control optimizer. Evaluates fine 4-degree
+    /// strafe angles, pure sideways A/D inputs (unlocking Xonotic's 9x stronger AirStrafeAccelerate=18),
+    /// and pure forward W CPM AirControl (carving corners at 650-900+ qu/s) through the exact stock
+    /// <see cref="PlayerPhysics.EvaluateAirAcceleration"/> physics with zero heap allocations.
+    /// </summary>
+    private static Vector3 RefineAirMoveSpeedrunner(
+        ref TraversalState state,
+        Player bot,
+        Vector3 finalView,
+        Vector3 baseWish,
+        float maxSpeed,
+        float dt,
+        bool commitState,
+        bool enableCornerAirControl)
+    {
+        MovementParameters mp = Api.Services is not null
+            ? MovementParameters.FromCvars()
+            : MovementParameters.Defaults;
+
+        Vector3 vel = bot.Velocity;
+        float speedBefore = MathF.Sqrt(vel.X * vel.X + vel.Y * vel.Y);
+        if (speedBefore < 1e-3f)
+            return ProjectWorldWishToView(baseWish, finalView.Y, maxSpeed);
+
+        Vector3 velDir = new(vel.X / speedBefore, vel.Y / speedBefore, 0f);
+        Vector3 routeDir = state.RouteDirection;
+        float routeDotVel = velDir.X * routeDir.X + velDir.Y * routeDir.Y;
+        // On straightaways prioritize pure Xonotic air-speed gain (alignWeight=0.10); on corners (>20 deg)
+        // engage CPM W-aircontrol (alignWeight=0.75) to bend high-speed momentum smoothly around turns!
+        float alignWeight = (enableCornerAirControl && routeDotVel < 0.93f) ? 0.75f : 0.10f;
+
+        float bestScore = float.NegativeInfinity;
+        int bestK = 0;
+        Vector3 bestMove = ProjectWorldWishToView(baseWish, finalView.Y, maxSpeed);
+        bool foundAny = false;
+
+        int curSide = state.StrafeSide;
+        int sideTicks = state.SideTicks;
+        const int minSideHold = 12; // smooth human side-switch cadence (no rapid TAS oscillation)
+
+        for (int k = -FineStrafeHalfSteps; k <= FineStrafeHalfSteps; k++)
+        {
+            if (k * curSide < 0 && sideTicks < minSideHold)
+                continue;
+
+            int idx = k + FineStrafeHalfSteps;
+            float cs = FineStrafeCos[idx];
+            float sn = FineStrafeSin[idx];
+            Vector3 wish = new(velDir.X * cs - velDir.Y * sn, velDir.X * sn + velDir.Y * cs, 0f);
+            if (wish.X * routeDir.X + wish.Y * routeDir.Y <= 0f)
+                continue;
+
+            Vector3 candMove = ProjectWorldWishToView(wish, finalView.Y, maxSpeed);
+            Vector3 next = PlayerPhysics.EvaluateAirAcceleration(vel, in mp, bot.IsDucked, finalView, candMove, dt);
+            float nSpd = MathF.Sqrt(next.X * next.X + next.Y * next.Y);
+            float score = nSpd + alignWeight * (next.X * routeDir.X + next.Y * routeDir.Y);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestK = k;
+                bestMove = candMove;
+                foundAny = true;
+            }
+        }
+
+        // Explicitly test Xonotic optimal W+A / W+D diagonal strafe (strafity == 0 -> full MaxAirSpeed=360
+        // + AirAccelQW=-0.8), pure A / pure D sideways strafe (strafity == 1.0 -> AirStrafeAccelerate=18),
+        // and pure W forward move (CPM AirControl=100 for carving corners smoothly at high speed!).
+        ReadOnlySpan<Vector3> pureCandidates = stackalloc Vector3[]
+        {
+            new(maxSpeed, -maxSpeed, 0f), // W+A (left strafejump — max Xonotic straightaway accel)
+            new(maxSpeed, maxSpeed, 0f),  // W+D (right strafejump — max Xonotic straightaway accel)
+            new(0f, -maxSpeed, 0f),       // pure left strafe (A)
+            new(0f, maxSpeed, 0f),        // pure right strafe (D)
+            new(maxSpeed, 0f, 0f),        // pure forward (W — CPM aircontrol corner carve)
+        };
+        for (int ci = 0; ci < pureCandidates.Length; ci++)
+        {
+            if (ci == 4 && !enableCornerAirControl) continue;
+            int candSide = (ci == 0 || ci == 2) ? 1 : ((ci == 1 || ci == 3) ? -1 : 0);
+            if (candSide * curSide < 0 && sideTicks < minSideHold) continue;
+
+            Vector3 candMove = pureCandidates[ci];
+            Vector3 next = PlayerPhysics.EvaluateAirAcceleration(vel, in mp, bot.IsDucked, finalView, candMove, dt);
+            float nSpd = MathF.Sqrt(next.X * next.X + next.Y * next.Y);
+            if (nSpd < 1e-3f) continue;
+            float dotRoute = next.X * routeDir.X + next.Y * routeDir.Y;
+            if (dotRoute <= 0f) continue;
+            float score = nSpd + alignWeight * dotRoute;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestK = candSide * 10;
+                bestMove = candMove;
+                foundAny = true;
+            }
+        }
+
+        if (!foundAny)
+            return ProjectWorldWishToView(baseWish, finalView.Y, maxSpeed);
+
+        if (commitState)
+        {
+            state.StrafeOffset = bestK * FineStrafeStepDeg;
+            int chosenSide = bestK > 0 ? 1 : (bestK < 0 ? -1 : 0);
+            if (chosenSide != 0)
+            {
+                if (chosenSide == state.StrafeSide)
+                    state.SideTicks++;
+                else
+                {
+                    state.StrafeSide = chosenSide;
+                    state.SideTicks = 1;
+                }
+            }
+            else
+            {
+                state.StrafeSide = 0;
+                state.SideTicks = 0;
+            }
+        }
+
+        return bestMove;
     }
 
     private static void CacheRouteCorridor(
@@ -1493,20 +1773,230 @@ public static class TraversalController
         return true;
     }
 
+    /// <summary>
+    /// Live-play 5-grade Movement safety gate: verifies direct player-hull corridor safety along the next jump's
+    /// landing zone (zero void, zero lava/slime, zero lethal hurt box, no immediate wall impact) without
+    /// rejecting normal curved arena hallways via the training-only 128 qu / 0.99-confidence ribbon gates.
+    /// Zero heap allocations.
+    /// </summary>
+    private static bool EvaluateLiveGradedMovementSafety(
+        ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
+        Vector3 worldWish, Vector3 routeDir, in BotMovementTuning mt)
+    {
+        if (!mt.EnableProStrafe || field is null || intent.Route is null)
+            return false;
+        if (intent.StopAtGoal || intent.ArrivalMode != ArrivalSemantic.PassThrough)
+            return false;
+        if (intent.BacktrackActive || intent.DangerUrgency > 0.35f || intent.ProjectedLandingDanger)
+            return false;
+        if (bot.WaterLevel > 0 || (bot.Flags & EntFlags.WaterJump) != 0
+            || bot.LadderEntity is not null || bot.UsingJetpack || bot.JumpPadCount > 0)
+            return false;
+        if (bot.GroundEntity is { MoveType: MoveType.Push })
+            return false;
+        if (worldWish.X * routeDir.X + worldWish.Y * routeDir.Y <= 0.10f)
+            return false;
+
+        float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
+        float evalSpeed = MathF.Max(xySpeed, state.CachedMaxSpeed > 1f ? state.CachedMaxSpeed : 360f);
+        state.NearRoutePt0 = intent.Route.PointAlongRoute(bot.Origin, 64f);
+        state.NearRoutePt1 = intent.Route.PointAlongRoute(bot.Origin, 128f);
+        state.HasNearRoutePts = true;
+        bool safe = IsLiveGradedRunwaySafe(bot, field, in state, evalSpeed, in mt);
+        state.LastRunwaySafe = safe;
+        return safe;
+    }
+
+    /// <summary>
+    /// Direct hull-width physical safety check for live Pro/Speedrunner bunnyhopping: checks the bot's next-jump
+    /// trajectory for standable non-hazard floor (allowing normal arena stairs/ramps/drops), zero lava/slime/void/
+    /// lethal-hurt, and clear swept hull ahead. Zero heap allocations.
+    /// </summary>
+    private static bool IsLiveGradedRunwaySafe(
+        Player bot, NavField? field, in TraversalState state, float xySpeed, in BotMovementTuning mt)
+    {
+        if (field is null)
+            return false;
+
+        float vLenSq = bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y;
+        Vector3 velDir = vLenSq > 400f
+            ? new Vector3(bot.Velocity.X / MathF.Sqrt(vLenSq), bot.Velocity.Y / MathF.Sqrt(vLenSq), 0f)
+            : state.RouteDirection;
+        // On Pro/Speedrunner with corner air-control, probe along the route tangent when bending around
+        // a hallway corner so we keep air-strafing & carving turns instead of cancelling on the outer wall!
+        Vector3 dir = (mt.EnableCornerAirControl && state.RouteDirection.LengthSquared() > 0.01f)
+            ? QMath.Normalize(velDir * 0.45f + state.RouteDirection * 0.55f)
+            : velDir;
+        if (dir.LengthSquared() < 0.01f)
+            return false;
+
+        // 1. Immediate swept-hull wall check on GROUNDED launches (prevents jumping head-first into a
+        //    dead-end vertical wall right in front of the player, while letting airborne CPM AirControl
+        //    stay active to carve cleanly around upcoming hallway corners!).
+        if (bot.OnGround && Api.Services is not null)
+        {
+            float wallSweep = mt.EnableCornerAirControl
+                ? Math.Clamp(xySpeed * 0.08f, 36f, 64f)
+                : Math.Clamp(xySpeed * 0.11f, 40f, 96f);
+            Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
+            Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
+            Vector3 start = bot.Origin + new Vector3(0f, 0f, 12f);
+            Vector3 end = new(start.X + dir.X * wallSweep, start.Y + dir.Y * wallSweep, start.Z);
+            TraceResult tr = Api.Trace.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, bot);
+            if (tr.StartSolid || tr.AllSolid || (tr.Fraction < 0.70f && tr.PlaneNormal.Z < 0.7f))
+                return false;
+        }
+
+        // 2. Verify ballistic velocity landing safety: NEVER auto-bhop or accelerate straight into void,
+        //    lava/slime, a deep lethal drop, or a lethal trigger_hurt box (solid walls are okay while
+        //    airborne because CPM AirControl bends velocity around hallway corners).
+        float velCheckDist = Math.Clamp(xySpeed * 0.42f + 48f, 96f, 320f);
+        float hullH = bot.IsDucked ? 49f : 69f;
+        float startFloorZ = field.GroundHeight(bot.Origin, bot.Origin.Z - NavDistanceField.OriginAboveFloor);
+        bool hasHurt = field.LethalHurtBoxes.Length > 0;
+        {
+            float vPrevX = bot.Origin.X, vPrevY = bot.Origin.Y, vPrevZ = startFloorZ;
+            int vSteps = Math.Max(3, (int)MathF.Ceiling(velCheckDist / 48f));
+            for (int i = 1; i <= vSteps; i++)
+            {
+                float d = MathF.Min(velCheckDist, i * 48f);
+                float vx = bot.Origin.X + velDir.X * d;
+                float vy = bot.Origin.Y + velDir.Y * d;
+                if (!field.TryCell(new Vector3(vx, vy, vPrevZ), out int vcx, out int vcy))
+                    return false; // outside map / void
+                ReadOnlySpan<FloorSpan> vcol = field.Column(vcx, vcy);
+                if (vcol.Length == 0)
+                    return false; // open void along velocity trajectory!
+                if (field.TrySampleBelow(new Vector3(vx, vy, vPrevZ + 96f), out FloorSpan vsp))
+                {
+                    if (!vsp.Has(NavContent.Standable)
+                        || vsp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void | NavContent.Lava | NavContent.Slime)
+                        || vPrevZ - vsp.FloorZ > 256f)
+                    {
+                        return false;
+                    }
+                    if (hasHurt && field.SweptHullOverlapsLethalHurtBox(
+                            new Vector3(vPrevX, vPrevY, vPrevZ), new Vector3(vx, vy, vsp.FloorZ), 16f, hullH))
+                        return false;
+                    vPrevX = vx;
+                    vPrevY = vy;
+                    vPrevZ = vsp.FloorZ;
+                }
+                else
+                {
+                    // Solid wall column along velocity: safe only if airborne with corner air-control.
+                    if (bot.OnGround || !mt.EnableCornerAirControl)
+                        return false;
+                    break;
+                }
+            }
+        }
+
+        // 3. Sample NavField along the route polyline (every 32 qu) verifying standable floor,
+        //    no void, no lava/slime, no lethal drop, and no lethal trigger_hurt box.
+        float checkDist = Math.Clamp(xySpeed * 0.25f + 48f, 96f, mt.Grade >= BotMovementGrade.Pro ? 192f : 160f);
+        float prevFloorZ = startFloorZ;
+        float prevX = bot.Origin.X, prevY = bot.Origin.Y;
+
+        if (mt.EnableCornerAirControl && (state.HasNearRoutePts || state.RoutePtCount > 0))
+        {
+            float walked = 0f;
+            float segStartX = prevX, segStartY = prevY;
+            int totalPts = (state.HasNearRoutePts ? 2 : 0) + state.RoutePtCount;
+            for (int pi = 0; pi < totalPts && walked < checkDist; pi++)
+            {
+                Vector3 pt = state.HasNearRoutePts
+                    ? (pi == 0 ? state.NearRoutePt0 : pi == 1 ? state.NearRoutePt1 : GetRoutePt(in state, pi - 2))
+                    : GetRoutePt(in state, pi);
+                float dx = pt.X - segStartX;
+                float dy = pt.Y - segStartY;
+                float segLen = MathF.Sqrt(dx * dx + dy * dy);
+                if (segLen < 8f) continue;
+                float inv = 1f / segLen;
+                float sdx = dx * inv, sdy = dy * inv;
+                float maxSeg = MathF.Min(segLen, checkDist - walked);
+                for (float s = 32f; s <= maxSeg + 0.5f; s += 32f)
+                {
+                    float step = MathF.Min(s, maxSeg);
+                    float cx = segStartX + sdx * step;
+                    float cy = segStartY + sdy * step;
+                    if (!field.TrySampleBelow(new Vector3(cx, cy, prevFloorZ + 96f), out FloorSpan sp)
+                        || !sp.Has(NavContent.Standable)
+                        || sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                        || sp.Clearance < hullH - 2f
+                        || prevFloorZ - sp.FloorZ > 256f)
+                    {
+                        return false;
+                    }
+                    if (hasHurt && field.SweptHullOverlapsLethalHurtBox(
+                            new Vector3(prevX, prevY, prevFloorZ), new Vector3(cx, cy, sp.FloorZ), 16f, hullH))
+                        return false;
+                    prevX = cx;
+                    prevY = cy;
+                    prevFloorZ = sp.FloorZ;
+                }
+                walked += maxSeg;
+                segStartX = pt.X;
+                segStartY = pt.Y;
+            }
+            if (walked >= 64f)
+                return true;
+        }
+
+        int steps = Math.Max(2, (int)MathF.Ceiling(checkDist / 32f));
+        for (int i = 1; i <= steps; i++)
+        {
+            float d = MathF.Min(checkDist, i * 32f);
+            float cx = bot.Origin.X + dir.X * d;
+            float cy = bot.Origin.Y + dir.Y * d;
+            if (!field.TrySampleBelow(new Vector3(cx, cy, prevFloorZ + 96f), out FloorSpan sp)
+                || !sp.Has(NavContent.Standable)
+                || sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void)
+                || sp.Clearance < hullH - 2f
+                || prevFloorZ - sp.FloorZ > 256f)
+            {
+                return false;
+            }
+            if (hasHurt && field.SweptHullOverlapsLethalHurtBox(
+                    new Vector3(prevX, prevY, prevFloorZ), new Vector3(cx, cy, sp.FloorZ), 16f, hullH))
+                return false;
+            prevX = cx;
+            prevY = cy;
+            prevFloorZ = sp.FloorZ;
+        }
+        return true;
+    }
+
+    private static bool IsHazardOrVoidSample(NavField field, float x, float y, float refFloorZ)
+    {
+        if (!field.TrySampleBelow(new Vector3(x, y, refFloorZ + 72f), out FloorSpan sp))
+            return true; // void drop right beside path -> do not speed-hop!
+        if (sp.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void))
+            return true;
+        return refFloorZ - sp.FloorZ > 256f;
+    }
+
     private static bool EvaluateProStrafeDecisionSafety(
         ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
-        Vector3 worldWish, Vector3 routeDir, bool jumpCommanded)
+        Vector3 worldWish, Vector3 routeDir, bool jumpCommanded,
+        BotMovementTuning? movementTuning = null)
         => EvaluateProStrafeDecisionSafetyCore(
             ref state, bot, in intent, field, routeDir,
             checkWorldWish: true, worldWish: worldWish,
-            jumpCommanded: jumpCommanded, assumeNextJumpIfAirborne: false);
+            jumpCommanded: jumpCommanded, assumeNextJumpIfAirborne: false,
+            movementTuning: movementTuning);
 
     private static bool EvaluateProStrafeDecisionSafetyCore(
         ref TraversalState state, Player bot, in MoveIntent intent, NavField? field,
         Vector3 routeDir, bool checkWorldWish, Vector3 worldWish, bool jumpCommanded,
-        bool assumeNextJumpIfAirborne, bool gentleBend = false)
+        bool assumeNextJumpIfAirborne, bool gentleBend = false,
+        BotMovementTuning? movementTuning = null)
     {
-        if (intent.Route is null || intent.Urgency < ProStrafeMinUrgency)
+        bool hasMoveTuning = movementTuning.HasValue;
+        BotMovementTuning mt = movementTuning ?? default;
+        if (intent.Route is null || (!hasMoveTuning && intent.Urgency < ProStrafeMinUrgency))
+            return false;
+        if (hasMoveTuning && intent.Urgency < 0.35f)
             return false;
         if (intent.HasPrecomputedDistanceHere && intent.PrecomputedDistanceHere >= NavDistanceField.Unreachable)
             return false;
@@ -1540,7 +2030,9 @@ public static class TraversalController
             return false;
         }
 
-        int segments = gentleBend ? 2 : 3;
+        float minClr = hasMoveTuning ? mt.MinCorridorClearanceQu : (gentleBend ? 96f : ProStrafeMinClearanceQu);
+        float latMargin = hasMoveTuning ? mt.CorridorLateralMarginQu : ProStrafeLateralMarginQu;
+        int segments = (gentleBend || (hasMoveTuning && mt.Grade >= BotMovementGrade.Pro)) ? 2 : 3;
         for (int i = 0; i < segments; i++)
         {
             int o = i * NeuralObservation.RibbonExtraChannels;
@@ -1548,9 +2040,9 @@ public static class TraversalController
             float category = extra[o + 2];
             float confidence = extra[o + 3];
 
-            if (confidence < 0.99f)
+            if (confidence < (hasMoveTuning ? 0.85f : 0.99f))
                 return false;
-            if (clearance < (gentleBend ? 96f : ProStrafeMinClearanceQu))
+            if (clearance < minClr)
                 return false;
             if (hazards[i] > 0.01f)
                 return false;
@@ -1559,7 +2051,9 @@ public static class TraversalController
                 return false;
         }
 
-        float alignment = gentleBend ? 0.80f : ProStrafeMaxHeadingCos;
+        float alignment = (hasMoveTuning && mt.EnableCornerAirControl)
+            ? 0.70f // ~45 deg gentle corner: CPM W aircontrol carves smoothly without hitting outer walls
+            : (gentleBend ? 0.80f : ProStrafeMaxHeadingCos);
         Vector3 prevPt = bot.Origin;
         Vector3 prevDir = routeDir;
         for (int i = 0; i < segments; i++)
@@ -1583,13 +2077,16 @@ public static class TraversalController
             return false;
 
         // Mandatory launch & braking safety envelope: fixes grounded ballistic airtime gap when a hop
-        // is imminent, samples every 32 qu along velocity & bent route corridor with -64, 0, +64 qu lateral support.
+        // is imminent, samples every 32 qu along velocity & bent route corridor with lateral support.
         float xySpeed = MathF.Sqrt(bot.Velocity.X * bot.Velocity.X + bot.Velocity.Y * bot.Velocity.Y);
         float evalSpeed = MathF.Max(xySpeed, state.CachedMaxSpeed > 1f ? state.CachedMaxSpeed : 360f);
         bool runwaySafe = IsRunwayAndLandingEnvelopeSafe(
             bot, field, in state, evalSpeed,
             assumeJumpIfGrounded: bot.OnGround && (jumpCommanded || xySpeed > 180f),
-            assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
+            assumeNextJumpIfAirborne: assumeNextJumpIfAirborne,
+            lateralMarginQu: latMargin,
+            minClearanceQu: minClr,
+            nextJumpHorizonOnly: hasMoveTuning && mt.Grade >= BotMovementGrade.Pro);
         state.LastRunwaySafe = runwaySafe;
         return runwaySafe;
     }
@@ -1621,14 +2118,28 @@ public static class TraversalController
     /// </summary>
     internal static bool IsRunwayAndLandingEnvelopeSafe(
         Player bot, NavField? field, in TraversalState state, float xySpeed, bool assumeJumpIfGrounded,
-        bool assumeNextJumpIfAirborne = false)
+        bool assumeNextJumpIfAirborne = false,
+        float lateralMarginQu = ProStrafeLateralMarginQu,
+        float minClearanceQu = ProStrafeMinClearanceQu,
+        bool nextJumpHorizonOnly = false)
     {
         if (field is null)
             return false;
 
-        float requiredClear = ComputeRequiredRunwayClearance(
-            bot, field, xySpeed, assumeJumpIfGrounded, assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
-        float checkDist = Math.Clamp(requiredClear, 128f, 1600f);
+        float requiredClear;
+        if (nextJumpHorizonOnly)
+        {
+            // Pro / Speedrunner: verify full ballistic landing + safety buffer for the NEXT jump without
+            // requiring a 1,200 qu dead-stop straightaway in normal curved arena hallways.
+            float airTime = EstimateBallisticAirTime(bot, field, assumeJumpIfGrounded, out _, out _);
+            requiredClear = Math.Clamp(xySpeed * (airTime + ProStrafeReactionSeconds) + 64f, minClearanceQu, 520f);
+        }
+        else
+        {
+            requiredClear = ComputeRequiredRunwayClearance(
+                bot, field, xySpeed, assumeJumpIfGrounded, assumeNextJumpIfAirborne: assumeNextJumpIfAirborne);
+        }
+        float checkDist = Math.Clamp(requiredClear, minClearanceQu, 1600f);
         float hullH = bot.IsDucked ? 49f : 69f;
         float baseFloorZ = field.GroundHeight(bot.Origin, bot.Origin.Z - NavDistanceField.OriginAboveFloor);
 
@@ -1637,22 +2148,22 @@ public static class TraversalController
             ? new Vector3(bot.Velocity.X / MathF.Sqrt(vLenSq), bot.Velocity.Y / MathF.Sqrt(vLenSq), 0f)
             : state.RouteDirection;
 
-        // 1. Live near-range swept hull & lateral (-64, -48, 0, +48, +64) wall/lava/slime check (zero allocs).
-        if (!IsLiveNearCorridorClear(bot, velDir, xySpeed))
+        // 1. Live near-range swept hull & lateral wall/lava/slime check (zero allocs).
+        if (!IsLiveNearCorridorClear(bot, velDir, xySpeed, lateralMarginQu))
             return false;
 
-        // 2. Forward 32-qu march along horizontal velocity trajectory with -64, 0, +64 qu lateral samples.
-        if (!IsRayCorridorSafe(field, bot.Origin, velDir, checkDist, baseFloorZ, hullH))
+        // 2. Forward 32-qu march along horizontal velocity trajectory with lateral samples.
+        if (!IsRayCorridorSafe(field, bot.Origin, velDir, checkDist, baseFloorZ, hullH, lateralMarginQu))
             return false;
 
-        // 3. Forward 32-qu march along cached bent route corridor polyline with -64, 0, +64 qu lateral samples.
-        if (state.RoutePtCount > 0 && !IsBentRouteCorridorSafe(field, bot.Origin, in state, checkDist, baseFloorZ, hullH))
+        // 3. Forward 32-qu march along cached bent route corridor polyline with lateral samples.
+        if (state.RoutePtCount > 0 && !IsBentRouteCorridorSafe(field, bot.Origin, in state, checkDist, baseFloorZ, hullH, lateralMarginQu))
             return false;
 
         return true;
     }
 
-    private static bool IsLiveNearCorridorClear(Player bot, Vector3 dir, float xySpeed)
+    private static bool IsLiveNearCorridorClear(Player bot, Vector3 dir, float xySpeed, float lateralMarginQu = ProStrafeLateralMarginQu)
     {
         if (Api.Services is null)
             return true;
@@ -1660,8 +2171,9 @@ public static class TraversalController
         float sweepDist = Math.Clamp(xySpeed * 0.25f, 96f, 224f);
         Vector3 mins = bot.Mins != Vector3.Zero ? bot.Mins : SpawnSystem.PlayerMins;
         Vector3 maxs = bot.Maxs != Vector3.Zero ? bot.Maxs : SpawnSystem.PlayerMaxs;
-        Vector3 sweepMins = new(mins.X - 8f, mins.Y - 8f, mins.Z);
-        Vector3 sweepMaxs = new(maxs.X + 8f, maxs.Y + 8f, maxs.Z);
+        float pad = lateralMarginQu <= 40f ? 4f : 8f;
+        Vector3 sweepMins = new(mins.X - pad, mins.Y - pad, mins.Z);
+        Vector3 sweepMaxs = new(maxs.X + pad, maxs.Y + pad, maxs.Z);
 
         Vector3 start = bot.Origin;
         Vector3 end = new(start.X + dir.X * sweepDist, start.Y + dir.Y * sweepDist, start.Z);
@@ -1673,10 +2185,10 @@ public static class TraversalController
         const int HazardLiquids = SuperContents.Lava | SuperContents.Slime | SuperContents.Water;
         Vector3 lat = new(-dir.Y, dir.X, 0f);
 
-        // Probe -64, 0, +64 qu laterally (plus ±48 qu inner guard) at near steps so narrow walls or
-        // adjacent lava/slime trenches immediately disable extra pro-strafe acceleration.
+        float outer = MathF.Max(24f, lateralMarginQu);
+        float inner = MathF.Max(16f, outer * 0.75f);
         ReadOnlySpan<float> nearDists = stackalloc float[] { 64f, 128f, 192f };
-        ReadOnlySpan<float> latOffs = stackalloc float[] { -64f, -48f, 0f, 48f, 64f };
+        ReadOnlySpan<float> latOffs = stackalloc float[] { -outer, -inner, 0f, inner, outer };
         for (int di = 0; di < nearDists.Length; di++)
         {
             float d = nearDists[di];
@@ -1701,7 +2213,8 @@ public static class TraversalController
     }
 
     private static bool IsRayCorridorSafe(
-        NavField field, Vector3 origin, Vector3 dir, float totalDist, float startFloorZ, float hullH)
+        NavField field, Vector3 origin, Vector3 dir, float totalDist, float startFloorZ, float hullH,
+        float lateralMarginQu = ProStrafeLateralMarginQu)
     {
         float lx = -dir.Y, ly = dir.X;
         float prevFloorZ = startFloorZ;
@@ -1721,9 +2234,9 @@ public static class TraversalController
                     new Vector3(prevX, prevY, prevFloorZ), new Vector3(cx, cy, centerFloorZ), 16f, hullH))
                 return false;
 
-            // Lateral clearance at -64 and +64 qu relative to center sample floor.
-            if (!IsSafeCorridorSample(field, cx - lx * ProStrafeLateralMarginQu, cy - ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _)
-                || !IsSafeCorridorSample(field, cx + lx * ProStrafeLateralMarginQu, cy + ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _))
+            // Lateral clearance relative to center sample floor.
+            if (!IsSafeCorridorSample(field, cx - lx * lateralMarginQu, cy - ly * lateralMarginQu, centerFloorZ, hullH, out _)
+                || !IsSafeCorridorSample(field, cx + lx * lateralMarginQu, cy + ly * lateralMarginQu, centerFloorZ, hullH, out _))
             {
                 return false;
             }
@@ -1736,7 +2249,8 @@ public static class TraversalController
     }
 
     private static bool IsBentRouteCorridorSafe(
-        NavField field, Vector3 origin, in TraversalState state, float totalDist, float startFloorZ, float hullH)
+        NavField field, Vector3 origin, in TraversalState state, float totalDist, float startFloorZ, float hullH,
+        float lateralMarginQu = ProStrafeLateralMarginQu)
     {
         float walked = 0f;
         float prevFloorZ = startFloorZ;
@@ -1775,8 +2289,8 @@ public static class TraversalController
                         new Vector3(prevX, prevY, prevFloorZ), new Vector3(cx, cy, centerFloorZ), 16f, hullH))
                     return false;
 
-                if (!IsSafeCorridorSample(field, cx - lx * ProStrafeLateralMarginQu, cy - ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _)
-                    || !IsSafeCorridorSample(field, cx + lx * ProStrafeLateralMarginQu, cy + ly * ProStrafeLateralMarginQu, centerFloorZ, hullH, out _))
+                if (!IsSafeCorridorSample(field, cx - lx * lateralMarginQu, cy - ly * lateralMarginQu, centerFloorZ, hullH, out _)
+                    || !IsSafeCorridorSample(field, cx + lx * lateralMarginQu, cy + ly * lateralMarginQu, centerFloorZ, hullH, out _))
                 {
                     return false;
                 }

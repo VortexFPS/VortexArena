@@ -244,6 +244,14 @@ public sealed partial class BotBrain
     /// re-rate instead — there is no bot-layer suicide path yet).</summary>
     public float CtfCantFindFlagTime;
 
+    /// <summary>Cached CTF carrier cover/shelter destination while waiting for our home flag to return.</summary>
+    internal Vector3 CtfCarrierShelterPos;
+    internal float CtfCarrierShelterUntil;
+    internal bool CtfCarrierSheltering;
+
+    /// <summary>Per-bot Duel/Arena major-item respawn timer and stack-aware map-control tracker.</summary>
+    public readonly BotDuelTactics DuelTactics = new();
+
     /// <summary>QC <c>.havocbot_role</c> Freeze Tag variant (sv_freezetag.qc havocbot_role_ft_offense /
     /// _freeing). <see cref="FtBotRole.None"/> = unassigned — first call picks randomly (QC HavocBot_ChooseRole).</summary>
     public FtBotRole FtRole;
@@ -636,6 +644,9 @@ public sealed partial class BotBrain
         Aim.Reseed(s);
     }
 
+    /// <summary>Resolved 3-axis difficulty profile (Tactics 1..3, Weapon Skill 1..5, Movement 1..5).</summary>
+    public BotDifficultyProfile Difficulty => BotDifficultyProfile.Resolve(Skill);
+
     /// <summary>Reset per-life / per-episode brain and neural locomotor state (including GRU hidden state).</summary>
     public void ResetForNewEpisode(float now, bool clearSuspension = true)
     {
@@ -741,9 +752,10 @@ public sealed partial class BotBrain
                     Locomotor.AdvanceRepeatTick(bot, Neural?.Field, dt, now, Nav.MaxSpeed, preserveMasked, ref repeat, Neural?.Features);
                     if (Locomotor.GazeOn && LastControlMode == NeuralControlMode.CombatTracking && IntentOverride is null)
                     {
-                        if (Locomotor.LiveGaze && bot.Enemy is { IsFreed: false, DeadState: DeadFlag.No })
+                        if (Locomotor.LiveGaze && bot.Enemy is { IsFreed: false, DeadState: DeadFlag.No } liveEnemy
+                            && ShouldAttack(bot, liveEnemy))
                         {
-                            repeat.ViewAngles = AdvanceLiveCombatView(repeat.ViewAngles, dt);
+                            repeat.ViewAngles = AdvanceLiveCombatView(repeat.ViewAngles, dt, now, liveEnemy, updateFireButtons: true, ref repeat);
                             if (!_settleGuardEngaged && !_settleRecenterActive && !Locomotor.LastEarlyBrakeActive)
                                 repeat.MoveValues = Locomotor.ProjectLastActionMove(repeat.ViewAngles.Y, Nav.MaxSpeed);
                         }
@@ -1352,12 +1364,25 @@ public sealed partial class BotBrain
     /// </summary>
     private bool AimAndDecideFire(Entity enemy, float dt, float now)
     {
-        var enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        bool useGradedTrack = BotDifficultyProfile.HasExplicitWeaponOverride || Skill >= 8.5f;
+
+        Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
             ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
             : enemy.Origin + enemy.ViewOfs;
+        Vector3 aimPoint = enemyCenter;
+        if (useGradedTrack && wt.SplashAtFeet && ChosenWeapon is { } cw
+            && (cw.SpawnFlags & WeaponFlags.TypeSplash) != 0 && (enemy.Flags & EntFlags.OnGround) != 0)
+        {
+            float distSq = Vector3.DistanceSquared(enemy.Origin, Bot.Origin);
+            if (distSq <= 750f * 750f && distSq >= 110f * 110f)
+                aimPoint = new Vector3(enemyCenter.X, enemyCenter.Y, enemy.Origin.Z - 18f);
+        }
 
         float shotSpeed = CurrentShotSpeed();
-        Vector3 lead = Aim.ShotLead(enemyCenter, enemy.Velocity, shotSpeed);
+        Vector3 lead = useGradedTrack
+            ? Aim.IterativeShotLead(aimPoint, enemy.Velocity, shotSpeed, wt.LeadFactor, wt.IterativeLead)
+            : Aim.ShotLead(enemyCenter, enemy.Velocity, shotSpeed);
         Vector3 dir = lead - Aim.ShotOrigin;
 
         // Lobbed weapons (mortar/nade): arc the shot up to account for gravity drop over the flight time
@@ -1370,7 +1395,21 @@ public sealed partial class BotBrain
         // false and the Devastator computes it. See Weapon.BotAimAccurate and F4 in the parity report.
         bool accurate = ChosenWeapon?.BotAimAccurate() ?? true;
         float maxDev = Aim.MaxFireDeviation(lead, Skill, accurate);
-        Aim.AimAt(dir, Bot.Origin, Skill, dt, now, maxDev, hasEnemy: true);
+        if (useGradedTrack)
+        {
+            if (!ReferenceEquals(_combatTrackedEnemy, enemy))
+            {
+                _combatTrackedEnemy = enemy;
+                _combatTargetAcquiredTime = now;
+            }
+            Aim.AdvanceCombatTrack(
+                dir, Bot.Origin, in wt, Skill, dt, now, maxDev,
+                ref _combatYawRate, ref _combatPitchRate, _combatTargetAcquiredTime, enemy);
+        }
+        else
+        {
+            Aim.AimAt(dir, Bot.Origin, Skill, dt, now, maxDev, hasEnemy: true);
+        }
 
         // QC bot_aim runs the LOS traceline only on the NON-ballistic arm (aim.qc:395-402 sits in the `else` of
         // the applygravity branch): a lobbed shot is meant to arc over the cover between bot and target, so
@@ -1553,18 +1592,19 @@ public sealed partial class BotBrain
         // opposite — and because _lastAttackTime is restamped on every firing think, the early return also
         // disabled range-based weapon selection for the whole engagement whenever the held weapon was
         // TypeSplash (which includes Blaster, the spawn weapon). See planning/bot-ai-parity-2026-08-03.md F2.
-        if (enemy is not null && Now - _lastComboTime < 1f)
-            return; // QC: "Do not change weapon during the next second after a combo"
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        if (enemy is not null && Now - _lastComboTime < wt.ComboLockoutSec)
+            return; // Do not flap weapons immediately after a combo switch
 
         bool combo = false;
         if (enemy is not null && ChosenWeapon is { } held && Cvars.Bool("bot_ai_weapon_combo")
-            && ReferenceEquals(held, LastFiredWeapon))
+            && ReferenceEquals(held, LastFiredWeapon) && (wt.SmartCombos || Skill >= 5f))
         {
             // QC: af = ATTACK_FINISHED(this, weaponentity); combo when it reaches past the skill-scaled
             // threshold, i.e. the held weapon is mid-refire for long enough that a second gun is worth it.
             float af = Bot.WeaponState(new WeaponSlot(0)).AttackFinished;
-            float ct = Cvars.FloatOr("bot_ai_weapon_combo_threshold", 0.4f);
-            float comboTime = Now + ct * (4f - 0.3f * (Skill + Bot.BotWeaponSkill));
+            float ct = Cvars.FloatOr("bot_ai_weapon_combo_threshold", 0.4f) * wt.ComboThresholdScale;
+            float comboTime = Now + ct * MathF.Max(0.25f, 4f - 0.3f * (Skill + Bot.BotWeaponSkill));
             if (af > comboTime)
             {
                 combo = true;
@@ -1590,10 +1630,11 @@ public sealed partial class BotBrain
                 : "bot_ai_custom_weapon_priority_mid");
         }
 
-        // QC havocbot_chooseweapon: first owned weapon WITH AMMO in the band's priority list, skipping the
-        // combo weapon and anything mid-reload; fall back to the old type-bucket / any-owned pick if the bot
-        // owns none of the listed weapons (defensive — non-stock lists).
-        Weapon? best = PickFromPriority(distBand, combo) ?? PickOwned(false, false);
+        // Grade 3..5 Weapon Skill: scenario-aware weapon scoring (airborne vs grounded splash, low-HP
+        // hitscan finishers, self-damage safety, fast combos, and ammo awareness). Grade 1..2: stock list.
+        Weapon? best = (enemy is not null && wt.ScenarioScoring)
+            ? (PickScenarioWeapon(distBand, enemy, in wt, combo) ?? PickFromPriority(distBand, combo) ?? PickOwned(false, false))
+            : (PickFromPriority(distBand, combo) ?? PickOwned(false, false));
 
         if (best is not null)
         {
@@ -1601,6 +1642,94 @@ public sealed partial class BotBrain
             if (Bot.OwnedWeaponSet.Has(best))
                 Inventory.SwitchWeapon(Bot, best);
         }
+    }
+
+    private Weapon? PickScenarioWeapon(string distBand, Entity enemy, in BotWeaponTuning wt, bool combo)
+    {
+        if (_priorityListGeneration != GameRegistries.ResetGeneration)
+        {
+            _priorityListCache.Clear();
+            _priorityListGeneration = GameRegistries.ResetGeneration;
+        }
+        string list = Api.Cvars.GetString(distBand);
+        if (string.IsNullOrWhiteSpace(list)) return null;
+        if (!_priorityListCache.TryGetValue(distBand, out var cached) || !string.Equals(cached.Raw, list, StringComparison.Ordinal))
+        {
+            string[] tokens = list.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            var resolved = new List<Weapon>(tokens.Length);
+            for (int i = 0; i < tokens.Length; i++)
+                if (Weapons.ByName(tokens[i]) is { } found)
+                    resolved.Add(found);
+            cached = (list, resolved.ToArray());
+            _priorityListCache[distBand] = cached;
+        }
+
+        Weapon[] arr = cached.Weapons;
+        float dist = (enemy.Origin - Bot.Origin).Length();
+        bool enemyAirborne = (enemy.Flags & EntFlags.OnGround) == 0;
+        bool lowHpEnemy = enemy.Health is > 0f and <= 35f;
+        float myStack = Bot.Health + Bot.GetResource(ResourceType.Armor);
+        bool tightCloseSelfRisk = dist < 155f && myStack < 85f;
+        var slot = new WeaponSlot(0);
+        var ws = Bot.WeaponState(slot);
+
+        Weapon? best = null;
+        float bestScore = float.NegativeInfinity;
+        for (int i = 0; i < arr.Length; i++)
+        {
+            Weapon w = arr[i];
+            if (!Inventory.ClientHasWeapon(Bot, w, andAmmo: true, complain: false)) continue;
+            if (combo && ReferenceEquals(w, ChosenWeapon)) continue;
+            if (wt.TrackAmmoAndReload && ChooseWeaponCheckReload(w)) continue;
+
+            // Preserve priority-list rank as the baseline so server custom weapon lists remain respected.
+            float score = 100f - i * 4.5f;
+            bool isHitscan = (w.SpawnFlags & WeaponFlags.TypeHitscan) != 0;
+            bool isSplash = (w.SpawnFlags & WeaponFlags.TypeSplash) != 0;
+            bool isBlaster = string.Equals(w.NetName, "blaster", StringComparison.OrdinalIgnoreCase);
+            bool isExplosiveSelfRisk = isSplash && !isBlaster;
+
+            if (enemyAirborne)
+            {
+                if (isHitscan) score += 26f;
+                else if (isExplosiveSelfRisk && dist > 160f) score -= 32f;
+            }
+            else if (isExplosiveSelfRisk && dist is >= 170f and <= 680f)
+            {
+                score += 22f; // grounded close/mid target -> splash at feet excels
+            }
+
+            if (tightCloseSelfRisk)
+            {
+                if (isExplosiveSelfRisk) score -= 75f;
+                else if (isHitscan || isBlaster) score += 18f;
+            }
+
+            if (lowHpEnemy && isHitscan)
+                score += 28f; // instant hitscan finisher on weak opponent
+
+            // Prefer immediate fire-ready follow-up on high-skill combos.
+            if (combo && wt.SmartCombos && isHitscan)
+                score += 14f;
+
+            // Ammo-reserve awareness: slightly deprioritize nearly dry clip/reserve unless finishing.
+            if (wt.TrackAmmoAndReload && !Bot.UnlimitedAmmo && w.AmmoType != ResourceType.None)
+            {
+                float reserve = Bot.GetResource(w.AmmoType);
+                float cap = Resources.GetResourceLimit(Bot, w.AmmoType);
+                if (cap > 0f && reserve / cap < 0.12f && !lowHpEnemy)
+                    score -= 10f;
+                if ((w.SpawnFlags & WeaponFlags.Reloadable) != 0 && Weapon.GetWeaponLoad(ws, w.RegistryId) == 1 && !lowHpEnemy)
+                    score -= 6f;
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = w;
+            }
+        }
+        return best;
     }
 
     /// <summary>
@@ -1611,7 +1740,7 @@ public sealed partial class BotBrain
     /// </summary>
     private bool ChooseWeaponCheckReload(Weapon w)
     {
-        if (Skill < 5f) return false;
+        if (!Difficulty.WeaponTuning.TrackAmmoAndReload && Skill < 5f) return false;
 
         var st = Bot.WeaponState(new WeaponSlot(0));
         if (Weapon.GetWeaponLoad(st, w.RegistryId) >= 0)
@@ -1643,7 +1772,8 @@ public sealed partial class BotBrain
     /// </summary>
     private void IdleReload(Player bot, float now)
     {
-        if (Skill < 2f) return; // bots below this skill never reload on purpose (QC skill >= 2 gate)
+        BotWeaponTuning wt = Difficulty.WeaponTuning;
+        if (!wt.TrackAmmoAndReload && Skill < 2f) return; // Grade 1 Novice bots never reload proactively
 
         var slot = new WeaponSlot(0);
         var st = bot.WeaponState(slot);
@@ -1905,12 +2035,22 @@ public sealed partial class BotBrain
 
         if (now < _chooseEnemyTime)
             return;
-        _chooseEnemyTime = now + (superbot ? 0.1f : EnemyDetectionIntervalLive);
+        BotWeaponGrade wg = Difficulty.Weapon;
+        float detectInterval = superbot ? 0.08f : wg switch
+        {
+            BotWeaponGrade.Aimbot => MathF.Min(EnemyDetectionIntervalLive, 0.08f),
+            BotWeaponGrade.Expert => MathF.Min(EnemyDetectionIntervalLive, 0.20f),
+            BotWeaponGrade.Skilled => MathF.Min(EnemyDetectionIntervalLive, 0.45f),
+            BotWeaponGrade.Casual => MathF.Min(EnemyDetectionIntervalLive, 0.90f),
+            _ => EnemyDetectionIntervalLive,
+        };
+        _chooseEnemyTime = now + detectInterval;
+        bool smartTargetPriority = superbot || wg >= BotWeaponGrade.Expert;
 
         Vector3 eye = Bot.Origin + Aim.ViewOffset;
         Entity? best = null;
-        // QC: non-SUPERBOT rates by squared distance (nearest wins); SUPERBOT by bound(50,hp+armor,250)*dist
-        // (prefer the weak/close kill) — a LOWER rating is better in both, so the radius² seeds the ceiling.
+        // QC: non-SUPERBOT rates by squared distance (nearest wins); Expert/Aimbot/SUPERBOT rate by
+        // bound(50,hp+armor,250)*dist (prefer finishing weak/close targets).
         float bestRating = EnemyDetectionRadiusLive * EnemyDetectionRadiusLive;
 
         void Consider(Entity e)
@@ -1919,14 +2059,17 @@ public sealed partial class BotBrain
             var center = (e.AbsMin != e.AbsMax) ? (e.AbsMin + e.AbsMax) * 0.5f : e.Origin + e.ViewOfs;
             float d2 = (center - eye).LengthSquared();
 
-            // QC SUPERBOT target rating: account for the target's health+armor so a skilled bot prefers
-            // finishing a weak/close enemy over a healthy/far one (havocbot_chooseenemy:1409-1426).
             float rating = d2;
-            if (superbot)
+            if (smartTargetPriority)
             {
                 float hp = e.Health + e.GetResource(ResourceType.Armor);
                 rating = QMath.Bound(50f, hp, 250f) * d2;
             }
+            // Incumbent target hysteresis: avoid ping-ponging 12x/sec between similarly-distant
+            // targets in crowded fights (eliminates robotic spin-whipping while still switching
+            // immediately if current dies, breaks LOS, or a much closer/weaker threat appears).
+            if (ReferenceEquals(e, current))
+                rating *= 0.45f;
             if (rating >= bestRating) return;
 
             // PVS pre-filter (QC checkpvs): a target in a non-visible cluster can't possibly be seen, so skip

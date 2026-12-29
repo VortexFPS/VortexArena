@@ -299,10 +299,14 @@ public static class BotRoles
     public static void GoalrateItems(BotBrain brain, GoalRater rater, Vector3 org, float radius, float scale = 10000f)
     {
         var bot = brain.Bot;
-        float ratingScale = scale * 0.0001f; // QC multiplies the passed scale by 0.0001
+        BotTacticsTuning tactics = BotDifficultyProfile.Resolve(brain.Skill).TacticsTuning;
+        BotDuelTactics.ComputeStackFactors(brain, in tactics, out float duelItemScale, out _);
+        float ratingScale = scale * 0.0001f * duelItemScale; // QC multiplies the passed scale by 0.0001
         float now = Api.Services is not null ? Api.Clock.Time : 0f;
-        bool timeItems = Cvars.Bool("bot_ai_timeitems");
+        bool timeItems = Cvars.Bool("bot_ai_timeitems") && tactics.DuelItemTiming;
         float minRespawnDelay = System.Math.Max(11f, Cvars.FloatOr("bot_ai_timeitems_minrespawndelay", 11f));
+        bool isDuel = brain.GameType is Duel
+            || string.Equals(brain.GameTypeNetName, "duel", System.StringComparison.OrdinalIgnoreCase);
 
         // Per-pass arsenal snapshot (lazy): the bot's owned-weapon set can't change mid-pass, so the
         // Weapons.All walk ItemValue needs (arsenal value + owned-ammo-types) runs at most once per
@@ -328,27 +332,42 @@ public static class BotRoles
             // for its 0.5 s anti-instant-pick shield, during which it genuinely isn't available to others.
             if (it.Owner is not null) continue;
 
-            bool major = it.GetResource(ResourceType.Health) >= 50f || it.GetResource(ResourceType.Armor) >= 50f;
+            bool major = BotDuelTactics.IsMajorControlItem(it);
+            if (major)
+                brain.DuelTactics.ObserveMajorItem(brain, it, in tactics, now);
+
+            float waitSec = 0f;
+            int itemTier = 0;
             if (it.Solid == Solid.Not)
             {
-                // Item is taken/awaiting respawn. QC: only rate it if the bot times items and the respawn is
-                // both long enough to be worth predicting AND coming up within a skill-scaled lead window.
+                // Item is taken/awaiting respawn. Controlled by Tactics grade (Low=off, Medium=2.5s coarse,
+                // High=5.0s precision + heard enemy pickups + Duel pre-positioning).
                 if (!timeItems) continue;
-                if (it.ScheduledRespawnTime <= 0f) continue;
-                if (it.RespawnTime < minRespawnDelay) continue;
                 bool isPowerup = IsPowerup(it);
-                // Jittered respawns aren't reliably predictable — but QC exempts powerups (it.respawntimejitter
-                // && !it.itemdef.instanceOfPowerup), since a leading bot still wants to camp the mega/strength.
-                if (it.RespawnTimeJitter != 0f && !isPowerup) continue;
+                float estRespawn;
+                if (major && brain.DuelTactics.TryGetEstimatedRespawn(it, now, in tactics, out float trackedRespawn))
+                {
+                    estRespawn = trackedRespawn;
+                }
+                else
+                {
+                    if (it.ScheduledRespawnTime <= 0f) continue;
+                    if (it.RespawnTime < minRespawnDelay && !major) continue;
+                    if (it.RespawnTimeJitter != 0f && !isPowerup) continue;
+                    estRespawn = it.ScheduledRespawnTime;
+                }
 
-                // Lead time the bot will pre-position by (QC havocbot_goalrating_items): powerups scale
-                // skill/10 up to 6 s; ordinary items only get a 4 s lead from skill 9+.
-                float lead = isPowerup
-                    ? System.Math.Clamp(brain.Skill / 10f, 0f, 1f) * 6f
-                    : (brain.Skill >= 9f ? 4f : 0f);
-                if (major && brain.Skill >= 7)
-                    lead = System.Math.Clamp(rater.TravelTime(it.Origin) + 0.5f, 0f, 8f);
-                if (now < it.ScheduledRespawnTime - lead) continue; // not soon enough to head there yet
+                float travel = rater.TravelTime(it.Origin);
+                float lead = major
+                    ? System.Math.Clamp((float.IsFinite(travel) ? travel : 2f) + tactics.DuelPrepositionLeadSec, 0f, 10f)
+                    : (isPowerup ? System.Math.Clamp(brain.Skill / 10f, 0f, 1f) * 6f : (brain.Skill >= 9f ? 4f : 0f));
+                if (now < estRespawn - lead) continue; // not soon enough to rotate there yet
+                waitSec = System.MathF.Max(0f, estRespawn - now);
+                if (isDuel && tactics.Grade == BotTacticsGrade.High && BotDuelTactics.IsTierOneMajor(it)
+                    && waitSec <= (float.IsFinite(travel) ? travel : 2f) + 3.5f)
+                {
+                    itemTier = 1; // High-tactics Duel: prioritize rotating early to lock down Mega/Powerup!
+                }
             }
 
             var pos = (it.AbsMin + it.AbsMax) * 0.5f;
@@ -373,9 +392,9 @@ public static class BotRoles
             if (!PickableCheckPlayers(brain, org, it, pos)) continue;
 
             float value = ItemValue(brain, it, ref arsenal);
-            if (major && brain.GameTypeNetName is "dm" or "duel" or "tdm") value *= 1.5f;
+            if (major && brain.GameTypeNetName is "dm" or "duel" or "tdm") value *= isDuel && tactics.Grade == BotTacticsGrade.High ? 2.0f : 1.5f;
             rater.Rate(bot.Origin, it, pos, value * ratingScale, 2000f,
-                tier: 0, wait: it.Solid == Solid.Not ? it.ScheduledRespawnTime - now : 0f);
+                tier: itemTier, wait: waitSec);
         }
     }
 
@@ -491,7 +510,9 @@ public static class BotRoles
         if (bot.WaterLevel > WaterLevelWetFeet) return;
 
         // QC the role passes a ratingscale (CTF/KA = 10000, Onslaught offense = 20000); QC multiplies by 0.0001.
-        float ratingScale = scale * 0.0001f;
+        BotTacticsTuning tactics = BotDifficultyProfile.Resolve(brain.Skill).TacticsTuning;
+        BotDuelTactics.ComputeStackFactors(brain, in tactics, out _, out float duelEnemyScale);
+        float ratingScale = scale * 0.0001f * duelEnemyScale;
         float radius2 = radius * radius;
         float maxSpeed2 = Cvars.MaxSpeed * 2f;
         maxSpeed2 *= maxSpeed2;
@@ -636,7 +657,8 @@ public static class BotRoles
             // denies the opponent the resource. High-skill duel bots keep a LOW-rating floor on them so they
             // sweep the majors between fights (rangebias 2000 keeps it to nearby ones) without outranking real
             // needs, enemies, or a genuine low-health detour.
-            if (brain.GameType is Duel && brain.Skill >= 7f && (itemHealth >= 50f || itemArmor >= 50f))
+            if (brain.GameType is Duel && (brain.Skill >= 7f || BotDifficultyProfile.Resolve(brain.Skill).Tactics == BotTacticsGrade.High)
+                && (itemHealth >= 50f || itemArmor >= 50f))
                 value = System.MathF.Max(value, 2500f); // BOT_PICKUP_RATING_LOW
             return value;
         }

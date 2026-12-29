@@ -560,7 +560,7 @@ public static class Cvars
 
         // ---- voting (server/command/vote.qc) ----
         new("sv_vote_call", "1", "allow players to call votes"),
-        new("sv_vote_change", "0", "allow changing a vote after casting"),
+        new("sv_vote_change", "1", "allow changing a vote after casting"),
         new("sv_vote_commands", "restart fraglimit gotomap nextmap endmatch reducematchtime extendmatchtime allready resetmatch kick cointoss movetoauto shuffleteams rebalanceplayer bots nobots votemode", "votable command whitelist"),
         new("sv_vote_command_restriction_votemode", "1;;", "votemode takes a mode and maybe a map"),
         new("sv_vote_menu", "1", "1 = offer players the vote menu, made from sv_vote_commands and sv_vote_menu_file; 0 = no menu, the vote command still works"),
@@ -580,7 +580,7 @@ public static class Cvars
         new("sv_vote_stop", "15", "cooldown after stopping your own vote"),
         new("sv_vote_majority_factor", "0.5", "overall yes-fraction to pass"),
         new("sv_vote_majority_factor_of_voted", "0.5", "yes-fraction of those who voted (at timeout)"),
-        new("sv_vote_no_stops_vote", "0", "caller voting no cancels their own vote"),
+        new("sv_vote_no_stops_vote", "1", "caller voting no cancels their own vote"),
         new("sv_vote_nospectators", "0", "0=spectators vote, 1=except warmup/intermission, 2=never"),
         new("sv_vote_gamestart", "0", "allow vote calling before the match starts"),
         new("sv_vote_limit", "160", "max votable command length (0 = no limit)"), // commands.cfg:361

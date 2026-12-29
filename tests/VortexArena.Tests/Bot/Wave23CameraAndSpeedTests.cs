@@ -438,4 +438,63 @@ public sealed class Wave23CameraAndSpeedTests(ITestOutputHelper output)
         }
         finally { TrainingEnv.ExtraCvars.Clear(); }
     }
+
+    [Fact]
+    public void LiveCtfCamera_IsDeterministicAcrossRepeatedRuns()
+    {
+        (int ticks, int extreme, int sky, int spins, double yawRms, double pitchRms) RunOnce()
+        {
+            int ticks = 0, extreme = 0, sky = 0, spins = 0;
+            const float dt = 1f / 64f;
+            var history = new Dictionary<BotBrain, CameraSample>();
+            TrainingEnv.MouseMetrics metrics = default;
+            int outTicks = 0, outExtreme = 0, outSky = 0, outSpins = 0;
+            TrainingEnv.MouseMetrics outMetrics = default;
+            new Wave23PathfindingAndDecisionTests(output).RunGauntlet(brain =>
+            {
+                if (brain is null)
+                {
+                    outTicks = ticks; outExtreme = extreme; outSky = sky; outSpins = spins; outMetrics = metrics;
+                    ticks = extreme = sky = spins = 0;
+                    metrics = default;
+                    history.Clear();
+                    return;
+                }
+                float pitch = QMath.NormalizeSignedAngle(brain.Bot.ViewAngles.X);
+                var bot = brain.Bot;
+                if (!history.TryGetValue(brain, out var prev))
+                    history.Add(brain, prev = new CameraSample());
+                if (Api.Clock.Time - prev.Time != dt || bot.LastTeleportTime != prev.Teleport
+                    || bot.JumpPadCount > prev.Pads || Vector3.DistanceSquared(bot.Origin, prev.Origin) > 256f * 256f)
+                {
+                    prev.Spin.SeedAtZero();
+                    prev.Mouse = default;
+                }
+                else
+                {
+                    float dyaw = TraversalController.WrapAngle180(bot.ViewAngles.Y - prev.Yaw);
+                    prev.Mouse.Add(dyaw, pitch - prev.Pitch, dt, ref metrics);
+                    if (prev.Spin.AddDelta(dt, dyaw)) spins++;
+                }
+                prev.Yaw = bot.ViewAngles.Y;
+                prev.Pitch = pitch;
+                prev.Origin = bot.Origin;
+                prev.Pads = bot.JumpPadCount;
+                prev.Teleport = bot.LastTeleportTime;
+                prev.Time = Api.Clock.Time;
+                ticks++;
+                if (MathF.Abs(pitch) > 60f) extreme++;
+                if (pitch < -35f && !(brain.LastControlMode == NeuralControlMode.CombatTracking
+                    && brain.Enemy is { IsFreed: false, DeadState: DeadFlag.No } enemy
+                    && enemy.Origin.Z > brain.Bot.Origin.Z + 16f)) sky++;
+            });
+            return (outTicks, outExtreme, outSky, outSpins, outMetrics.YawRms, outMetrics.PitchRms);
+        }
+
+        var first = RunOnce();
+        var second = RunOnce();
+        Assert.Equal(first, second);
+        Assert.Equal(0, first.spins);
+        Assert.Equal(0, first.sky);
+    }
 }

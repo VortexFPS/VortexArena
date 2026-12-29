@@ -1373,10 +1373,10 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>True when a player model can be precached quickly on the loading screen (non-Forge models,
-    /// Forge models already parsed in memory, Forge models whose primary armor DDS cache already sits on disk,
-    /// or any model when slow BC7 compression is off). Cold Forge bot models under BC7 stream cleanly off-thread
-    /// via BackgroundAssetStreamer (pure-managed Bc7Mode6Encoder) after spawn instead of blocking the loading bar
-    /// at 84% for minutes.</summary>
+    /// Forge models already parsed in memory, exported Forge packs under fast S3TC, or built-in Forge models
+    /// whose primary armor DDS cache already sits on disk). Cold built-in Forge bot models stream cleanly
+    /// off-thread via BackgroundAssetStreamer after spawn instead of blocking a first-launch loading screen
+    /// painting up to 18 characters' 2048² sheets from scratch; warm launches hit the disk DDS cache.</summary>
     private bool IsForgeModelReadyForPrecache(string modelPath)
     {
         if (!VortexArena.Common.Gameplay.ForgeModels.IsBuiltin(modelPath)
@@ -1384,7 +1384,8 @@ public sealed partial class NetGame : Node3D
             return true;
         if (_assets is not null && _assets.HasSkeletalParse(modelPath))
             return true;
-        if (!VortexArena.Game.Loaders.AssetSystem.SlowEncoder)
+        if (VortexArena.Common.Gameplay.ForgeModels.IsPack(modelPath)
+            && !VortexArena.Game.Loaders.AssetSystem.SlowEncoder)
             return true;
         if (VortexArena.Common.Gameplay.ForgeModels.IsBuiltin(modelPath)
             && _vfs is not null

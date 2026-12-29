@@ -707,7 +707,7 @@ public sealed class Minelayer : Weapon
                             float distance = QMath.Bound(300f, (actor.Origin - enemy.Origin).Length(), 30000f);
                             float frameTime = 0.05f; // approximate; the QC frametime per bot think interval
                             float threshold = frameTime * QMath.Bound(0f, (10f - skill) * 0.2f, 1f);
-                            if ((float)Random.Shared.NextDouble() / distance * 300f > threshold)
+                            if (Prandom.Float() / distance * 300f > threshold)
                                 wantDetonate = true;
                         }
                     }

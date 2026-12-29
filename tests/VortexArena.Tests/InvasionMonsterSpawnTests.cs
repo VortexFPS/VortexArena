@@ -84,10 +84,7 @@ public class InvasionMonsterSpawnTests : IDisposable
     }
 
     /// <summary>
-    /// Advance the published sim clock past zero. <c>SpawnFromMap</c> sets <c>e.NextThink = time</c>, and
-    /// SV_RunThink treats <c>nextthink ≤ 0</c> as "never scheduled" — so a monster must be spawned at
-    /// <c>time &gt; 0</c> to ever think. The clock published to QC-facing code lags one tick, so two warm-up
-    /// ticks leave <see cref="IGameClock.Time"/> &gt; 0.
+    /// Advance the published sim clock to simulate an Invasion wave spawning mid-match.
     /// </summary>
     private static void WarmUpClock(SimulationLoop sim)
     {

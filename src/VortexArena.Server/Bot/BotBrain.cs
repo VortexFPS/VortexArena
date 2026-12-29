@@ -301,7 +301,7 @@ public sealed partial class BotBrain
         Skill = skill;
         _rng = seed == 0 ? new Random() : new Random(seed);
         Aim = new BotAim(seed);
-        Nav = new BotNavigation();
+        Nav = new BotNavigation(seed);
         Unstuck = new BotUnstuck(this);
 
         // sync hull/view from the entity (QC PL_MIN/PL_MAX, view_ofs)
@@ -661,6 +661,7 @@ public sealed partial class BotBrain
         int s = seed == 0 ? 1 : seed;
         _rng = new Random(s);
         Aim.Reseed(s);
+        Nav.Reseed(s);
     }
 
     /// <summary>Resolved 3-axis difficulty profile (Tactics 1..3, Weapon Skill 1..5, Movement 1..5).</summary>

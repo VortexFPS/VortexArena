@@ -184,7 +184,12 @@ public sealed class BotPopulation
 
     /// <summary>Set the deterministic seed used by subsequently spawned bot brains.</summary>
     /// <remarks>Used by repeatable training/benchmark harnesses; live servers keep the default sequence.</remarks>
-    public void SetBotSeed(int seed) => _seedCounter = seed == 0 ? 1 : seed;
+    public void SetBotSeed(int seed)
+    {
+        int s = seed == 0 ? 1 : seed;
+        _seedCounter = s;
+        _skillRng = new System.Random(unchecked(s * 397 ^ 0x51A7));
+    }
     private float _autoskillNextThink;   // QC autoskill_nextthink (5 s autoskill recheck clock)
     private float _nextDangerTime;        // QC botframe_nextdangertime (danger-detection recompute clock)
     // QC the per-client totalfrags_lastcheck baseline: frags-since-last-autoskill is ScoreFrags - this.
@@ -1187,7 +1192,7 @@ public sealed class BotPopulation
     /// <summary>QC READSKILL(f, w, r) (bot.qc:266-272) for a present cell: <c>stof(argv(prio)) * w</c>. A blank
     /// cell returns 0 (the carried columns both have stock reward factor r = 0, so absent → 0; the random
     /// per-bot variance of the r&gt;0 columns is the documented single-knob skill.modifiers divergence).</summary>
-    private static float ReadSkillColumn(string[] f, int idx, float weight, float randomReward)
+    private float ReadSkillColumn(string[] f, int idx, float weight, float randomReward)
     {
         string s = idx < f.Length ? f[idx].Trim() : "";
         if (s.Length > 0
@@ -1203,7 +1208,7 @@ public sealed class BotPopulation
     }
 
     /// <summary>RNG for the READSKILL random-variance columns (QC <c>random()</c> during bot_setnameandstuff).</summary>
-    private static readonly System.Random _skillRng = new();
+    private System.Random _skillRng = new();
 
 #if VA_BOTPLAYER
     // =============================================================================================

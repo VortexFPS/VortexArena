@@ -53,6 +53,20 @@ public class PauseMenuItemsTests
             .Single(i => i.Group == PauseMenuGroup.Match).Action);
 
     [Fact]
+    public void CallVote_IsDisabledBeforeServerAcceptsPlayer()
+    {
+        PauseMenuItem beforeAccept = Assert.Single(
+            PauseMenuItems.For(new PauseMenuState(false, false, false, false, false, CanVote: false)),
+            i => i.Action == PauseMenuAction.CallVote);
+        Assert.False(beforeAccept.Enabled);
+
+        PauseMenuItem accepted = Assert.Single(
+            PauseMenuItems.For(new PauseMenuState(false, false, false, false, false, CanVote: true)),
+            i => i.Action == PauseMenuAction.CallVote);
+        Assert.True(accepted.Enabled);
+    }
+
+    [Fact]
     public void EveryState_HasTheWaysOut_AndNoRetiredEntries()
     {
         for (int bits = 0; bits < 32; bits++)

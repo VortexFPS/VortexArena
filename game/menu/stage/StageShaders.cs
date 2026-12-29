@@ -10,6 +10,27 @@ namespace VortexArena.Game.Menu.Stage;
 internal static class StageShaders
 {
     /// <summary>
+    /// True when <paramref name="code"/> declares a transparent or non-opaque blended shader (glass, additive glow,
+    /// multiplicative filter, water) that <see cref="MenuStage"/> must keep as-is instead of replacing with an
+    /// opaque relit surface. Opaque character shaders (<c>blend_mix, depth_draw_opaque</c>) and silhouette passes
+    /// (<c>depth_draw_always</c>) are excluded.
+    /// </summary>
+    internal static bool IsTranslucentShaderCode(string? code)
+    {
+        if (string.IsNullOrEmpty(code))
+            return false;
+        if (code.Contains("depth_draw_never", System.StringComparison.Ordinal)
+            || code.Contains("blend_add", System.StringComparison.Ordinal)
+            || code.Contains("blend_mul", System.StringComparison.Ordinal)
+            || code.Contains("blend_sub", System.StringComparison.Ordinal)
+            || code.Contains("blend_premul_alpha", System.StringComparison.Ordinal))
+            return true;
+        return code.Contains("blend_mix", System.StringComparison.Ordinal)
+            && !code.Contains("depth_draw_opaque", System.StringComparison.Ordinal)
+            && !code.Contains("depth_draw_always", System.StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// The alpha-tested form of <see cref="Surface"/>, for grates, fences and leaves: a texel below
     /// <c>alpha_cutoff</c> is a hole. A shader of its own, because a shader that can discard loses the early depth
     /// test on every surface that uses it. The test comes last in the fragment stage: the normal map needs the

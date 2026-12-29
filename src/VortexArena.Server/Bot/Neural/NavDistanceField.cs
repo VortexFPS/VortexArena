@@ -3015,6 +3015,10 @@ public sealed partial class NavDistanceField
     /// </summary>
     public static NavDistanceField Build(NavField field, Vector3 goal, float[]? reuse = null, int[]? reuseNext = null,
         bool allowBlasterClimb = false)
+        => BuildCore(field, goal, reuse, reuseNext, 0, allowBlasterClimb);
+
+    private static NavDistanceField BuildCore(NavField field, Vector3 goal, float[]? reuse, int[]? reuseNext,
+        float walkStep, bool allowBlasterClimb = false)
     {
         SpanIndex index = GetOrBuildSpanIndex(field);
         int total = index.Total;
@@ -3028,8 +3032,9 @@ public sealed partial class NavDistanceField
         }
 
         var result = new NavDistanceField(field, index, dist, nextSpan) { Goal = goal };
-        var climbs = allowBlasterClimb ? index.BlasterEdges(field) : null;
-        bool[]? steps = result._blasterSteps = allowBlasterClimb ? new bool[total] : null;
+        bool useBlaster = allowBlasterClimb && walkStep <= 0;
+        var climbs = useBlaster ? index.BlasterEdges(field) : null;
+        bool[]? steps = result._blasterSteps = useBlaster ? new bool[total] : null;
         if (total == 0) return result;
 
         if (!field.TryCell(goal, out int gx, out int gy)) return result;
@@ -3046,7 +3051,7 @@ public sealed partial class NavDistanceField
         heap.Enqueue(seed, 0f);
 
         _warpCache.TryGetValue(field, out WarpLinks? warps);
-        if (warps is not null && warps.IntoDest.Count == 0) warps = null;
+        if (walkStep > 0 || warps is not null && warps.IntoDest.Count == 0) warps = null;
 
         int[] edgeOffset = index.EdgeOffset;
         int[] edgePred = index.EdgePred;
@@ -3090,6 +3095,12 @@ public sealed partial class NavDistanceField
             for (int e = edgeOffset[cur]; e < edgeEnd; e++)
             {
                 int ni = edgePred[e];
+                // Only ordinary neighbouring steps. A diagonal costs sqrt(2) cells.
+                // Gaps cost >= 2 cells, jump-overs add 64 and harmful spans add 600.
+                if (walkStep > 0 && (edgeCost[e] > NavField.CellSize * 1.415f
+                    || MathF.Abs(index.SettledFloorZ[cur] - index.SettledFloorZ[ni]) > walkStep
+                    || field.SpanAt(ni).Has(NavContent.Lethal | NavContent.Void | NavContent.Harmful)))
+                    continue;
                 float nd = d + edgeCost[e];
                 if (nd < dist[ni])
                 {

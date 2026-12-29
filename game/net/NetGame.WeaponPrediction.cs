@@ -93,7 +93,7 @@ public sealed partial class NetGame
             _weaponTraceCorrections = weapons.Corrections;
             Godot.GD.Print($"[weapontrace] correction {weapons.Corrections}: {weapons.LastDifference}");
         }
-        double now = Godot.Time.GetTicksMsec() * 0.001;
+        double now = VisualClock.Seconds;
         if (now < _weaponTraceNext)
             return;
         _weaponTraceNext = now + 1.0;
@@ -300,7 +300,7 @@ public sealed partial class NetGame
     {
         string name = ResolveScoreboardName(victim);
         if (name.Length > 0)
-            _notifications?.PredictKill(name, typing, Godot.Time.GetTicksMsec() * 0.001);
+            _notifications?.PredictKill(name, typing, VisualClock.Seconds);
     }
 
     /// <summary>The player's own muzzle flash, on the gun in their hands.</summary>

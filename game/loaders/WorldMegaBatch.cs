@@ -1347,10 +1347,13 @@ public static class WorldMegaBatch
         else
         {
             img = tex.GetImage();
-            owned = true;
+            // DummyTextureStorage::texture_2d_get returns the texture's stored image.
+            // Several materials can read the same normal map, so disposing a readback
+            // while tiling one candidate would invalidate every other borrow.
+            owned = !assets.UsesDummyTextureStorage;
             if (img is null || img.IsEmpty())
             {
-                img?.Dispose();
+                if (owned) img?.Dispose();
                 img = null;
                 owned = false;
                 spec = default;

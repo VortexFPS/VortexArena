@@ -129,9 +129,11 @@ choice. A dead player is always shown from outside.
 player and what they are looking at in frame, turns smoothly to track them, and cuts to a new spot when they
 move into another room. With nobody followed in a replay it watches the lowest-id player. It works everywhere:
 native replays, legacy `.dem` playback ([Legacy Xonotic Mode](LEGACY-MODE.md)), a relay, and live spectating
-on a normal server (set `cl_camera_director action` and follow someone; the server decides who:
-`camera_follow next` or `+attack` asks it for the next player, `camera_follow none` or `+attack2` goes back to
-free flight; `prev` and a player number only work in a replay). It never replaces a playing client's own view.
+on a normal server. Set `cl_camera_director action` and follow someone. The server picks eligible players.
+`camera_follow next` or `+attack` selects the next player, `camera_follow prev` selects the previous player,
+and `camera_follow none` or `+attack2` returns to free flight. With the default binds, scroll up or down to cycle
+while following. In free flight the wheel changes speed. Selecting a player by number requires a replay.
+The director never replaces a playing client's own view.
 Legacy *live* connections to stock Xonotic servers do not have it yet (only legacy `.dem` playback does).
 
 How it chooses (spec: `planning/specs/demo-replay-and-spectator.md` §8 "Action camera"):

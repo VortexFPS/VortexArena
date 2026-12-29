@@ -329,6 +329,7 @@ public sealed partial class ServerNet : IDisposable
         // its own DeltaTime) — DP's process-queued-client-moves; false = the legacy one-command-per-tick path.
         public bool PerFrameInput;
         public MovementTimeBudget MoveBudget;
+        public int FollowStep;
 
         // The input resolved for the current sim tick + the sim time it was resolved at. GameWorld pulls
         // InputProvider TWICE per tick (movement + the W_WeaponFrame driver); we dequeue/ack only on the first
@@ -1144,13 +1145,29 @@ public sealed partial class ServerNet : IDisposable
                 attack = (b & InputButtons.Attack) != 0;
                 attack2 = (b & InputButtons.Attack2) != 0;
             }
-            if (!_world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2) && st.MustPlay)
+            int step = st.FollowStep;
+            st.FollowStep = 0;
+            if (!_world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2, step) && st.MustPlay)
             {
                 // The roster has released the seat. Stop sending snapshots during the rejection linger.
                 st.Accepted = false;
                 RejectAndDropLater(st.PeerId, "Could not join the match. This server does not accept spectators.");
             }
         }
+    }
+
+    // Record fresh commands only. A later movement sample in the same batch must not
+    // erase a wheel tick, and replaying the last command on starvation must not repeat it.
+    private static void CaptureFollowStep(PeerState st, Player player, ref InputCommand cmd)
+    {
+        if (!player.IsObserver) return;
+        int step = player.Spectatee is null ? 0 : SpectatorRules.FollowStep(cmd.Impulse);
+        if (step != 0)
+            cmd.Impulse = 0; // consumed here, not a change to flight speed
+        if ((cmd.TypedButtons & InputButtons.SpectatePrevious) != 0)
+            step = -1;
+        if (step != 0)
+            st.FollowStep = step;
     }
 
     // =====================================================================================
@@ -3283,6 +3300,7 @@ public sealed partial class ServerNet : IDisposable
             cmd = st.Pending.Dequeue();
             var san = SanitizeClientCommand(p, ref cmd, now, _world.Simulation.FrameTime, _world.Simulation.FrameTime);
             RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
+            CaptureFollowStep(st, p, ref cmd);
             st.Last = cmd;
             st.HasLast = true;
             st.LastProcessedSeq = cmd.Seq;     // ack cursor: highest input we've applied
@@ -3381,6 +3399,7 @@ public sealed partial class ServerNet : IDisposable
             RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
             float dt = cmd.DeltaTime;
 
+            CaptureFollowStep(st, p, ref cmd);
             st.Last = cmd;
             st.HasLast = true;
             st.LastProcessedSeq = cmd.Seq;
@@ -5238,6 +5257,9 @@ public sealed partial class ServerNet : IDisposable
         // owns the follow (relay / remote viewer), the follow in the spectatee field; a local replay's own camera keeps
         // "observing" there (followedId 0). Null everywhere else (ServerNet.DemoLive.cs, ReplayFollowView.Select).
         VortexArena.Net.Demo.DemoPlayerView? followed = ReplayFollowedView(st, out int followedId);
+        // A death can occur after observer think. Keep the player id across that edge,
+        // but never send the observer's last copied weapon in free flight or on a corpse.
+        Player? watched = p.Spectatee is { IsObserver: false } target ? target : null;
         w.WriteVector(p.Origin, VortexArena.Net.NetPrecision.Float);
         w.WriteVector(p.Velocity, VortexArena.Net.NetPrecision.Float);
         w.WriteBool(p.OnGround);
@@ -5250,11 +5272,11 @@ public sealed partial class ServerNet : IDisposable
         // client, so `hidden` in EquipNetworkedWeapon (Health <= 0) stayed false and the first-person weapon
         // model kept drawing through the whole death — but only after a /kill, since a normal frag leaves health
         // only slightly negative and round-trips fine. Clamp (preserving sign) instead of truncating.
-        w.WriteShort(System.Math.Clamp(followed?.Health ?? (int)p.Health, short.MinValue, short.MaxValue));
+        w.WriteShort(System.Math.Clamp(followed?.Health ?? (int)(watched ?? p).Health, short.MinValue, short.MaxValue));
         w.WriteShort(System.Math.Clamp(followed?.Armor ?? (int)p.ArmorValue, short.MinValue, short.MaxValue));
         // A busy or dropping weapon keeps its physical m_weapon on screen until the slot actually clears.
         w.WriteShort(followed?.WeaponId ?? (p.IsObserver
-            ? (p.Spectatee is { IsDead: false, IsObserver: false } observed ? HeldWeaponId(observed) : p.ActiveWeaponId)
+            ? (watched is { IsDead: false } ? HeldWeaponId(watched) : -1)
             : HeldWeaponId(p)));
 
         // QC STAT(RESPAWN_TIME) (server/client.qc:2419-2436): the dead-player respawn countdown / "press fire"
@@ -5269,8 +5291,8 @@ public sealed partial class ServerNet : IDisposable
         int spec;
         if (followedId != 0)
             spec = followedId;           // [T78 recorder gaps] following a recorded player in a replay
-        else if (p.Spectatee is { } tgt && !tgt.IsDead && !tgt.IsObserver)
-            spec = NetIdFor(tgt);
+        else if (watched is not null)
+            spec = NetIdFor(watched);
         else if (p.IsObserver)
             spec = NetIdFor(p);          // observing (not following anyone)
         else

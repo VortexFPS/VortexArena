@@ -39,7 +39,7 @@ public class InputCommandImpulseTests
             Forward = 1f,
             Side = -1f,
             Up = 0f,
-            Buttons = (int)(InputButtons.Attack | InputButtons.Jump | InputButtons.Drag),
+            Buttons = (int)(InputButtons.Attack | InputButtons.Jump | InputButtons.Drag | InputButtons.SpectatePrevious),
             Impulse = 230, // weapon_byid_0 (common/impulses/all.qh) — a real weapon-select impulse
             DeltaTime = 1f / 72f,
         };

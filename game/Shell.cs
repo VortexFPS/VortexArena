@@ -393,7 +393,7 @@ public partial class Shell : Node
             }, help);
         }
         RegisterCameraCommand("camera_director", "camera_director [name|list|none] — show, list or pick the camera director (sets cl_camera_director)");
-        RegisterCameraCommand("camera_follow", "camera_follow [next|prev|<id>|none|free|view] — the player the follow and action cameras watch (free: to free flight and back; view: first person / orbit; live: next and none only)");
+        RegisterCameraCommand("camera_follow", "camera_follow [next|prev|<id>|none|free|view] — live: next or prev cycles players, none flies free. Replay also supports player IDs and switching view.");
 
         // --- the mod sandbox's draw layer (planning/specs/modding.md). Above the match HUD (layer 5), below
         //     the menu (10): a mod draws over the game, never over the menu or the console. Inert until a mod

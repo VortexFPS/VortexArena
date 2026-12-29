@@ -1021,11 +1021,11 @@ public static class TraversalController
             else
             {
                 state.GroundedBhopTicks++;
-                if (mt.NonObstacleJumpSuppressChance > 0f && !transitExempt && !climbJumpExempt && !gapJumpExempt && buttonJump)
+                if (mt.NonObstacleJumpSuppressChance > 0f && ordinaryFlat && buttonJump)
                 {
                     // Basic / Casual movement: enforce a time-based cooldown on voluntary flat-ground bunnyhops
                     // so Basic noobs walk normally (~360 qu/s) and rarely bunnyhop, while STILL jumping
-                    // immediately over any real obstacle, step, gap, or stuck edge (xySpeed < 160).
+                    // immediately over any real obstacle, step, gap, unclassified edge, or stuck corner (xySpeed < 160).
                     if (xySpeed > 160f)
                     {
                         if (now < state.BasicJumpCooldownUntil)
@@ -1062,7 +1062,8 @@ public static class TraversalController
             && buttonJump
             && !impulseVeto
             && !state.ExcludedProStrafe
-            && state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+            && (state.OwnerMode == TraversalOwnerMode.OrdinaryTraversal
+                || (hasMoveTuning && passiveWeaponTick && !(state.ValidatedWeaponGapActive && state.WeaponCameraActive)))
             && !transitExempt
             && !climbJumpExempt
             && !gapJumpExempt
@@ -1847,16 +1848,16 @@ public static class TraversalController
                 return false;
         }
 
-        // 2. Verify ballistic velocity landing safety: NEVER auto-bhop or accelerate straight into void,
-        //    lava/slime, a deep lethal drop, or a lethal trigger_hurt box (solid walls are okay while
-        //    airborne because CPM AirControl bends velocity around hallway corners).
-        float velCheckDist = Math.Clamp(xySpeed * 0.42f + 48f, 96f, 320f);
+        // 2. Verify ballistic velocity landing safety over the FULL jump distance (xySpeed * 0.65s + 64 qu,
+        //    covering >= 454 qu at 600 qu/s!): NEVER auto-bhop or accelerate straight into void, lava/slime,
+        //    a deep lethal drop, or a lethal trigger_hurt box.
+        float velCheckDist = Math.Clamp(xySpeed * 0.65f + 64f, 128f, 480f);
         float hullH = bot.IsDucked ? 49f : 69f;
         float startFloorZ = field.GroundHeight(bot.Origin, bot.Origin.Z - NavDistanceField.OriginAboveFloor);
         bool hasHurt = field.LethalHurtBoxes.Length > 0;
         {
             float vPrevX = bot.Origin.X, vPrevY = bot.Origin.Y, vPrevZ = startFloorZ;
-            int vSteps = Math.Max(3, (int)MathF.Ceiling(velCheckDist / 48f));
+            int vSteps = Math.Max(4, (int)MathF.Ceiling(velCheckDist / 48f));
             for (int i = 1; i <= vSteps; i++)
             {
                 float d = MathF.Min(velCheckDist, i * 48f);
@@ -1884,8 +1885,13 @@ public static class TraversalController
                 }
                 else
                 {
-                    // Solid wall column along velocity: safe only if airborne with corner air-control.
+                    // Missing lower floor: safe ONLY if airborne with corner air-control AND a real solid wall
+                    // stands ahead over safe ground (never treat an upper overhang over void as safe!).
                     if (bot.OnGround || !mt.EnableCornerAirControl)
+                        return false;
+                    if (!field.TrySampleBelow(new Vector3(vPrevX, vPrevY, vPrevZ + BotNavigation.StepHeight), out FloorSpan under)
+                        || !under.Has(NavContent.Standable)
+                        || under.Has(NavContent.Harmful | NavContent.Lethal | NavContent.Void | NavContent.Lava | NavContent.Slime))
                         return false;
                     break;
                 }
@@ -2417,12 +2423,21 @@ public static class TraversalController
 
                     if (hit < 0)
                     {
-                        // Hitting a vertical pit face over void/hazard drops into the pit (unsafe);
-                        // hitting a solid wall over safe standable floor is a safe wall block (not a cliff overshoot).
+                        // No floor at or below probeMaxZ: only safe when a genuine solid wall blocks us over safe
+                        // standable floor; if no wall blocks the swept path (flying beneath an upper ledge over void),
+                        // treat as UNSAFE!
                         if (!field.TrySampleBelow(new Vector3(prevX, prevY, prevZ + BotNavigation.StepHeight), out FloorSpan underPrev))
                             return true;
                         if (underPrev.Has(FatalMask) || !underPrev.Has(NavContent.Standable) || (prevZ - underPrev.FloorZ > 400f))
                             return true;
+                        if (Api.Services is not null)
+                        {
+                            var wallCheck = Api.Trace.Trace(
+                                new Vector3(prevX, prevY, prevZ + 24f), Vector3.Zero, Vector3.Zero,
+                                new Vector3(px, py, pz + 24f), MoveFilter.NoMonsters, bot);
+                            if (wallCheck.Fraction >= 0.99f)
+                                return true; // open air under an upper platform over void — NOT a solid wall!
+                        }
                         return false;
                     }
 
@@ -2470,7 +2485,12 @@ public static class TraversalController
                 }
             }
             if (!below.HasValue)
-                return false; // solid wall ahead
+            {
+                if (!field.TrySampleBelow(new Vector3(prevX, prevY, prevZ + BotNavigation.StepHeight), out FloorSpan underEnd)
+                    || underEnd.Has(FatalMask) || !underEnd.Has(NavContent.Standable) || (prevZ - underEnd.FloorZ > 400f))
+                    return true;
+                return false; // solid wall ahead over safe floor
+            }
             FloorSpan bsp = below.Value;
             if (bsp.Has(FatalMask) || !bsp.Has(NavContent.Standable) || (prevZ - bsp.FloorZ > 400f))
                 return true;

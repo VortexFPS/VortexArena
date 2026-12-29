@@ -196,6 +196,7 @@ public static class BotObjectiveRoles
             && tactics.CarrierDynamicEvade && brain.CtfCarrierSheltering
             && IsCarrierShelterCompromised(brain, bot, brain.CtfCarrierShelterPos))
         {
+            brain.CtfCarrierShelterCompromised = true;
             brain.CtfCarrierShelterUntil = 0f;
             brain.ForceGoalRating();
         }
@@ -210,7 +211,7 @@ public static class BotObjectiveRoles
             bool shouldShelter = home.Status != FlagStatus.AtBase
                 && tactics.CarrierCoverShelter
                 && Vector3.DistanceSquared(from, home.HomeOrigin) <= 768f * 768f;
-            if (shouldShelter && TryPickCarrierShelterSpot(brain, home, away, in tactics, out Vector3 shelterPos))
+            if (shouldShelter && TryPickCarrierShelterSpot(brain, rater, home, away, in tactics, out Vector3 shelterPos))
             {
                 brain.CtfCarrierSheltering = true;
                 rater.Rate(from, null, shelterPos, 10000, 10000, 2);
@@ -218,6 +219,7 @@ public static class BotObjectiveRoles
             else
             {
                 brain.CtfCarrierSheltering = false;
+                brain.CtfCarrierShelterCompromised = false;
                 rater.Rate(from, home.Status == FlagStatus.AtBase ? home.Entity : null, home.HomeOrigin, 10000, 10000, 2);
             }
             if (bot.Health <= 25 && brain.Neural?.Field is { } field
@@ -337,10 +339,11 @@ public static class BotObjectiveRoles
     /// Zero heap allocations.
     /// </summary>
     private static bool TryPickCarrierShelterSpot(
-        BotBrain brain, FlagState home, FlagState away, in BotTacticsTuning tactics, out Vector3 shelterPos)
+        BotBrain brain, GoalRater rater, FlagState home, FlagState away, in BotTacticsTuning tactics, out Vector3 shelterPos)
     {
         float now = Api.Services is not null ? Api.Clock.Time : 0f;
-        if (brain.CtfCarrierSheltering && now < brain.CtfCarrierShelterUntil)
+        // Retain current safe shelter until compromised (never force an unthreatened hidden carrier to vacate cover).
+        if (brain.CtfCarrierSheltering && !brain.CtfCarrierShelterCompromised && now < brain.CtfCarrierShelterUntil)
         {
             shelterPos = brain.CtfCarrierShelterPos;
             return true;
@@ -359,7 +362,7 @@ public static class BotObjectiveRoles
         NavDistanceField? homeRoute = field is not null
             ? NavDistanceField.Request(field, homeOrg, null)?.Route : null;
 
-        bool hasPrev = brain.CtfCarrierSheltering;
+        bool forceRelocate = brain.CtfCarrierSheltering && brain.CtfCarrierShelterCompromised;
         Vector3 prevShelter = brain.CtfCarrierShelterPos;
         float bestScore = float.NegativeInfinity;
         Vector3 bestPos = default;
@@ -369,6 +372,7 @@ public static class BotObjectiveRoles
         const int AngleSteps = 12;
         const float AngleStepRad = MathF.Tau / AngleSteps;
         const NavContent UnsafeMask = NavContent.Void | NavContent.Lethal | NavContent.Harmful | NavContent.Lava | NavContent.Slime;
+        const int LiquidHazards = Engine.Collision.SuperContents.Lava | Engine.Collision.SuperContents.Slime | Engine.Collision.SuperContents.Sky;
 
         for (int ri = 0; ri < radii.Length; ri++)
         {
@@ -384,7 +388,8 @@ public static class BotObjectiveRoles
                     if (!field.TryProjectSurfaceGoal(surfaceProbe, out cand))
                         continue;
                     if (!field.TrySampleBelow(new Vector3(cand.X, cand.Y, cand.Z + 16f), out FloorSpan sp)
-                        || !sp.Has(NavContent.Standable) || sp.Has(UnsafeMask))
+                        || !sp.Has(NavContent.Standable) || sp.Has(UnsafeMask)
+                        || sp.Clearance < NavField.MinStandClearance)
                         continue;
                     if (homeRoute is not null)
                     {
@@ -392,6 +397,9 @@ public static class BotObjectiveRoles
                         if (routeDist >= NavDistanceField.Unreachable || routeDist > 768f)
                             continue;
                     }
+                    // Verify route from carrier's current position into the shelter spot as well.
+                    if (!float.IsFinite(rater.TravelTime(cand)))
+                        continue;
                 }
                 else
                 {
@@ -404,6 +412,14 @@ public static class BotObjectiveRoles
                         cand = reach.Fraction < 1f
                             ? homeOrg + (raw - homeOrg) * MathF.Max(0f, reach.Fraction - 0.1f)
                             : raw;
+                        // Verify solid non-hazard floor beneath the candidate (never shelter over open void!).
+                        var down = Api.Trace.Trace(cand + new Vector3(0f, 0f, 16f), Vector3.Zero, Vector3.Zero,
+                            cand - new Vector3(0f, 0f, 128f), MoveFilter.NoMonsters, bot);
+                        if (down.StartSolid || down.Fraction >= 1f || down.PlaneNormal.Z < 0.7f)
+                            continue;
+                        if ((Api.Trace.PointContents(down.EndPos + new Vector3(0f, 0f, 8f)) & LiquidHazards) != 0)
+                            continue;
+                        cand = new Vector3(cand.X, cand.Y, down.EndPos.Z + NavDistanceField.OriginAboveFloor);
                     }
                     else
                     {
@@ -454,8 +470,8 @@ public static class BotObjectiveRoles
                 score += backDot * 350f;
                 score -= MathF.Abs(distHome - 320f) * 0.6f;
 
-                // 4. On High dynamic evade, rotate away from a compromised previous shelter spot.
-                if (hasPrev && tactics.CarrierDynamicEvade
+                // 4. On High dynamic evade, rotate away from a compromised previous shelter spot ONLY when threatened.
+                if (forceRelocate && tactics.CarrierDynamicEvade
                     && Vector3.DistanceSquared(cand, prevShelter) < 192f * 192f)
                     score -= 900f;
 
@@ -475,7 +491,8 @@ public static class BotObjectiveRoles
         }
 
         brain.CtfCarrierShelterPos = bestPos;
-        brain.CtfCarrierShelterUntil = now + 1.5f;
+        brain.CtfCarrierShelterUntil = now + 2.5f;
+        brain.CtfCarrierShelterCompromised = false;
         shelterPos = bestPos;
         return true;
     }

@@ -22,6 +22,8 @@ public sealed class BotDifficulty3AxisTests
         var cw = world ?? new CollisionWorld();
         var es = new EngineServices(cw);
         Api.Services = es;
+        GameRegistries.Bootstrap();
+        Cvars.RegisterDefaults();
         Cvars.Set(BotDifficultyProfile.TacticsCvar, "0");
         Cvars.Set(BotDifficultyProfile.WeaponCvar, "0");
         Cvars.Set(BotDifficultyProfile.MovementCvar, "0");
@@ -51,6 +53,8 @@ public sealed class BotDifficulty3AxisTests
             Team = team,
             IsBot = isBot,
             Flags = EntFlags.Client | EntFlags.OnGround,
+            TakeDamage = DamageMode.Aim,
+            Solid = Solid.SlideBox,
             Origin = origin,
             ViewOfs = new Vector3(0, 0, 22),
             Health = health,
@@ -336,5 +340,100 @@ public sealed class BotDifficulty3AxisTests
         opponent.SetResourceExplicit(ResourceType.Armor, 0f);
         BotDuelTactics.ComputeStackFactors(highBrain, in highTactics, out float strongItemScale, out float strongEnemyScale);
         Assert.True(strongEnemyScale > 1.4f && strongEnemyScale > weakEnemyScale);
+    }
+
+    [Fact]
+    public void AuditF1_ExpertAndAimbotAcquireLongRangeTargetsAt1200Units()
+    {
+        SetupWorld();
+        var bot = MakePlayer(Teams.Red, new Vector3(0, 0, 24), isBot: true);
+        var farEnemy = MakePlayer(Teams.Blue, new Vector3(1200, 0, 24), isBot: false, health: 100f, armor: 100f);
+        var players = new List<Player> { bot, farEnemy };
+
+        foreach (int grade in new[] { 4, 5 })
+        {
+            Cvars.Set(BotDifficultyProfile.WeaponCvar, grade.ToString());
+            bot.Enemy = null;
+            var brain = new BotBrain(bot, skill: 9f) { PlayerProvider = () => players };
+            brain.Think(bot, 1f / 64f);
+            Assert.Same(farEnemy, bot.Enemy);
+        }
+    }
+
+    [Fact]
+    public void AuditF3F5F6_ExplicitWeaponGradeDecoupledFromLegacySkillAndDryComboReselects()
+    {
+        SetupWorld();
+        // F6: Grade 1 Novice with legacy skill=101 must NOT snap-fire like a Superbot.
+        Cvars.Set(BotDifficultyProfile.WeaponCvar, "1");
+        BotWeaponTuning novice = BotDifficultyProfile.GetWeaponTuning(BotWeaponGrade.Novice);
+        var aim = new BotAim(seed: 42) { ViewAngles = new Vector3(0, 90, 0) };
+        aim.Reset(0f);
+        float yr = 0f, pr = 0f;
+        aim.AdvanceCombatTrack(new Vector3(1, 0, 0), Vector3.Zero, in novice, skill: 101f, 1f / 64f, 0.01f, 0.05f, ref yr, ref pr, 0f, null);
+        Assert.True(MathF.Abs(TraversalController.WrapAngle180(aim.ViewAngles.Y - 0f)) > 50f,
+            $"Explicit Grade 1 Novice must not instant-snap at legacy skill=101 (yaw={aim.ViewAngles.Y})");
+
+        // F5: Combo lockout must NOT retain a weapon whose ammo just ran dry.
+        Cvars.Set(BotDifficultyProfile.WeaponCvar, "5");
+        var bot = MakePlayer(Teams.Red, Vector3.Zero, isBot: true);
+        var enemy = MakePlayer(Teams.Blue, new Vector3(500, 0, 24), isBot: false);
+        var blaster = Weapons.ByName("blaster")!;
+        var vortex = Weapons.ByName("vortex")!;
+        bot.OwnedWeaponSet = WepSet.FromWeapon(blaster) | WepSet.FromWeapon(vortex);
+        bot.SetResourceExplicit(ResourceType.Cells, 20f);
+        var brain = new BotBrain(bot, skill: 9f) { PlayerProvider = () => new List<Player> { bot, enemy } };
+        brain.ChooseWeapon(enemy);
+        Assert.Same(vortex, brain.ChosenWeapon);
+        // Drain cells completely and re-choose immediately: must switch off dry Vortex even inside combo window.
+        bot.SetResourceExplicit(ResourceType.Cells, 0f);
+        brain.ChooseWeapon(enemy);
+        Assert.Same(blaster, brain.ChosenWeapon);
+    }
+
+    [Fact]
+    public void AuditF10F11_CarrierShelterRequiresGroundAndMediumDuelIgnoresUnobservedFarMajor()
+    {
+        // F10: Floor ends at X=1100; Red home is at X=1000 -> shelter must NEVER land on unsupported void past X=1100.
+        var cw = new CollisionWorld();
+        cw.AddBrush(Brush.FromBox(new Vector3(-1200, -800, -64), new Vector3(1100, 800, 0), SuperContents.Solid));
+        cw.BuildGrid();
+        var es = SetupWorld(cw);
+        Cvars.Set(BotDifficultyProfile.TacticsCvar, "3");
+        var ctf = new Ctf();
+        var red = ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 24));
+        var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 24));
+        ctf.Activate();
+        var carrier = MakePlayer(Teams.Red, new Vector3(800, 0, 24), isBot: true);
+        var thief = MakePlayer(Teams.Blue, new Vector3(-200, 0, 24), isBot: true);
+        ctf.FlagTouch(blue.Entity!, carrier);
+        ctf.FlagTouch(red.Entity!, thief);
+        var brain = new BotBrain(carrier, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => new List<Player> { carrier, thief } };
+        var rater = new GoalRater();
+        BotObjectiveRoles.RoleCtf(brain, rater);
+        Assert.True(rater.HasGoal);
+        var down = Api.Trace.Trace(rater.Best.Position + new Vector3(0, 0, 16), Vector3.Zero, Vector3.Zero,
+            rater.Best.Position - new Vector3(0, 0, 128), MoveFilter.NoMonsters, carrier);
+        Assert.True(down.Fraction < 1f && down.PlaneNormal.Z >= 0.7f,
+            $"Shelter spot {rater.Best.Position} must have solid supporting floor beneath it");
+
+        // F11: Medium Duel tactics must NOT read authoritative ScheduledRespawnTime for an unobserved 1200-unit Mega.
+        Cvars.Set(BotDifficultyProfile.TacticsCvar, "2");
+        var duel = new Duel();
+        var duelBot = MakePlayer(Teams.None, Vector3.Zero, isBot: true);
+        Entity farMega = es.EntityTable.Spawn();
+        farMega.ClassName = "item_health_mega";
+        farMega.Flags = EntFlags.Item;
+        farMega.Solid = Solid.Not;
+        farMega.RespawnTime = 30f;
+        farMega.ScheduledRespawnTime = 2.0f;
+        farMega.Origin = new Vector3(1200, 0, 24);
+        farMega.SetResourceExplicit(ResourceType.Health, 100f);
+
+        var medBrain = new BotBrain(duelBot, skill: 5f) { GameType = duel, GameTypeNetName = "duel", PlayerProvider = () => new List<Player> { duelBot } };
+        var medRater = new GoalRater();
+        medRater.Start();
+        BotRoles.GoalrateItems(medBrain, medRater, duelBot.Origin, 10000f);
+        Assert.False(medRater.HasGoal, "Medium tactics must not time an unobserved major item 1200 units away");
     }
 }

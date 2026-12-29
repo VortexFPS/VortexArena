@@ -225,6 +225,16 @@ public readonly record struct BotDifficultyProfile(
     /// <summary>True when any explicit per-axis weapon cvar override is configured.</summary>
     public static bool HasExplicitWeaponOverride => ReadRawOverrides().Weapon is >= 1 and <= 5;
 
+    /// <summary>Representative 0..10 skill scalar for a Weapon Skill grade (decouples overrides from legacy skill).</summary>
+    public static float EffectiveSkillForWeapon(BotWeaponGrade grade) => grade switch
+    {
+        BotWeaponGrade.Novice => 1f,
+        BotWeaponGrade.Casual => 3.5f,
+        BotWeaponGrade.Skilled => 5.5f,
+        BotWeaponGrade.Expert => 8f,
+        _ => 10f,
+    };
+
     public BotWeaponTuning WeaponTuning => GetWeaponTuning(Weapon);
     public BotMovementTuning MovementTuning => GetMovementTuning(Movement);
     public BotTacticsTuning TacticsTuning => GetTacticsTuning(Tactics);

@@ -271,8 +271,8 @@ public sealed class BotAim
         exact.X = QMath.Clamp(-QMath.NormalizeSignedAngle(exact.X), -tuning.MaxCombatPitchDeg, tuning.MaxCombatPitchDeg);
         exact.Z = 0f;
 
-        // Superbot (skill > 100): exact zero-error snap and immediate fire.
-        if (skill > SuperbotSkill)
+        // Superbot (skill > 100): exact zero-error snap and immediate fire (unless explicit bot_weapon_skill overrides it).
+        if (skill > SuperbotSkill && !BotDifficultyProfile.HasExplicitWeaponOverride)
         {
             ViewAngles = exact;
             yawRate = 0f;
@@ -283,6 +283,10 @@ public sealed class BotAim
         }
 
         // Smoothly drifting aim error scaled strictly by Weapon Skill grade (6.5 deg Novice -> 0.08 deg Aimbot).
+        // When an explicit weapon override is set, keep noise strictly on the grade's scale (no legacy skill leakage).
+        float effSkill = BotDifficultyProfile.HasExplicitWeaponOverride
+            ? BotDifficultyProfile.EffectiveSkillForWeapon(tuning.Grade)
+            : skill;
         if (now >= _badAimTime)
         {
             float refresh = tuning.Grade >= BotWeaponGrade.Expert ? 0.14f : 0.25f;
@@ -346,7 +350,7 @@ public sealed class BotAim
             }
             else
             {
-                ArmFireTimer(normDir, origin, skill, now, scaledCone);
+                ArmFireTimer(normDir, origin, effSkill, now, scaledCone);
             }
         }
     }
@@ -354,12 +358,11 @@ public sealed class BotAim
     /// <summary>
     /// Compute an aim DIRECTION that arcs a gravity-affected projectile onto <paramref name="leadPoint"/>
     /// (QC findtrajectorywithleading for the mortar/nade lob). Solves the ballistic launch elevation for the
-    /// given <paramref name="shotSpeed"/> and <paramref name="gravity"/> so the shot drops onto the target:
-    /// it keeps the horizontal aim straight at the lead point and raises the vertical component by the
-    /// gravity drop over the projectile's flight time. Falls back to the straight-line direction if the
-    /// target is out of ballistic range (too far to reach at this speed).
+    /// given <paramref name="shotSpeed"/>, <paramref name="gravity"/>, and optional upward launch bias
+    /// (<paramref name="launchUpSpeed"/>, e.g. Mortar's <c>SpeedUp = 200</c>) so the shot drops onto the target.
+    /// Falls back to the straight-line direction if the target is out of ballistic range.
     /// </summary>
-    public Vector3 BallisticArc(Vector3 leadPoint, float shotSpeed, float gravity)
+    public Vector3 BallisticArc(Vector3 leadPoint, float shotSpeed, float gravity, float launchUpSpeed = 0f)
     {
         Vector3 delta = leadPoint - ShotOrigin;
         var flat = new Vector3(delta.X, delta.Y, 0f);
@@ -369,10 +372,9 @@ public sealed class BotAim
             return straight;
 
         // flight time to cover the horizontal distance at the projectile's horizontal speed.
-        // (approximate the horizontal speed as the full shot speed; the elevation refines below.)
         float flightTime = flatDist / shotSpeed;
-        // gravity drop over that time: rise the aim point by 0.5*g*t^2 so the projectile falls onto target.
-        float drop = 0.5f * gravity * flightTime * flightTime;
+        // Compensate gravity drop MINUS any inherent upward velocity bias (Mortar SpeedUp adds v_up * t).
+        float drop = 0.5f * gravity * flightTime * flightTime - launchUpSpeed * flightTime;
         Vector3 aimPoint = leadPoint + new Vector3(0f, 0f, drop);
         Vector3 dir = QMath.Normalize(aimPoint - ShotOrigin);
 

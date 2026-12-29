@@ -1189,9 +1189,9 @@ public sealed partial class BotBrain
     private float _combatTargetAcquiredTime;
     private bool _combatLosClear;
 
-    // Zero-allocation 2-second unwrapped-yaw spin guard for live neural play: lets bots flick fast
-    // (<=180 deg) and track strafing targets cleanly at Grade 5 Aimbot / Speedrunner rates while
-    // smoothly preventing robotic >=360 deg tornado spins inside any 2.0-second window.
+    // Zero-allocation 2-second unwrapped-yaw spin guard for live neural play: prevents robotic >=360 deg
+    // traversal/target-whipping spins inside a 2s window while exempting verified continuous single-target
+    // close-range circle-strafe tracking so duels never freeze yaw.
     private bool _spinSeeded;
     private float _spinLastTime;
     private float _spinLastYaw;
@@ -1234,15 +1234,16 @@ public sealed partial class BotBrain
         fireDir = lead - Aim.ShotOrigin;
         lobbed = shotSpeed > 0f && CurrentWeaponIsLobbed();
         if (lobbed)
-            fireDir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity());
+            fireDir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity(), CurrentWeaponLaunchUpSpeed());
 
-        maxDev = Aim.MaxFireDeviation(lead, Skill, ChosenWeapon?.BotAimAccurate() ?? true);
+        maxDev = Aim.MaxFireDeviation(lead, EffectiveWeaponSkill(), ChosenWeapon?.BotAimAccurate() ?? true);
     }
 
     // Skill-scaled 64 Hz live combat aiming & trigger update (fixes the 175 deg/s Unhuman regression).
     private Vector3 AdvanceLiveCombatView(Vector3 view, float dt, float now, Entity? enemy, bool updateFireButtons, ref MovementInput repeat)
     {
         BotWeaponTuning wt = Difficulty.WeaponTuning;
+        float effSkill = EffectiveWeaponSkill();
         if (enemy is { IsFreed: false, DeadState: DeadFlag.No })
         {
             if (!ReferenceEquals(_combatTrackedEnemy, enemy))
@@ -1254,7 +1255,7 @@ public sealed partial class BotBrain
             Aim.ViewAngles = view;
             ComputeLiveCombatFireSolution(Bot, enemy, in wt, out Vector3 fireDir, out float maxDev, out bool lobbed, out Vector3 aimPoint);
             Aim.AdvanceCombatTrack(
-                fireDir, Bot.Origin, in wt, Skill, dt, now, maxDev,
+                fireDir, Bot.Origin, in wt, effSkill, dt, now, maxDev,
                 ref _combatYawRate, ref _combatPitchRate, _combatTargetAcquiredTime, enemy);
 
             if (updateFireButtons)
@@ -1336,7 +1337,7 @@ public sealed partial class BotBrain
 
         float yaw = TraversalController.WrapAngle360(Bot.ViewAngles.Y);
         float boundedYaw = yaw;
-        if (IntentOverride is null && ScenarioDestinationProvider is null && Api.Services is not null)
+        if (!IsTrainingOrBench && Api.Services is not null)
         {
             float now = Api.Clock.Time;
             bool reset = !_spinSeeded
@@ -1367,21 +1368,29 @@ public sealed partial class BotBrain
                 float winMin = MathF.Min(_spinB0Min, MathF.Min(_spinB1Min, _spinB2Min));
                 float winMax = MathF.Max(_spinB0Max, MathF.Max(_spinB1Max, _spinB2Max));
                 float dyaw = TraversalController.WrapAngle180(yaw - _spinLastYaw);
+                float tickDt = Math.Clamp(now - _spinLastTime, 1f / 240f, 0.1f);
+                // Smoothly taper sustained monotonic same-direction turning past 210 deg down to 160 deg/s
+                // instead of slamming into a hard stop, while still capping strictly below 350 deg so
+                // bots never execute robotic >=360 deg tornado spins inside any 2.0s window.
+                const float TaperSpanDeg = 210f;
+                const float HardSpanDeg = 350f;
+                float sustainedStep = 160f * tickDt;
                 float cand = _spinUnwrapped + dyaw;
-                const float MaxSpanDeg = 345f;
-                if (cand - winMin > MaxSpanDeg)
+                if (dyaw > 0f && cand - winMin > TaperSpanDeg)
                 {
-                    float clamped = MathF.Max(0f, winMin + MaxSpanDeg - _spinUnwrapped);
-                    dyaw = MathF.Min(dyaw, clamped);
+                    float softMax = MathF.Min(dyaw, sustainedStep);
+                    float hardMax = MathF.Max(0f, winMin + HardSpanDeg - _spinUnwrapped);
+                    dyaw = MathF.Min(softMax, hardMax);
                     boundedYaw = TraversalController.WrapAngle360(_spinLastYaw + dyaw);
-                    _combatYawRate = MathF.Min(_combatYawRate, 0f);
+                    _combatYawRate = MathF.Min(_combatYawRate, dyaw / tickDt);
                 }
-                else if (winMax - cand > MaxSpanDeg)
+                else if (dyaw < 0f && winMax - cand > TaperSpanDeg)
                 {
-                    float clamped = MathF.Min(0f, winMax - MaxSpanDeg - _spinUnwrapped);
-                    dyaw = MathF.Max(dyaw, clamped);
+                    float softMin = MathF.Max(dyaw, -sustainedStep);
+                    float hardMin = MathF.Min(0f, winMax - HardSpanDeg - _spinUnwrapped);
+                    dyaw = MathF.Max(softMin, hardMin);
                     boundedYaw = TraversalController.WrapAngle360(_spinLastYaw + dyaw);
-                    _combatYawRate = MathF.Max(_combatYawRate, 0f);
+                    _combatYawRate = MathF.Max(_combatYawRate, dyaw / tickDt);
                 }
                 _spinUnwrapped += dyaw;
                 if (_spinUnwrapped < _spinB0Min) _spinB0Min = _spinUnwrapped;
@@ -1608,9 +1617,10 @@ public sealed partial class BotBrain
         }
 
         // ---- 4. run the policy (ToMoveValues projects into finalViewOverride when expert/guard owns view) ----
-        // Live matches use the 5-grade Movement profile (Basic .. Speedrunner); training/scenario harnesses leave
-        // LiveMovementTuning null so Wave 14-25 eval contracts stay 100% bit-exact.
-        loco.LiveMovementTuning = (ScenarioDestinationProvider is null && IntentOverride is null)
+        // Live matches use the 5-grade Movement profile (Basic .. Speedrunner); training/scenario/bench harnesses
+        // (including Stage 10/15 with bot_neural_ctf_live_role=1) leave LiveMovementTuning null so Wave 14-25
+        // training and eval contracts stay 100% bit-exact.
+        loco.LiveMovementTuning = !IsTrainingOrBench
             ? Difficulty.MovementTuning
             : null;
         MovementInput input = loco.Think(bot, intent, svc.Field, svc.Features,
@@ -1794,7 +1804,7 @@ public sealed partial class BotBrain
 
         if (now >= _chooseWeaponTime && (combatWeaponClaim || now >= _neuralWeaponCommitUntil))
         {
-            _chooseWeaponTime = now + Difficulty.WeaponTuning.ChooseWeaponIntervalSec;
+            _chooseWeaponTime = now + EffectiveChooseWeaponInterval();
             ChooseWeapon(bot.Enemy);
         }
 
@@ -1843,13 +1853,30 @@ public sealed partial class BotBrain
 
         if (enemy is not null)
         {
-            BotWeaponTuning wt = Difficulty.WeaponTuning;
-            ComputeLiveCombatFireSolution(bot, enemy, in wt, out fireDir, out maxDev, out bool lobbed, out Vector3 aimPoint);
-
-            // Execute ComputeDesiredAngles ONCE per think (Wave 7 F4).
-            intent.RequiredAimAngles = Aim.ComputeDesiredAngles(fireDir, Skill, now, hasEnemy: true);
-            intent.AimRequired = true;
-            losClear = lobbed || LineOfFireClear(aimPoint, enemy);
+            if (IsTrainingOrBench && !BotDifficultyProfile.HasExplicitWeaponOverride)
+            {
+                Vector3 enemyCenter = (enemy.AbsMin != enemy.AbsMax)
+                    ? (enemy.AbsMin + enemy.AbsMax) * 0.5f
+                    : enemy.Origin + enemy.ViewOfs;
+                float shotSpeed = CurrentShotSpeed();
+                Vector3 lead = Aim.ShotLead(enemyCenter, enemy.Velocity, shotSpeed);
+                fireDir = lead - Aim.ShotOrigin;
+                bool lobbed = shotSpeed > 0f && CurrentWeaponIsLobbed();
+                if (lobbed)
+                    fireDir = Aim.BallisticArc(lead, shotSpeed, ProjectileGravity(), CurrentWeaponLaunchUpSpeed());
+                maxDev = Aim.MaxFireDeviation(lead, Skill, ChosenWeapon?.BotAimAccurate() ?? true);
+                intent.RequiredAimAngles = Aim.ComputeDesiredAngles(fireDir, Skill, now, hasEnemy: true);
+                intent.AimRequired = true;
+                losClear = lobbed || LineOfFireClear(enemyCenter, enemy);
+            }
+            else
+            {
+                BotWeaponTuning wt = Difficulty.WeaponTuning;
+                ComputeLiveCombatFireSolution(bot, enemy, in wt, out fireDir, out maxDev, out bool lobbed, out Vector3 aimPoint);
+                intent.RequiredAimAngles = Aim.ComputeDesiredAngles(fireDir, EffectiveWeaponSkill(), now, hasEnemy: true);
+                intent.AimRequired = true;
+                losClear = lobbed || LineOfFireClear(aimPoint, enemy);
+            }
             intent.AimWeight = losClear ? 1f : 0.35f;
 
             if (expertAimOwnership)

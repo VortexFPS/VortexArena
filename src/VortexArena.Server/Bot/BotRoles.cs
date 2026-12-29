@@ -351,6 +351,9 @@ public static class BotRoles
                 }
                 else
                 {
+                    // Medium tactics (DuelHearEnemyPickups == false) must NOT fall back to authoritative
+                    // ScheduledRespawnTime for major pickups it did not observe being taken.
+                    if (major && !tactics.DuelHearEnemyPickups) continue;
                     if (it.ScheduledRespawnTime <= 0f) continue;
                     if (it.RespawnTime < minRespawnDelay && !major) continue;
                     if (it.RespawnTimeJitter != 0f && !isPowerup) continue;

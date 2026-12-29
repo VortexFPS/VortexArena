@@ -1897,6 +1897,7 @@ public sealed partial class GameWorld
         // "found" team-spawn latch / request flag from a prior match could leak across a map change that reuses
         // the same gametype object. (The forteams mask is recomputed from the live spots each selection.)
         SpawnSystem.ResetTeamSpawns();
+        SoundSystem.Reset();
         (GameType as Race)?.BindSpawnSelection();
 
         // Demo: drive the engine recorder via the host hooks (left null until a host wires them).

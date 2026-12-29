@@ -24,6 +24,8 @@ public sealed class PrandomContext
     public void Seed(uint seed)
     {
         _state = 0UL;
+        _gaussLast = 0f;
+        _gaussLastSet = false;
         Next();
         _state += seed;
         Next();

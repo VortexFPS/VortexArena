@@ -1460,6 +1460,7 @@ public sealed partial class BotBrain
         // legacy-aim and shadow diagnostic paths, and the training opt-in contract.
         loco.WeaponGrade = MovementWeaponGrade;
         if (loco.WeaponGrade < BotMovementGrade.Pro) loco.MovementWeapons = default;
+        loco.WeaponGaze = Cvars.Bool("bot_neural_w26_weapons") && loco.WeaponGrade >= BotMovementGrade.Pro;
         loco.LiveGaze = IntentOverride is null && ScenarioDestinationProvider is null
             && ExpertAimOwnershipEnabled && !TraversalController.ShadowEnabled
             && SettleGuardEnabled;

@@ -81,6 +81,9 @@ public interface IServerModContext
     /// </summary>
     string ServerCommand(string line);
 
+    /// <summary>Ask the match recorder to mark a moment for this player, subject to the server policy.</summary>
+    string Bookmark(Player player) => "No recording host.";
+
     void LogInfo(string message);
     void LogWarning(string message);
 }

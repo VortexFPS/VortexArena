@@ -513,7 +513,12 @@ public sealed class Chat
         if (string.IsNullOrEmpty(msg))
             return msg;
 
-        // chat.qc:511-512 — MUTATOR_CALLHOOK(PreFormatMessage, ...): no port hook (deviation).
+        if (GameHooks.ChatFormat.Count != 0)
+        {
+            var args = new GameHooks.ChatFormatArgs(self, msg);
+            GameHooks.ChatFormat.Call(ref args);
+            msg = args.Text;
+        }
 
         int p = 0;
         int n = 7;

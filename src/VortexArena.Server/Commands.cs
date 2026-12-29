@@ -704,6 +704,21 @@ public sealed partial class Commands
         return GameHooks.ClientCommand.Call(ref a, ref a.Handled);
     }
 
+    // Keep the caller so the existing recording policy and per-player debounce apply.
+    internal string BookmarkFor(Player player)
+    {
+        if (!_commands.TryGetValue("demo_bookmark", out var command)) return "No recording host.";
+        var context = new CommandContext(["demo_bookmark", "Snap"], false, player);
+        command.Handler(context);
+        return context.Output;
+    }
+
+    private static bool RunModConsoleCommand(CommandContext context)
+    {
+        var args = new GameHooks.ServerCommandArgs(context.Argv, context.Print);
+        return GameHooks.ServerCommand.Call(ref args);
+    }
+
     /// <summary>
     /// Tokenize and dispatch one command line (QC <c>tokenize_console</c> → command lookup → handler). The
     /// first token is the command name (case-insensitive). Returns a context carrying the handler output;
@@ -808,6 +823,8 @@ public sealed partial class Commands
             else
                 ctx.Print($"\"{argv[0]}\" is \"{Cvars.String(argv[0])}\"");
         }
+        else if (isServerConsole && GameHooks.ServerCommand.Count != 0 && RunModConsoleCommand(ctx))
+            return ctx;
         // The player at the server's own keyboard issues commands as the console, and may use a mod's as well.
         else if (!isServerConsole || caller is null || !HandledByMod(ctx, caller))
         {

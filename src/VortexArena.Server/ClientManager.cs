@@ -375,6 +375,11 @@ public sealed class ClientManager
     {
         if (WatchOnly && !p.IsBot)
             return false;
+        if (p.IsObserver && GameHooks.JoinRequest.Count > 0)
+        {
+            var join = new GameHooks.JoinRequestArgs(p);
+            if (GameHooks.JoinRequest.Call(ref join)) return false;
+        }
         if (!clanArenaRoundReset && ClanArenaRoundInProgress)
             return false;
         // QC Join: TRANSMUTE(Player, this) — leave the observer phase. Spawn() (PutPlayerInServer) resets MoveType

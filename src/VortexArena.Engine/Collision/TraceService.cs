@@ -911,6 +911,12 @@ public sealed class TraceService : ITraceService
                 if (touch == ignore) continue;                 // don't clip against self
                 if (touch.Owner == ignore) continue;           // owner vs owned
                 if (ignore.Owner == touch) continue;           // owned vs owner
+                if (!pointTrace && VortexArena.Common.Gameplay.GameHooks.PlayerContact.Count != 0
+                    && ignore is VortexArena.Common.Gameplay.Player mover && touch is VortexArena.Common.Gameplay.Player other)
+                {
+                    var contact = new VortexArena.Common.Gameplay.GameHooks.PlayerContactArgs(mover, other);
+                    if (VortexArena.Common.Gameplay.GameHooks.PlayerContact.Call(ref contact)) continue;
+                }
             }
 
             // don't clip points against points (zero-size touch can't collide a point move)

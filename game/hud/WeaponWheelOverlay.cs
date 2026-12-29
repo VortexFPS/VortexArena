@@ -478,7 +478,8 @@ public partial class WeaponWheelOverlay : Control
         }
         if (!_soundPlayer.Playing)
             _soundPlayer.Play();
-        if (_soundPlayer.GetStreamPlayback() is AudioStreamPlaybackPolyphonic pb)
+        using var playback = _soundPlayer.GetStreamPlayback();
+        if (playback is AudioStreamPlaybackPolyphonic pb)
             pb.PlayStream(stream, volumeDb: Mathf.LinearToDb(Mathf.Clamp(volume, 0.01f, 1f)), pitchScale: pitch);
     }
 

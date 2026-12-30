@@ -293,6 +293,42 @@
         "",
         "Target template: vortex9 (NOT published; vortex8 does not contain it)."
       ]
+    },
+    {
+      "file": "godot-4.6.3-material-update-list-lock.patch",
+      "sha256": "5a2336c3d85046bf9d69401395757b91f84538a0208213715176d79f7e7b0825",
+      "bytes": 620,
+      "upstream": "https://github.com/godotengine/godot/pull/126394 (commit adf7ee7a, merged 2026-12-14; issue 125309)",
+      "drop_at_engine": "the first engine release that contains PR 126394 (not in the 4.6 branch on 2026-12-29)",
+      "$comment": [
+        "Backport, unchanged. Fixes a hang while a map loads. Godot keeps a list of materials whose values",
+        "changed. Loading threads add to it under a lock, but freeing a material took it off the list without",
+        "that lock (the list element's destructor did it). When the two overlapped, the list kept pointing at",
+        "freed memory, and the render thread then looped over it forever, holding the lock and printing",
+        "'p_elem->_root != this' and 'p_elem->_root' errors. Now the removal takes the lock first.",
+        "",
+        "CROSS-PLATFORM (servers/rendering/renderer_rd/). NO binary marker.",
+        "",
+        "Target template: vortex9 (NOT published; vortex8 does not contain it)."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-memory-total-on-request.patch",
+      "sha256": "6564f785bcd1fb1fc2167632dfc89fd82ef4e6f2ac6e931a5012aa0d6ce05530",
+      "bytes": 1924,
+      "upstream": "none - upstream master still adds up the total every frame (checked 2026-12-29)",
+      "drop_at_engine": "never (re-evaluate on engine upgrades: drop it if upstream stops counting every frame)",
+      "$comment": [
+        "Stock Godot asks the graphics driver layer for the total GPU memory in use on every frame, on the",
+        "render thread, and keeps the answer in case somebody reads it. On Vulkan and D3D12 that walks every",
+        "allocation. This patch adds it up when RENDERING_INFO_VIDEO_MEM_USED is read instead. The texture and",
+        "buffer figures are plain counters and are still copied every frame. The value read is also current",
+        "rather than up to a frame old.",
+        "",
+        "CROSS-PLATFORM (servers/rendering/renderer_rd/). NO binary marker.",
+        "",
+        "Target template: vortex9 (NOT published; vortex8 does not contain it)."
+      ]
     }
   ],
   "unpinned_presets": {

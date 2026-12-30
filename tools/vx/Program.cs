@@ -176,7 +176,8 @@ internal static class Program
               package     Zip the exports.             (tools/package.sh)
               ci          The full local gate.         (ci/ci.sh)
               perf        Capture a perf session.      (tools/perf-run.sh)
-              perf-smoke  Pre-merge perf gate.         --live adds a capture
+              perf-smoke  Pre-merge perf gate.         --live adds a capture (--quiet: muted,
+                                            hidden; Windows)
               wobble      Motion/present wobble capture.
 
             Global options:

@@ -240,7 +240,9 @@ on solarium (0.440 to 0.524) and 0.093 ms more on space-elevator (0.275 to 0.368
 The likely cause of the long `cw.process` frames in section 2 is waiting: a client trace that lands during a server
 tick may wait up to 2 ms a frame for the lock (`BoundedGateTracer.FrameWaitBudgetMs`). Item 3 removes most of those
 traces, which fits the better p99. Shorter server ticks would help the rest; bot goal rating (`bot.rate`) is the
-largest single piece, at 0.4-0.9 ms a tick on average and 1.3-3.8 ms in the slowest 1% of frames.
+largest single piece, at 0.4-0.9 ms a tick on average and 1.3-3.8 ms in the slowest 1% of frames. That work is
+already spread out: `BotPopulation.RotateStrategyToken()` lets one bot re-rate its goals per tick, so what is left is
+the cost of a single bot's rating.
 
 **The render thread, natively.** The answer at the top of this document says the levers are on the main thread. A
 native sample of solarium at 720p (12 s, 2,468 samples, template built with `debug_symbols=yes`) corrects that: the
@@ -262,15 +264,52 @@ GPU allocation to refresh memory counters that nothing reads during play.
 The sampler is a small stand-alone program that suspends its own child process and walks the stacks, so it needs no
 administrator rights. It replaced the Windows Performance Recorder run that section 4 calls for.
 
-**Seen once, not fixed.** One launch of the changed build never finished loading solarium: the engine logged
-`Condition "p_elem->_root" is true` without end. It did not come back. Counting every launch, that is 1 in 30 for the
-changed build and 0 in 25 for the old one, including 10 load-only launches of each made to provoke it, which is too
-few to tell the two apart. The list it names is `MaterialStorage::material_update_list`. Freeing a material unlinks it
-from that list in `~SelfList` without the mutex every other user takes, and `_update_queued_materials` loops until the
-list is empty, so one corrupt entry spins forever. That is stock Godot code, and no change here touches materials. The
-cause is inferred from the source, not proven.
+**Seen once here, explained in section 7:** a load that never finished, and a run that never exited.
 
-One launch of the old build finished its run, logged its shutdown and then never exited. That was not investigated.
+## 7. Engine follow-ups (2026-12-30)
+
+Three patches now wait for the next engine template, vortex9: bulk bones (section 6) and the two below. All three are
+in `tools/engine-patches/`. No published template has them, so shipped builds do not have them either.
+
+**GPU memory total on request** (`godot-4.6.3-memory-total-on-request.patch`). Stock Godot walks every GPU allocation
+once a frame to keep a total that nothing reads during play (the 4.3% above). The patch adds it up when it is read.
+
+| 1280x720, median (range) | runs | FPS | mean ms | p99 ms |
+|---|---|---|---|---|
+| space-elevator, without | 6 | 672 (462-696) | 1.49 | 3.29 |
+| space-elevator, with | 7 | 730 (590-886) | 1.37 | 2.93 |
+| solarium, without | 8 | 460 (386-485) | 2.18 | 4.40 |
+| solarium, with | 8 | 442 (365-568) | 2.27 | 4.51 |
+
+Interleaved, muted, on a hidden desktop. Both builds have the bulk-bone patch; the "with" build also has the lock patch
+below. The ranges overlap on both maps. Space-elevator probably gains a little; solarium shows no gain.
+
+**Loading hang** (`godot-4.6.3-material-update-list-lock.patch`). This is Godot issue 125309: freeing a material took
+it off the update list without the lock the other users take. The patch is an unchanged backport of the upstream fix,
+PR 126394. No launch of either build repeated the error, in 30 short launches and 15 full-length runs with the patch
+and 14 full-length runs without it. The hang was already too rare to provoke, so those runs show the patch does no
+harm. That it cures the hang rests on the upstream analysis, which matches our log.
+
+**Runs that never exit. Cause found, not fixed.** 4 of 30 launches on Windows stuck while quitting, all of them told to
+quit 9 seconds in, while the map was still loading. Native stacks show two separate faults in how Godot stops its
+worker threads. Both are in stock Godot and both are open upstream.
+
+- **A frame asks for a shader pipeline too late** (issue 117064; three of the four). The render thread is itself a pool
+  worker. `WorkerThreadPool::_post_tasks` blocks while the pool is detaching from the script languages, and the main
+  thread waits for that same worker. In two launches it waited in `exit_languages_threads`, in one in the render sync
+  just after it. Proposed upstream: call `RenderingServer::sync()` first (PR 126538, not merged).
+- **Workers are never woken to report idle** (issue 126038; one of the four). If background shader compiles are still
+  queued at quit, woken workers go back to sleep without reporting, and nothing wakes them once the queue is empty.
+
+The same loop on Linux (6 cores, vortex8 template) exited cleanly 216 times out of 216. A draft fix for both compiles
+but has not been run.
+
+**Catharsis is slower than its checked-in baseline, and not because of these patches.** After loading, it ran at
+407 and 530 FPS on the old engine and 618 and 619 on the new one, against 1,170 in the baseline of 2026-12-26. Both
+allocate about 9.2 GB in a run against 1.9 GB. The game code changed in between. A likely cause, not
+checked here, is `IdleWarmer` decoding unused Player Forge models in the background, which another session measured. The
+baseline was captured in a visible window and these runs on a hidden desktop, which may explain part of the FPS gap but
+not the allocations.
 
 ## Reproduction
 

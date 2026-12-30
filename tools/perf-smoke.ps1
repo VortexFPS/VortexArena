@@ -20,9 +20,17 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
 Write-Host "=== perf-smoke: headless benches (budget-asserting) ==="
-dotnet test (Join-Path $root "tests\VortexArena.Tests\VortexArena.Tests.csproj") `
-    --filter "ServerTickPerfBench" -l "console;verbosity=detailed" --nologo
-if ($LASTEXITCODE -ne 0) { Write-Error "perf bench budgets FAILED - a server-tick regression landed"; exit 1 }
+$prevRequireMap = $env:VA_PERF_REQUIRE_MAP
+$env:VA_PERF_REQUIRE_MAP = "1"
+try {
+    dotnet test (Join-Path $root "tests\VortexArena.Tests\VortexArena.Tests.csproj") `
+        --filter "ServerTickPerfBench" -l "console;verbosity=detailed" --nologo
+    $benchExit = $LASTEXITCODE
+} finally {
+    if ($null -eq $prevRequireMap) { Remove-Item Env:VA_PERF_REQUIRE_MAP -ErrorAction SilentlyContinue }
+    else { $env:VA_PERF_REQUIRE_MAP = $prevRequireMap }
+}
+if ($benchExit -ne 0) { Write-Error "perf-smoke FAILED - see output above (missing atelier map or server-tick budget regression)"; exit 1 }
 
 function Invoke-LiveCapture([string]$Preset, [string]$Label, [int]$Secs, [string]$MapName) {
     $baseline = Join-Path $root "tools\perf-baselines\$MapName-release.json"

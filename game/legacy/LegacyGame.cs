@@ -1066,7 +1066,8 @@ public partial class LegacyGame : Node
         if (_shared is not null) return true;
         bool theirs = name.StartsWith("hud_", StringComparison.Ordinal) || name.StartsWith("crosshair", StringComparison.Ordinal)
             || name.StartsWith("notification_", StringComparison.Ordinal) || name.StartsWith("g_waypointsprite_", StringComparison.Ordinal)
-            || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal);
+            || LegacyPlayerCvars.IsPlayerSetting(name) || name.StartsWith("cl_movement_", StringComparison.Ordinal)
+            || name.StartsWith("cl_predict_", StringComparison.Ordinal) || name.StartsWith("cl_weaponfx_", StringComparison.Ordinal);
         return !theirs || (LegacyPlayerCvars.IsPlayerSetting(name) && LegacyCvarSync.HasTarget(session, name));
     }
 

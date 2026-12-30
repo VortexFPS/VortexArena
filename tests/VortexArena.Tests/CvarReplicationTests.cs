@@ -441,4 +441,103 @@ public class CvarReplicationTests
             world.Services.Cvars.Set("g_movement_highspeed", "1");
         }
     }
+
+    // ============================================================================== per-player weapon switching settings
+
+    [Fact]
+    public void Sentcvar_WeaponSwitchingSettings_HonorEachPlayersOwnValues()
+    {
+        var world = NewWorld();
+        // Server store has values opposite to player A, proving the server store does NOT override clients.
+        world.Services.Cvars.Set("cl_weapon_switch_reload", "0");
+        world.Services.Cvars.Set("cl_weaponimpulsemode", "0");
+        world.Services.Cvars.Set("cl_weapon_switch_fallback_to_impulse", "0");
+
+        Player a = world.Clients.ClientConnect(isBot: false, netName: "alpha").Player;
+        Player b = world.Clients.ClientConnect(isBot: false, netName: "beta").Player;
+        world.Clients.Join(a);
+        world.Clients.Join(b);
+
+        world.Commands.Execute("sentcvar cl_weapon_switch_reload 1", isServerConsole: false, caller: a);
+        world.Commands.Execute("sentcvar cl_weaponimpulsemode 1", isServerConsole: false, caller: a);
+        world.Commands.Execute("sentcvar cl_weapon_switch_fallback_to_impulse 1", isServerConsole: false, caller: a);
+
+        world.Commands.Execute("sentcvar cl_weapon_switch_reload 0", isServerConsole: false, caller: b);
+        world.Commands.Execute("sentcvar cl_weaponimpulsemode 0", isServerConsole: false, caller: b);
+        world.Commands.Execute("sentcvar cl_weapon_switch_fallback_to_impulse 0", isServerConsole: false, caller: b);
+
+        Assert.True(Inventory.SwitchReloadEnabled(a));
+        Assert.False(Inventory.SwitchReloadEnabled(b));
+
+        Assert.False(Inventory.ImpulseModeSkipsMissing(a));
+        Assert.True(Inventory.ImpulseModeSkipsMissing(b));
+
+        Assert.True(Inventory.SwitchFallbackToImpulseEnabled(a));
+        Assert.False(Inventory.SwitchFallbackToImpulseEnabled(b));
+
+        // Exercise fallback end-to-end: give both players Blaster (impulse 1) and Vaporizer (impulse 7, NOT Mortar=4),
+        // then request weapon_byid for MineLayer (impulse 4) vs Mortar (impulse 4): give only Mortar (impulse 4) and
+        // request MineLayer (impulse 4, by-id 4 → impulse 234). Player A falls back to Mortar; Player B does not.
+        Weapon blaster = Weapons.ByName("blaster")!;
+        Weapon mortar = Weapons.ByName("mortar")!;
+        Weapon minelayer = Weapons.ByName("minelayer")!;
+        Assert.Equal(mortar.Impulse, minelayer.Impulse);
+        int mineById = WeaponImpulses.CommandToImpulse("weapon_minelayer");
+        Assert.True(mineById >= 230);
+
+        foreach (Player p in new[] { a, b })
+        {
+            Inventory.ClearWeapons(p);
+            Inventory.GiveWeapon(p, blaster);
+            Inventory.GiveWeapon(p, mortar);
+            p.SetResource(ResourceType.Rockets, 20f);
+            p.ActiveWeaponId = blaster.RegistryId;
+            p.SwitchWeaponId = blaster.RegistryId;
+        }
+
+        WeaponImpulses.Handle(a, mineById);
+        WeaponImpulses.Handle(b, mineById);
+
+        Assert.Equal(mortar.RegistryId, a.SwitchWeaponId);
+        Assert.Equal(blaster.RegistryId, b.SwitchWeaponId);
+    }
+
+    // ============================================================================== Vortex fly-by sound targeting
+
+    [Fact]
+    public void VortexFlyBy_NexWhoosh_TargetsOnlyEachBypassedRealPlayer()
+    {
+        var world = NewWorld();
+        Player shooter = world.Clients.ClientConnect(isBot: false, netName: "shooter").Player;
+        Player bystanderA = world.Clients.ClientConnect(isBot: false, netName: "alpha").Player;
+        Player bystanderB = world.Clients.ClientConnect(isBot: false, netName: "beta").Player;
+        Player bot = world.Clients.ClientConnect(isBot: true, netName: "bot").Player;
+        world.Clients.Join(shooter);
+        world.Clients.Join(bystanderA);
+        world.Clients.Join(bystanderB);
+        world.Clients.Join(bot);
+
+        shooter.Origin = new Vector3(0f, 0f, 0f);
+        shooter.Angles = new Vector3(0f, 0f, 0f); // facing +X
+        bystanderA.Origin = new Vector3(200f, 40f, 0f);
+        bystanderB.Origin = new Vector3(400f, -40f, 0f);
+        bot.Origin = new Vector3(300f, 30f, 0f);
+
+        var whooshes = new System.Collections.Generic.List<SoundEvent>();
+        world.Services.SoundImpl.Broadcast += ev =>
+        {
+            if (ev.Sample.Contains("nexwhoosh", System.StringComparison.OrdinalIgnoreCase))
+                whooshes.Add(ev);
+        };
+
+        WeaponFiring.FireRailgunBullet(shooter, shooter.Origin, shooter.Origin + new Vector3(1000f, 0f, 0f),
+            damage: 80f, force: 100f, deathType: Weapons.ByName("vortex")!.RegistryId);
+
+        Assert.Equal(2, whooshes.Count);
+        Assert.All(whooshes, ev => Assert.NotNull(ev.Recipient));
+        Assert.Contains(whooshes, ev => ReferenceEquals(ev.Recipient, bystanderA));
+        Assert.Contains(whooshes, ev => ReferenceEquals(ev.Recipient, bystanderB));
+        Assert.DoesNotContain(whooshes, ev => ReferenceEquals(ev.Recipient, shooter));
+        Assert.DoesNotContain(whooshes, ev => ReferenceEquals(ev.Recipient, bot));
+    }
 }

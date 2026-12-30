@@ -263,7 +263,13 @@ public sealed partial class DpAudio : Node
         StopDirect();
         if (_player is { } old)
         {
-            old.QueueFree();
+            if (IsInstanceValid(old))
+            {
+                if (old.Stream is DpMixerStream oldStream)
+                    oldStream.Owner = null;
+                old.Stream = null;
+                old.QueueFree();
+            }
             _player = null;
         }
         GD.Print("[audio] the engine does not call a C# stream's mixer; using the queued generator (about 32 ms more latency)");
@@ -501,6 +507,8 @@ public sealed partial class DpAudio : Node
         if (_player is { } player && IsInstanceValid(player))
         {
             player.Stop();
+            if (player.Stream is DpMixerStream directStream)
+                directStream.Owner = null;
             player.Stream = null;
         }
         _player = null;
@@ -561,14 +569,18 @@ public sealed partial class DpAudio : Node
         playback.Retire();
         if (_player is { } player && IsInstanceValid(player))
             player.Stop();
-        if (DirectCalls != 0)
+        bool safeToDispose = DirectCalls == 0;
+        if (!safeToDispose)
         {
             // Godot mixes once more after Stop. Keep the managed playback alive until it returns EOF
             // and fence that mix before dropping the reference. Bound the wait if the device went away.
-            SpinWait.SpinUntil(() => playback.EndOfStream, 500);
+            safeToDispose = SpinWait.SpinUntil(() => playback.EndOfStream, 500);
             AudioServer.Lock();
             AudioServer.Unlock();
         }
+        playback.Owner = null;
+        if (safeToDispose)
+            playback.Dispose();
         _directPlayback = null;
         Direct = false;
     }

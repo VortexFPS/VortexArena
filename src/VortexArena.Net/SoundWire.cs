@@ -39,12 +39,19 @@ public struct SoundWire
     /// sounds play unchanged. Range 0.0–2.55 (byte 0–255).</summary>
     public float Pitch;
 
+    /// <summary>The input command of the receiving player this sound belongs to (<see cref="ShotTag"/>), 0 for
+    /// none. Only that player's copy of the bundle carries it.</summary>
+    public int Shot;
+
     private const int FlagLoop = 1 << 0;
     private const int FlagStop = 1 << 1;
     private const int FlagPitch = 1 << 2;
+    private const int FlagShot = 1 << 3;
+    private const int FlagProjectile = 1 << 4;
 
     /// <summary>Encode this record (inverse of <see cref="Read"/>). Layout: sample, origin xyz (raw floats),
-    /// volume, attenuation, channel byte, source net-id (ushort), flags byte, [pitch byte if FlagPitch].</summary>
+    /// volume, attenuation, channel byte, source net-id (ushort), flags byte, [pitch byte if FlagPitch],
+    /// [command ushort if FlagShot], [projectile number byte if FlagProjectile].</summary>
     public readonly void Write(BitWriter w)
     {
         w.WriteString(Sample ?? "");
@@ -56,10 +63,15 @@ public struct SoundWire
         w.WriteSByte(Channel);
         w.WriteUShort(SourceNetId);
         bool hasPitch = Pitch != 0f && Math.Abs(Pitch - 1f) > 0.001f;
-        int flags = (Loop ? FlagLoop : 0) | (Stop ? FlagStop : 0) | (hasPitch ? FlagPitch : 0);
+        int flags = (Loop ? FlagLoop : 0) | (Stop ? FlagStop : 0) | (hasPitch ? FlagPitch : 0)
+            | (Shot != 0 ? FlagShot : 0) | (ShotTag.IndexOf(Shot) != 0 ? FlagProjectile : 0);
         w.WriteByte(flags);
         if (hasPitch)
             w.WriteByte(Math.Clamp((int)(Pitch * 100f), 0, 255));
+        if (Shot != 0)
+            w.WriteUShort(Shot & 0xFFFF);
+        if (ShotTag.IndexOf(Shot) != 0)
+            w.WriteByte(ShotTag.IndexOf(Shot));
     }
 
     /// <summary>Decode one record (inverse of <see cref="Write"/>). The caller checks <see cref="BitReader.BadRead"/>
@@ -79,6 +91,9 @@ public struct SoundWire
         s.Loop = (flags & FlagLoop) != 0;
         s.Stop = (flags & FlagStop) != 0;
         s.Pitch = (flags & FlagPitch) != 0 ? r.ReadByte() / 100f : 1f;
+        int shot = (flags & FlagShot) != 0 ? r.ReadUShort() : 0;
+        int projectile = (flags & FlagProjectile) != 0 ? r.ReadByte() : 0;
+        s.Shot = (flags & FlagShot) != 0 ? ShotTag.FromWire(shot, projectile) : 0;
         return s;
     }
 }

@@ -120,7 +120,9 @@ public static class WeaponFiring
     /// <summary>The firing actor's preferred gun alignment, clamped as QC <c>W_GunAlign</c> does (out of 1..4 → 3).</summary>
     public static int GunAlignFor(Entity actor)
     {
-        int algn = GunAlignProvider?.Invoke(actor) ?? 3;
+        int algn = PredictionContext.Current is { } prediction
+            ? prediction.GunAlign
+            : GunAlignProvider?.Invoke(actor) ?? 3;
         return algn is < 1 or > 4 ? 3 : algn;
     }
 
@@ -695,12 +697,10 @@ public static class WeaponFiring
 
         // QC tracing.qc:291-313 — the "nexwhoosh" beam fly-by: every REAL client (not the shooter, not a
         // spectator following the shooter) hears a very loud, fast-falling-off whoosh played at the nearest
-        // point on the beam to THEM (VOL_BASEVOICE / ATTEN_IDLE on CH_SHOTS). QC sends it per-recipient via
-        // soundtoat(MSG_ONE, …); the Common layer has only the broadcast positional PlayAt (heard by all with
-        // 3D falloff), so we emit one positional whoosh per real client AT that client's nearest-beam-point —
-        // each client's own 3D attenuation then makes it loud only for the player the rail nearly grazed,
-        // reproducing the per-recipient effect. Bots/the shooter are skipped (QC IS_REAL_CLIENT && it != this).
-        if (Api.Services is not null)
+        // point on the beam to THEM (VOL_BASEVOICE / ATTEN_IDLE on CH_SHOTS), sent ONLY to that client via
+        // PlayAtFor (QC soundtoat(MSG_ONE, …)) so neither the shooter nor other bystanders hear it.
+        // The server's alone: it is the other players who hear it.
+        if (Api.Services is not null && !PredictionContext.Active)
         {
             // QC `endpoint` / `length` — the beam's effective end is the first world surface (warpzone-aware so
             // pre-warp start and post-warp end never span two different rooms in one straight segment).
@@ -727,7 +727,7 @@ public static class WeaponFiring
                     if (Vector3.DistanceSquared(it.Origin, beampos2) < Vector3.DistanceSquared(it.Origin, beampos))
                         beampos = beampos2;
                 }
-                Api.Sound.PlayAt(beampos, SoundChannel.ShotsAuto, NexWhooshSample(),
+                Api.Sound.PlayAtFor(it, beampos, SoundChannel.ShotsAuto, NexWhooshSample(),
                     SoundLevels.VolBaseVoice, SoundLevels.AttenIdle);
             }
         }
@@ -832,7 +832,7 @@ public static class WeaponFiring
         float now = Api.Services is null ? 0f : Api.Clock.Time;
         if (!silent && actor is not null && now - actor.PrevRic > 0.25f)
         {
-            if (Prandom.Float() < 0.05f)
+            if (WeaponShot.Chance() < 0.05f)
                 SoundSystem.PlayRic(actor);
             actor.PrevRic = now;
         }
@@ -1096,6 +1096,7 @@ public static class WeaponFiring
         spread *= WeaponSpreadFactor;
         if (spread <= 0f) return mustNormalize ? QMath.Normalize(dir) : dir;
 
+        using var shotRandom = WeaponShot.SeededDraw();
         Vector3 v1, v2;
         float sigma, dx, dy, r;
         switch (spreadStyle)
@@ -1175,7 +1176,11 @@ public static class WeaponFiring
         float yawDeg = 360f * (0.75f + (counter - 0.5f) / (total - 1));
         QMath.AngleVectors(new Vector3(0f, yawDeg, 0f), out Vector3 fwd, out _, out _);
         Vector3 s = new(0f, fwd.X, fwd.Y);
-        if (bias != 0f) s *= (1f - bias) + Prandom.Float() * bias;
+        if (bias != 0f)
+        {
+            using var shotRandom = WeaponShot.SeededDraw();
+            s *= (1f - bias) + Prandom.Float() * bias;
+        }
         return s;
     }
 
@@ -1227,6 +1232,8 @@ public static class WeaponFiring
     {
         if (Api.Services is null)
             return 1f;
+        if (PredictionContext.Current is { } prediction)
+            return prediction.SpeedFactor; // the server's result, mutators included
 
         const string cvar = "g_weaponspeedfactor";
         float factor = string.IsNullOrEmpty(Api.Cvars.GetString(cvar)) ? 1f : Api.Cvars.GetFloat(cvar);
@@ -1236,6 +1243,14 @@ public static class WeaponFiring
         var args = new MutatorHooks.WeaponSpeedFactorArgs(factor, actor);
         MutatorHooks.WeaponSpeedFactor.Call(ref args);
         return args.Factor;
+    }
+
+    /// <summary>What the player's own state makes of the damage they deal and of the push of their own explosions.</summary>
+    public static MutatorHooks.OwnDamageFactorsArgs OwnDamageFactors(Entity player)
+    {
+        var args = new MutatorHooks.OwnDamageFactorsArgs(player);
+        MutatorHooks.OwnDamageFactors.Call(ref args);
+        return args;
     }
 
     /// <summary>

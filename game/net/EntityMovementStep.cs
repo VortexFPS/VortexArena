@@ -29,6 +29,8 @@ public sealed class EntityMovementStep : IMovementStep
 
     public WarpzoneManager? MapWarpzones { get; set; }
 
+    /// <summary>The local player's body as the newest prediction left it: hull, eye height and crouch.</summary>
+    public Entity Body => _carrier;
     /// <summary>Optional live-brush origin lookup (installed on listen server so client prediction accounts
     /// for a live brush that has already advanced past the snapshot pose; null on pure remote clients).</summary>
     public Func<int, NVec3?>? BrushLiveOriginLookup { get; set; }

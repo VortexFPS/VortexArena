@@ -149,6 +149,10 @@ public sealed class Crylink : Weapon
     public float PrimaryJoinDelay = 0.1f;
     public float SecondaryJoinDelay = 0f;
 
+    public override bool SupportsPrediction => true;
+    public override bool ControlsProjectile(Entity player, WeaponSlotState state, Entity projectile)
+        => state.CrylinkWaitRelease != 0 && state.CrylinkLastGroup is { } head && head.ShotSeq == projectile.ShotSeq;
+
     // METHOD(Crylink, wr_think) — common/weapons/weapon/crylink.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -340,6 +344,12 @@ public sealed class Crylink : Weapon
         {
             st.CrylinkLastGroup = group[0];
             st.CrylinkWaitRelease = secondary ? 2 : 1;
+            // A predicted volley is taken away without its spikes ever touching anything, which is what
+            // normally ends a group.
+            if (PredictionContext.Active)
+                foreach (Entity head in _groups.Keys)
+                    if (head.IsFreed)
+                        _groups.TryRemove(head, out _);
             _groups[group[0]] = new GroupInfo(group, actor, bal, secondary, baseDeathType);
         }
     }
@@ -370,7 +380,8 @@ public sealed class Crylink : Weapon
     private sealed record GroupInfo(List<Entity> Spikes, Entity Owner, ModeBalance Bal, bool Secondary, string DeathType);
 
     // Active link groups keyed by their head spike (the C# successor to the QC queuenext/queueprev ring).
-    private readonly Dictionary<Entity, GroupInfo> _groups = new();
+    // Concurrent because this weapon object is shared by a threaded listen server and its predicting client.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Entity, GroupInfo> _groups = new();
 
     /// <summary>
     /// Port of W_Crylink_LinkJoin (crylink.qc): retarget every live spike in the group so they converge on
@@ -381,8 +392,7 @@ public sealed class Crylink : Weapon
     /// </summary>
     private (Vector3 origin, float time) LinkJoin(Entity head, float jspeed)
     {
-        if (!_groups.TryGetValue(head, out var info)) return (head.Origin, 0f);
-        _groups.Remove(head);
+        if (!_groups.TryRemove(head, out var info)) return (head.Origin, 0f);
         var group = info.Spikes;
         group.RemoveAll(e => e.IsFreed);
 
@@ -434,6 +444,13 @@ public sealed class Crylink : Weapon
         Entity fx = Api.Entities.Spawn();
         fx.ClassName = "linkjoineffect";
         fx.Owner = info.Owner;
+        if (info.Spikes.Count > 0)
+        {
+            // Keep ShotIndex = 0 so this timer is never networked as a projectile, while linking it to its volley.
+            Entity first = info.Spikes[0];
+            fx.ShotOwner = first.ShotOwner;
+            fx.ShotSeq = first.ShotSeq;
+        }
         Api.Entities.SetOrigin(fx, pos);
         fx.NextThink = Api.Clock.Time + meetTime;
         fx.Think = self =>
@@ -452,18 +469,23 @@ public sealed class Crylink : Weapon
             }
             if (n >= 2 && info.Bal.JoinExplode != 0 && head is not null)
             {
-                float scale = n / (float)info.Bal.Shots;
-                WeaponSplash.RadiusDamage(self, self.Origin,
-                    scale * info.Bal.JoinExplodeDamage, scale * info.Bal.JoinExplodeEdge,
-                    scale * info.Bal.JoinExplodeRadius, info.Owner, RegistryId,
-                    scale * info.Bal.JoinExplodeForce, accuracyWeapon: this, deathTag: info.DeathType);
-                // Xonotic sends DamageInfo from the group head even for a zero-damage
-                // join, then a separate sparkle at the meeting point scaled by n/shots.
-                EmitImpact(head, info.Secondary, info.Bal.JoinExplodeForce == 0f
-                    ? head.Origin + 2f * Vector3.UnitZ : WeaponSplash.ImpactOrigin(head));
-                // This is one confirmed join, even when fewer than half of the volley survived.
-                // Its damage still scales with the number of live spikes.
-                EffectEmitter.Emit("CRYLINK_JOINEXPLODE", self.Origin);
+                // Tag the convergence sparkle, sound and splash with the volley's shot identity on both server and client
+                // so the client's predicted join effect deduplicates the server's confirmation.
+                using (WeaponShot.Enter(head))
+                {
+                    float scale = n / (float)info.Bal.Shots;
+                    WeaponSplash.RadiusDamage(self, self.Origin,
+                        scale * info.Bal.JoinExplodeDamage, scale * info.Bal.JoinExplodeEdge,
+                        scale * info.Bal.JoinExplodeRadius, info.Owner, RegistryId,
+                        scale * info.Bal.JoinExplodeForce, accuracyWeapon: this, deathTag: info.DeathType);
+                    // Xonotic sends DamageInfo from the group head even for a zero-damage
+                    // join, then a separate sparkle at the meeting point scaled by n/shots.
+                    EmitImpact(head, info.Secondary, info.Bal.JoinExplodeForce == 0f
+                        ? head.Origin + 2f * Vector3.UnitZ : WeaponSplash.ImpactOrigin(head));
+                    // This is one confirmed join, even when fewer than half of the volley survived.
+                    // Its damage still scales with the number of live spikes.
+                    EffectEmitter.Emit("CRYLINK_JOINEXPLODE", self.Origin);
+                }
             }
             Api.Entities.Remove(self);
         };
@@ -576,7 +598,7 @@ public sealed class Crylink : Weapon
     {
         group.Remove(e);
         // If this was a registered group head, drop the registration.
-        if (_groups.ContainsKey(e)) _groups.Remove(e);
+        _groups.TryRemove(e, out _);
     }
 
     // METHOD(Crylink, wr_checkammo1) — crylink.qc. The wait-release guard ("don't run out of ammo and switch

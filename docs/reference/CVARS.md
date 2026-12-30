@@ -16,7 +16,7 @@
 > convention changes. The scanner reads `src/` and `game/` (`.cs` only), skips
 > `.claude/`, `.godot/`, `obj/`, `bin/`, and the worktree copies.
 
-As of the last run: **4350 distinct cvars**. The count is high because the weapon /
+As of the last run: **4467 distinct cvars**. The count is high because the weapon /
 monster / turret / vehicle **balance** corpus (`g_balance_*`, `g_monsters_*`, …) is
 read by the gameplay code as string literals (e.g.
 [`Vortex.cs`](../../src/VortexArena.Common/Gameplay/Weapons/Vortex.cs),
@@ -37,7 +37,7 @@ cvars are merely *read* through one facade (`Api.Cvars` / the `Cvars.*` helpers 
 | ~30 per-subsystem `RegisterDefaults` | every HUD panel, `crosshair_*`, vignette, reticle, chat, frame-profiler, … |
 | read-only (no registration) | the balance corpus + many `sv_*` movement tunables — values come from `.cfg` or `MovementParameters` fallbacks |
 
-**1498 of the 2208 are read but never registered in C#.** Most are intentional (the
+**3249 of the 4467 are read but never registered in C#.** Most are intentional (the
 balance corpus and the per-tick `sv_*` movement tunables, whose single source of
 truth is [`MovementParameters.FromCvars`](../../src/VortexArena.Common/Physics/MovementParameters.cs)
 fallbacks + the shipped cfgs). `--show-rejects` and the "read but never registered"
@@ -74,29 +74,29 @@ are both normal; see [Cross-boundary cvars](#cross-boundary-cvars).
 
 | Prefix | Meaning / should-mean | Authority | Count | Example |
 |---|---|---|---|---|
-| `g_` | **Gameplay logic** — match rules, balance, mutators, items/powerups, bans, chat policy, maplist | Server | 1278 | `g_balance_*`, `g_instagib`, `g_maplist`, `g_friendlyfire` |
-| `hud_panel_` | Per-panel HUD layout/behaviour (`hud_panel_<id>_*`) | Client | 214 | `hud_panel_physics_speed_max` |
-| `cl_` | **Client settings / preferences / feel** | Client | 200 | `cl_particles`, `cl_zoomfactor`, `cl_weaponpriority` |
-| `sv_` | **Server settings + movement physics** | Server | 140 | `sv_gravity`, `sv_maxspeed`, `sv_vote_*` |
-| `hud_` | Global HUD config (skin, dock, colorset, progressbars) | Client | 75 | `hud_skin`, `hud_progressbar_alpha` |
-| `crosshair_` | Crosshair appearance/behaviour | Client | 48 | `crosshair_ring_vortex` |
-| `bot_` | Bot management & AI tuning | Server | 53 | `bot_number`, `bot_ai_thinkinterval` |
-| `menu_` | Menu / server-browser UI state | Client | 46 | `menu_slist_showfull`, `menu_skin` |
-| `r_` | Renderer | Client | 43 | `r_drawparticles_*`, `r_map_tint`, `r_weather` |
-| `snd_` | Sound mixer / spatialization | Client | 20 | `snd_channel0volume`, `snd_attenuation_exponent` |
-| `vid_` | Video / display mode | Client | 9 | `vid_fullscreen`, `vid_vsync` |
-| `scr_` | Screen / screenshot | Client | 8 | `scr_screenshot_jpeg` |
-| `con_` | Console (chat overlay) | Client | 5 | `con_chatsize` |
-| `in_` | Input bindings | Client | 5 | `in_bind`, `in_pitch_min` |
-| `m_` | Mouse input | Client | 5 | `m_pitch` |
-| `gl_` | OpenGL / texture quality | Client | 4 | `gl_picmip`, `gl_texturecompression` |
-| `sys_` | System / OS | Client | 4 | `sys_priority_boost` |
-| `net_` | Networking | Both | 3 | `net_slist_pause` |
-| `music_` | Media-player playlist | Client | 2 | `music_playlist_list0` |
-| `joy_` | Joystick | Client | 2 | `joy_enable` |
-| `prvm_` | QuakeC VM | Engine | 1 | `prvm_language` |
-| `_`-leading | **Private / internal / transient** — set by code, not user-facing | Either | 16 | `_cl_name`, `_hud_configure`, `_campaign_index` |
-| *(bare)* | **Legacy Quake-era** cvars predating the prefix convention | Mixed | 38 | `timelimit`, `teamplay`, `skill`, `fov`, `developer` |
+| `g_` | **Gameplay logic** — match rules, balance, mutators, items/powerups, bans, chat policy, maplist | Server | 1797 | `g_balance_*`, `g_instagib`, `g_maplist`, `g_friendlyfire` |
+| `cl_` | **Client settings / preferences / feel** | Client | 693 | `cl_particles`, `cl_zoomfactor`, `cl_weaponpriority` |
+| `r_` | Renderer | Client | 477 | `r_drawparticles_*`, `r_map_tint`, `r_weather` |
+| `sv_` | **Server settings + movement physics** | Server | 361 | `sv_gravity`, `sv_maxspeed`, `sv_vote_*` |
+| `hud_panel_` | Per-panel HUD layout/behaviour (`hud_panel_<id>_*`) | Client | 242 | `hud_panel_physics_speed_max` |
+| `hud_` | Global HUD config (skin, dock, colorset, progressbars) | Client | 96 | `hud_skin`, `hud_progressbar_alpha` |
+| `snd_` | Sound mixer / spatialization | Client | 82 | `snd_channel0volume`, `snd_attenuation_exponent` |
+| `menu_` | Menu / server-browser UI state | Client | 84 | `menu_slist_showfull`, `menu_skin` |
+| *(bare)* | **Legacy Quake-era** cvars predating the prefix convention | Mixed | 84 | `timelimit`, `teamplay`, `skill`, `fov`, `developer` |
+| `bot_` | Bot management & AI tuning | Server | 105 | `bot_number`, `bot_ai_thinkinterval` |
+| `crosshair_` | Crosshair appearance/behaviour | Client | 55 | `crosshair_ring_vortex` |
+| `joy_` | Joystick | Client | 44 | `joy_enable` |
+| `music_` | Media-player playlist | Client | 41 | `music_playlist_list0` |
+| `scr_` | Screen / screenshot | Client | 41 | `scr_screenshot_jpeg` |
+| `gl_` | OpenGL / texture quality | Client | 39 | `gl_picmip`, `gl_texturecompression` |
+| `vid_` | Video / display mode | Client | 37 | `vid_fullscreen`, `vid_vsync` |
+| `net_` | Networking | Both | 35 | `net_slist_pause` |
+| `m_` | Mouse input | Client | 25 | `m_pitch` |
+| `_`-leading | **Private / internal / transient** — set by code, not user-facing | Either | 24 | `_cl_name`, `_hud_configure`, `_campaign_index` |
+| `con_` | Console (chat overlay) | Client | 32 | `con_chatsize` |
+| `prvm_` | QuakeC VM | Engine | 20 | `prvm_language` |
+| `sys_` | System / OS | Client | 14 | `sys_priority_boost` |
+| `in_` | Input bindings | Client | 6 | `in_bind`, `in_pitch_min` |
 
 ## The authority model & the two replication paths
 
@@ -115,13 +115,20 @@ Cvars cross the client/server line through two deliberate mechanisms:
   **allowlisted** `cl_*` cvar to the server, stored **per-client** (never the world
   store — privilege separation, see
   [`CvarReplicationTests`](../../tests/VortexArena.Tests/CvarReplicationTests.cs)). The
-  allowlist is `cl_weaponpriority`(`0`–`9`), `cl_autoswitch`(`_cts`), `cl_noantilag`,
-  `cl_physics`, `cl_movement_track_canjump`, `cl_jetpack_jump`, plus the
+  allowlist is `cl_weaponpriority`(`0`–`9`), `cl_autoswitch`(`_cts`),
+  `cl_weapon_switch_reload`, `cl_weaponimpulsemode`, `cl_weapon_switch_fallback_to_impulse`,
+  `cl_noantilag`, `cl_physics`, `cl_movement_track_canjump`, `cl_jetpack_jump`, plus the
   `notification_<CHOICE>` set. Client-authoritative; server reads a replicated copy.
+
+- **Weapon balance flows DOWN.** `g_balance_<weapon>_*` and the settings named in
+  [`PredictedWeaponSettings`](../../src/VortexArena.Common/Gameplay/Prediction/PredictedWeaponSettings.cs)
+  reach every client through [`WeaponBalanceBlock`](../../src/VortexArena.Net/WeaponBalanceBlock.cs), on joining and
+  after a change, so that a client that predicts its shots uses the server's values. They are laid over the player's
+  own for the length of the match and never saved.
 
 ## Cross-boundary cvars
 
-The scanner flags **71** cvars read in *both* a client-only dir
+The scanner flags **177** cvars read in *both* a client-only dir
 (`game/client|hud|menu|console`) and a server/shared dir
 (`src/VortexArena.Server|Common|Engine`). They decompose into by-design patterns,
 not violations:
@@ -157,7 +164,7 @@ not violations:
 - Bare gameplay/match cvars that are `g_`/`sv_` in spirit: `timelimit*`, `fraglimit`,
   `leadlimit`, `teamplay(_mode)`, `skill(_auto)`, `samelevel`, `lastlevel`,
   `minplayers(_per_team)`, `pausable`.
-- `crosshair_*` (48) and `fov` sit outside `cl_`; audio is split across bare
+- `crosshair_*` (55) and `fov` sit outside `cl_`; audio is split across bare
   `volume`/`bgmvolume`/`mastervolume` and the `snd_*` family.
 
 **Minor**
@@ -218,9 +225,9 @@ that go with it, is in [docs/CONSOLE.md](../CONSOLE.md).
 
 ## Full inventory
 
-_Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
+_Generated by `python tools/find-cvars.py` - 4467 distinct cvars._
 
-### `g_` (1796)
+### `g_` (1797)
 
 - `g_allow_checkpoints`
 - `g_antilag`  _( unregistered )_
@@ -957,6 +964,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `g_balance_vortex_secondary_force`  _( unregistered )_
 - `g_balance_vortex_secondary_refire`  _( unregistered )_
 - `g_ballistics_density_corpse`  _( unregistered )_
+- `g_ballistics_density_player`  _( unregistered )_
 - `g_ballistics_mindistance`  _( unregistered )_
 - `g_ballistics_penetrate_clips`  _( unregistered )_
 - `g_ballistics_solidpenetration_exponent`  _( unregistered )_
@@ -3115,7 +3123,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 
 ### `con` (32)
 
-- `con_autocomplete_drawer`
+- `con_autocomplete_drawer`  _( cross-boundary )_
 - `con_chat`  _( unregistered )_
 - `con_chatpos`  _( unregistered )_
 - `con_chatrect`  _( unregistered )_
@@ -3134,7 +3142,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `con_completion_exec`  _( unregistered )_
 - `con_completion_playdemo`  _( unregistered )_
 - `con_completion_timedemo`  _( unregistered )_
-- `con_inspector`
+- `con_inspector`  _( cross-boundary )_
 - `con_logfile`  _( unregistered )_
 - `con_macros`  _( unregistered )_
 - `con_nickcompletion`  _( unregistered )_
@@ -3144,11 +3152,11 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `con_notifysize`  _( unregistered )_
 - `con_notifytime`  _( unregistered )_
 - `con_textsize`
-- `con_timestamps`
-- `con_watchbar`
+- `con_timestamps`  _( cross-boundary )_
+- `con_watchbar`  _( cross-boundary )_
 - `con_watches`  _( unregistered )_
 
-### `net` (31)
+### `net` (35)
 
 - `net_address`  _( unregistered )_
 - `net_address_ipv6`  _( unregistered )_
@@ -3168,6 +3176,9 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `net_input_trace`  _( cross-boundary )_
 - `net_messagetimeout`  _( unregistered )_
 - `net_protocol`  _( unregistered )_
+- `net_sim_jitter`
+- `net_sim_latency`
+- `net_sim_loss`
 - `net_slist_debug`  _( unregistered )_
 - `net_slist_favorites`  _( cross-boundary )_
 - `net_slist_interval`  _( unregistered )_
@@ -3181,6 +3192,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `net_test`  _( unregistered )_
 - `net_tos_dscp`  _( unregistered )_
 - `net_usesizelimit`  _( unregistered )_
+- `net_weapon_trace`
 
 ### `m` (25)
 
@@ -3346,7 +3358,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `scr_conbrightness`
 - `scr_conforcewhiledisconnected`  _( unregistered )_
 - `scr_conheight`
-- `scr_conlogo_alpha`
+- `scr_conlogo_alpha`  _( cross-boundary )_
 - `scr_conscroll2_x`
 - `scr_conscroll2_y`
 - `scr_conscroll3_x`
@@ -3558,360 +3570,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `v_deathtiltangle`  _( unregistered )_
 - `volume`
 
-### `sv` (350)
-
-- `sv_accelerate`  _( unregistered, cross-boundary )_
-- `sv_adminnick`  _( unregistered )_
-- `sv_aim`  _( unregistered )_
-- `sv_airaccel_qw`  _( unregistered, cross-boundary )_
-- `sv_airaccel_qw_stretchfactor`  _( unregistered )_
-- `sv_airaccel_sideways_friction`  _( unregistered )_
-- `sv_airaccelerate`  _( unregistered, cross-boundary )_
-- `sv_aircontrol`  _( unregistered, cross-boundary )_
-- `sv_aircontrol_flags`  _( unregistered, cross-boundary )_
-- `sv_aircontrol_penalty`  _( unregistered, cross-boundary )_
-- `sv_aircontrol_power`  _( unregistered, cross-boundary )_
-- `sv_airspeedlimit_nonqw`  _( unregistered )_
-- `sv_airstopaccelerate`  _( unregistered, cross-boundary )_
-- `sv_airstopaccelerate_full`  _( unregistered )_
-- `sv_airstrafeaccel_qw`  _( unregistered )_
-- `sv_airstrafeaccelerate`  _( unregistered, cross-boundary )_
-- `sv_allow_customplayermodels_idlist`  _( unregistered )_
-- `sv_allow_customplayermodels_speciallist`  _( unregistered )_
-- `sv_allow_fullbright`
-- `sv_allowdownloads`  _( unregistered )_
-- `sv_allowdownloads_archive`  _( unregistered )_
-- `sv_allowdownloads_config`  _( unregistered )_
-- `sv_allowdownloads_dlcache`  _( unregistered )_
-- `sv_allowdownloads_inarchive`  _( unregistered )_
-- `sv_allowlist`
-- `sv_allowlist_file`
-- `sv_areadebug`  _( unregistered )_
-- `sv_areagrid_mingridsize`  _( unregistered )_
-- `sv_autodemo`
-- `sv_autodemo_perclient`
-- `sv_autodemo_perclient_discardable`
-- `sv_autodemo_perclient_nameformat`  _( unregistered )_
-- `sv_autopause`  _( unregistered )_
-- `sv_autoscreenshot`
-- `sv_autotaunt`  _( unregistered )_
-- `sv_catchup_wallbudget_ms`
-- `sv_cheats`  _( cross-boundary )_
-- `sv_checkforpacketsduringsleep`  _( unregistered )_
-- `sv_clientcommand_antispam_count`
-- `sv_clientcommand_antispam_time`
-- `sv_clmovement_enable`  _( unregistered )_
-- `sv_clmovement_inputtimeout`  _( unregistered )_
-- `sv_clmovement_minping`  _( unregistered )_
-- `sv_clmovement_minping_disabletime`  _( unregistered )_
-- `sv_clones`
-- `sv_cullentities_nevercullbmodels`  _( unregistered )_
-- `sv_cullentities_pvs`
-- `sv_cullentities_stats`  _( unregistered )_
-- `sv_cullentities_trace`  _( unregistered )_
-- `sv_cullentities_trace_delay`  _( unregistered )_
-- `sv_cullentities_trace_delay_players`  _( unregistered )_
-- `sv_cullentities_trace_enlarge`  _( unregistered )_
-- `sv_cullentities_trace_entityocclusion`  _( unregistered )_
-- `sv_cullentities_trace_expand`  _( unregistered )_
-- `sv_cullentities_trace_eyejitter`  _( unregistered )_
-- `sv_cullentities_trace_prediction`  _( unregistered )_
-- `sv_cullentities_trace_prediction_time`  _( unregistered )_
-- `sv_cullentities_trace_samples`  _( unregistered )_
-- `sv_cullentities_trace_samples_extra`  _( unregistered )_
-- `sv_cullentities_trace_samples_players`  _( unregistered )_
-- `sv_cullentities_trace_spectators`  _( unregistered )_
-- `sv_curl_defaulturl`  _( unregistered )_
-- `sv_curl_maxspeed`  _( unregistered )_
-- `sv_curl_serverpackages`  _( unregistered )_
-- `sv_damagetext`  _( unregistered )_
-- `sv_debugmove`  _( unregistered )_
-- `sv_dedicated`
-- `sv_dedicated_fps`
-- `sv_dedicated_slim`
-- `sv_defaultcharacter`  _( unregistered, cross-boundary )_
-- `sv_defaultplayermodel`  _( unregistered )_
-- `sv_defaultplayerskin`  _( unregistered )_
-- `sv_demo_bookmark`
-- `sv_disablenotify`  _( unregistered )_
-- `sv_dodging_air_dodging`  _( unregistered )_
-- `sv_dodging_air_maxspeed`  _( unregistered )_
-- `sv_dodging_clientselect`  _( unregistered )_
-- `sv_dodging_delay`  _( unregistered )_
-- `sv_dodging_frozen`  _( unregistered )_
-- `sv_dodging_frozen_doubletap`  _( unregistered )_
-- `sv_dodging_height_threshold`  _( unregistered )_
-- `sv_dodging_horiz_force_fastest`  _( unregistered )_
-- `sv_dodging_horiz_force_frozen`  _( unregistered )_
-- `sv_dodging_horiz_force_slowest`  _( unregistered )_
-- `sv_dodging_horiz_speed_max`  _( unregistered )_
-- `sv_dodging_horiz_speed_min`  _( unregistered )_
-- `sv_dodging_maxspeed`  _( unregistered )_
-- `sv_dodging_ramp_time`  _( unregistered )_
-- `sv_dodging_sound`  _( unregistered )_
-- `sv_dodging_up_speed`  _( unregistered )_
-- `sv_dodging_wall_distance_threshold`  _( unregistered )_
-- `sv_dodging_wall_dodging`  _( unregistered )_
-- `sv_doublejump`  _( unregistered )_
-- `sv_echobprint`  _( unregistered )_
-- `sv_entfields_noescapes`  _( unregistered )_
-- `sv_entpatch`  _( unregistered )_
-- `sv_eventlog`
-- `sv_eventlog_console`
-- `sv_eventlog_files`
-- `sv_eventlog_files_counter`
-- `sv_eventlog_files_nameprefix`
-- `sv_eventlog_files_namesuffix`
-- `sv_eventlog_files_timestamps`
-- `sv_eventlog_ipv6_delimiter`
-- `sv_forbid_pickuptimer`
-- `sv_freezenonclients`  _( unregistered )_
-- `sv_friction`  _( unregistered, cross-boundary )_
-- `sv_friction_on_land`  _( unregistered )_
-- `sv_friction_slick`  _( unregistered, cross-boundary )_
-- `sv_gameplayfix_blowupfallenzombies`  _( unregistered )_
-- `sv_gameplayfix_consistentplayerprethink`  _( unregistered )_
-- `sv_gameplayfix_delayprojectiles`  _( unregistered )_
-- `sv_gameplayfix_downtracesupportsongroundflag`  _( unregistered )_
-- `sv_gameplayfix_droptofloorstartsolid`  _( unregistered )_
-- `sv_gameplayfix_droptofloorstartsolid_nudgetocorrect`  _( unregistered )_
-- `sv_gameplayfix_easierwaterjump`  _( unregistered )_
-- `sv_gameplayfix_findradiusdistancetobox`  _( unregistered )_
-- `sv_gameplayfix_fixedcheckwatertransition`  _( unregistered )_
-- `sv_gameplayfix_gravityunaffectedbyticrate`  _( unregistered )_
-- `sv_gameplayfix_grenadebouncedownslopes`  _( unregistered )_
-- `sv_gameplayfix_impactbeforeonground`  _( unregistered )_
-- `sv_gameplayfix_multiplethinksperframe`  _( unregistered )_
-- `sv_gameplayfix_noairborncorpse`  _( unregistered )_
-- `sv_gameplayfix_noairborncorpse_allowsuspendeditems`  _( unregistered )_
-- `sv_gameplayfix_nogravityonground`  _( unregistered )_
-- `sv_gameplayfix_nosquashentities`  _( unregistered )_
-- `sv_gameplayfix_nostepmoveonsteepslopes`  _( unregistered )_
-- `sv_gameplayfix_nudgeoutofsolid`  _( unregistered )_
-- `sv_gameplayfix_nudgeoutofsolid_separation`  _( unregistered )_
-- `sv_gameplayfix_q1bsptracelinereportstexture`  _( unregistered )_
-- `sv_gameplayfix_q2airaccelerate`  _( unregistered )_
-- `sv_gameplayfix_setmodelrealbox`  _( unregistered )_
-- `sv_gameplayfix_slidemoveprojectiles`  _( unregistered )_
-- `sv_gameplayfix_stepdown`  _( unregistered )_
-- `sv_gameplayfix_stepdown_maxspeed`  _( unregistered )_
-- `sv_gameplayfix_stepmultipletimes`  _( unregistered )_
-- `sv_gameplayfix_swiminbmodels`  _( unregistered )_
-- `sv_gameplayfix_unstickentities`  _( unregistered )_
-- `sv_gameplayfix_unstickplayers`  _( unregistered )_
-- `sv_gameplayfix_upwardvelocityclearsongroundflag`  _( unregistered )_
-- `sv_gentle`
-- `sv_gibhealth`
-- `sv_gravity`  _( cross-boundary )_
-- `sv_heartbeatperiod`  _( unregistered )_
-- `sv_hook_gameend`  _( unregistered )_
-- `sv_idealpitchscale`  _( unregistered )_
-- `sv_init_frame_count`  _( unregistered )_
-- `sv_intermission_cdtrack`
-- `sv_itemstime`
-- `sv_join_notices`  _( unregistered )_
-- `sv_join_notices_time`  _( unregistered )_
-- `sv_jumpspeedcap_max`  _( unregistered )_
-- `sv_jumpspeedcap_max_disable_on_ramps`  _( unregistered )_
-- `sv_jumpspeedcap_min`  _( unregistered )_
-- `sv_jumpstep`  _( unregistered )_
-- `sv_jumpvelocity`  _( unregistered )_
-- `sv_jumpvelocity_crouch`  _( unregistered )_
-- `sv_lagreporting_always`  _( unregistered )_
-- `sv_lagreporting_strict`  _( unregistered )_
-- `sv_legacy_bbox_expand`  _( unregistered )_
-- `sv_logscores_bots`
-- `sv_logscores_console`
-- `sv_logscores_file`
-- `sv_logscores_filename`
-- `sv_mapchange_delay`
-- `sv_mapformat_is_quake2`  _( unregistered )_
-- `sv_mapformat_is_quake3`  _( unregistered )_
-- `sv_mapvote_again`
-- `sv_mapvote_pairs`
-- `sv_mapvote_random`
-- `sv_mapvote_show_voters`
-- `sv_mapvote_style`
-- `sv_mapvote_veto_bans`
-- `sv_mapvote_veto_time`
-- `sv_mapvote_weight_players`
-- `sv_mapvote_weight_spectators`
-- `sv_master1`  _( unregistered )_
-- `sv_master2`  _( unregistered )_
-- `sv_master3`  _( unregistered )_
-- `sv_master4`  _( unregistered )_
-- `sv_master_catalog`
-- `sv_master_catalog_refresh`
-- `sv_master_catalog_url`
-- `sv_master_url`
-- `sv_masterextra1`  _( unregistered )_
-- `sv_masterextra2`  _( unregistered )_
-- `sv_masterextra3`  _( unregistered )_
-- `sv_maxairspeed`  _( unregistered, cross-boundary )_
-- `sv_maxairstrafespeed`  _( unregistered, cross-boundary )_
-- `sv_maxclients`  _( unregistered )_
-- `sv_maxidle`
-- `sv_maxidle_alsokickspectators`
-- `sv_maxidle_minplayers`
-- `sv_maxidle_playertospectator`
-- `sv_maxidle_slots`
-- `sv_maxidle_slots_countbots`
-- `sv_maxphysicsframesperserverframe`  _( unregistered )_
-- `sv_maxrate`  _( unregistered )_
-- `sv_maxspectators`
-- `sv_maxspeed`  _( unregistered, cross-boundary )_
-- `sv_maxvelocity`  _( unregistered )_
-- `sv_minigames`  _( unregistered )_
-- `sv_minigames_observer`  _( unregistered )_
-- `sv_mod_author`
-- `sv_mod_capabilities`
-- `sv_mod_description`
-- `sv_mod_id`
-- `sv_mod_module`
-- `sv_mod_packs`
-- `sv_mod_required`
-- `sv_mod_server_assembly`  _( unregistered )_
-- `sv_mod_title`
-- `sv_mod_version`
-- `sv_motd`
-- `sv_name_maxlength`
-- `sv_namechangetimer`  _( unregistered )_
-- `sv_nostep`  _( unregistered )_
-- `sv_onlycsqcnetworking`  _( unregistered )_
-- `sv_overload_timedrop`
-- `sv_password`
-- `sv_player_softcollision`  _( unregistered )_
-- `sv_player_softcollision_pushspeed`  _( unregistered )_
-- `sv_playerphysicsqc`  _( unregistered )_
-- `sv_progs`  _( unregistered )_
-- `sv_protocolname`  _( unregistered )_
-- `sv_public`  _( unregistered, cross-boundary )_
-- `sv_public_rejectreason`  _( unregistered )_
-- `sv_qcstats`  _( unregistered )_
-- `sv_quickmenu_file`  _( unregistered )_
-- `sv_qwmaster1`  _( unregistered )_
-- `sv_qwmaster2`  _( unregistered )_
-- `sv_qwmaster3`  _( unregistered )_
-- `sv_qwmaster4`  _( unregistered )_
-- `sv_qwmasterextra1`  _( unregistered )_
-- `sv_qwmasterextra2`  _( unregistered )_
-- `sv_qwmasterextra3`  _( unregistered )_
-- `sv_random_seed`  _( unregistered )_
-- `sv_ratelimitlocalplayer`  _( unregistered )_
-- `sv_ready_restart`
-- `sv_ready_restart_after_countdown`
-- `sv_ready_restart_repeatable`
-- `sv_relay_address`
-- `sv_relay_buffer_mb`
-- `sv_relay_catchup`
-- `sv_relay_chat`
-- `sv_relay_chat_burst`
-- `sv_relay_chat_rate`
-- `sv_relay_delay`
-- `sv_relay_delay_min`
-- `sv_relay_dvr_seconds`
-- `sv_relay_dvr_viewers`
-- `sv_relay_key`
-- `sv_relay_listen_port`
-- `sv_relay_record`
-- `sv_relay_timeline_rate`
-- `sv_relay_uplink`
-- `sv_relay_upstream`
-- `sv_rollangle`  _( unregistered )_
-- `sv_rollspeed`  _( unregistered )_
-- `sv_sendentities_csqc_randomize_order`  _( unregistered )_
-- `sv_show_entnum`  _( unregistered )_
-- `sv_simple_items`  _( unregistered )_
-- `sv_slick_applygravity`  _( unregistered )_
-- `sv_slickaccelerate`  _( unregistered )_
-- `sv_sound_land`  _( unregistered )_
-- `sv_sound_watersplash`  _( unregistered )_
-- `sv_spawn_debug`
-- `sv_spectate`
-- `sv_spectator_speed_multiplier`  _( unregistered )_
-- `sv_spectator_speed_multiplier_max`  _( unregistered )_
-- `sv_spectator_speed_multiplier_min`  _( unregistered )_
-- `sv_startdownload`  _( unregistered )_
-- `sv_status_privacy`
-- `sv_status_show_qcstatus`  _( unregistered )_
-- `sv_step_upspeed_max`
-- `sv_step_upspeed_scale`
-- `sv_stepheight`  _( unregistered )_
-- `sv_stopspeed`  _( unregistered, cross-boundary )_
-- `sv_strengthsound_antispam_refire_threshold`  _( unregistered )_
-- `sv_strengthsound_antispam_time`  _( unregistered )_
-- `sv_taunt`  _( unregistered )_
-- `sv_teamnagger`
-- `sv_termsofservice_url`  _( unregistered )_
-- `sv_threaded`
-- `sv_timeout`
-- `sv_timeout_leadtime`
-- `sv_timeout_length`
-- `sv_timeout_number`
-- `sv_timeout_resumetime`
-- `sv_track_canjump`  _( unregistered )_
-- `sv_vote_call`
-- `sv_vote_change`
-- `sv_vote_command_restriction_votemode`
-- `sv_vote_commands`
-- `sv_vote_debug`
-- `sv_vote_gamestart`
-- `sv_vote_gametype`
-- `sv_vote_gametype_default_current`
-- `sv_vote_gametype_detail`
-- `sv_vote_gametype_maplist_reset`
-- `sv_vote_gametype_options`
-- `sv_vote_gametype_reduce_count`
-- `sv_vote_gametype_reduce_time`
-- `sv_vote_gametype_timeout`
-- `sv_vote_limit`
-- `sv_vote_majority_factor`
-- `sv_vote_majority_factor_of_voted`
-- `sv_vote_master`
-- `sv_vote_master_callable`
-- `sv_vote_master_commands`
-- `sv_vote_master_ids`  _( unregistered )_
-- `sv_vote_master_password`
-- `sv_vote_master_playerlimit`
-- `sv_vote_menu`
-- `sv_vote_menu_file`
-- `sv_vote_menu_hide`
-- `sv_vote_menu_presets`
-- `sv_vote_menu_reload`
-- `sv_vote_menu_title`
-- `sv_vote_no_stops_vote`
-- `sv_vote_nospectators`
-- `sv_vote_override_mostrecent`
-- `sv_vote_show_voters`
-- `sv_vote_singlecount`
-- `sv_vote_stop`
-- `sv_vote_timeout`
-- `sv_vote_wait`
-- `sv_wallclip`  _( unregistered )_
-- `sv_wallfriction`  _( unregistered )_
-- `sv_warpzone_allow_selftarget`
-- `sv_warpzone_trace`  _( unregistered, cross-boundary )_
-- `sv_warsowbunny_accel`  _( unregistered )_
-- `sv_warsowbunny_airforwardaccel`  _( unregistered )_
-- `sv_warsowbunny_backtosideratio`  _( unregistered )_
-- `sv_warsowbunny_topspeed`  _( unregistered )_
-- `sv_warsowbunny_turnaccel`  _( unregistered )_
-- `sv_wateraccelerate`  _( unregistered )_
-- `sv_waterfriction`  _( unregistered )_
-- `sv_waypointsprite_deadlifetime`  _( unregistered )_
-- `sv_waypointsprite_deployed_lifetime`  _( unregistered )_
-- `sv_waypointsprite_limitedrange`  _( unregistered )_
-- `sv_weaponstats_file`
-- `sv_weather_fog_required`
-- `sv_world`  _( unregistered )_
-- `sv_worldauthor`  _( unregistered )_
-- `sv_worldbasename`  _( unregistered )_
-- `sv_worldmessage`  _( unregistered )_
-- `sv_worldname`  _( unregistered )_
-- `sv_worldnamenoextension`  _( unregistered )_
-- `sv_writepicture_quality`  _( unregistered )_
-
-### `cl` (684)
+### `cl` (693)
 
 - `cl_accept_server_map_visuals`  _( unregistered )_
 - `cl_actioncam_aim_bias`
@@ -4421,7 +4080,13 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `cl_pose_cull`
 - `cl_pose_cull_distance`
 - `cl_precache_all_weapons`
-- `cl_predictfire`
+- `cl_predict_hits`  _( cross-boundary )_
+- `cl_predict_kills`  _( cross-boundary )_
+- `cl_predict_projectile_hits`  _( cross-boundary )_
+- `cl_predict_projectiles`  _( cross-boundary )_
+- `cl_predict_push`  _( cross-boundary )_
+- `cl_predict_weapons`  _( cross-boundary )_
+- `cl_projectile_blend_ms`
 - `cl_projectile_prediction`
 - `cl_prydoncursor`  _( unregistered )_
 - `cl_prydoncursor_notrace`  _( unregistered )_
@@ -4560,6 +4225,9 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `cl_weapon_stay_color`  _( unregistered )_
 - `cl_weapon_switch_fallback_to_impulse`  _( unregistered )_
 - `cl_weapon_switch_reload`  _( unregistered )_
+- `cl_weaponfx_attach`
+- `cl_weaponfx_inherit_velocity`
+- `cl_weaponfx_trail_attach`
 - `cl_weaponimpulsemode`  _( unregistered, cross-boundary )_
 - `cl_weaponpriority`  _( unregistered, cross-boundary )_
 - `cl_weaponpriority0`  _( unregistered )_
@@ -4598,6 +4266,370 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `cl_zoomsensitivity`  _( cross-boundary )_
 - `cl_zoomspeed`  _( cross-boundary )_
 
+### `sv` (361)
+
+- `sv_accelerate`  _( unregistered, cross-boundary )_
+- `sv_adminnick`  _( unregistered )_
+- `sv_aim`  _( unregistered )_
+- `sv_airaccel_qw`  _( unregistered, cross-boundary )_
+- `sv_airaccel_qw_stretchfactor`  _( unregistered )_
+- `sv_airaccel_sideways_friction`  _( unregistered )_
+- `sv_airaccelerate`  _( unregistered, cross-boundary )_
+- `sv_aircontrol`  _( unregistered, cross-boundary )_
+- `sv_aircontrol_flags`  _( unregistered, cross-boundary )_
+- `sv_aircontrol_penalty`  _( unregistered, cross-boundary )_
+- `sv_aircontrol_power`  _( unregistered, cross-boundary )_
+- `sv_airspeedlimit_nonqw`  _( unregistered )_
+- `sv_airstopaccelerate`  _( unregistered, cross-boundary )_
+- `sv_airstopaccelerate_full`  _( unregistered )_
+- `sv_airstrafeaccel_qw`  _( unregistered )_
+- `sv_airstrafeaccelerate`  _( unregistered, cross-boundary )_
+- `sv_allow_customplayermodels_idlist`  _( unregistered )_
+- `sv_allow_customplayermodels_speciallist`  _( unregistered )_
+- `sv_allow_fullbright`
+- `sv_allowdownloads`  _( unregistered )_
+- `sv_allowdownloads_archive`  _( unregistered )_
+- `sv_allowdownloads_config`  _( unregistered )_
+- `sv_allowdownloads_dlcache`  _( unregistered )_
+- `sv_allowdownloads_inarchive`  _( unregistered )_
+- `sv_allowlist`
+- `sv_allowlist_file`
+- `sv_anticheat_enforce_deterministic`
+- `sv_anticheat_telemetry`
+- `sv_anticheat_telemetry_notice`
+- `sv_antilag_viewtime_max`
+- `sv_areadebug`  _( unregistered )_
+- `sv_areagrid_mingridsize`  _( unregistered )_
+- `sv_autodemo`
+- `sv_autodemo_perclient`
+- `sv_autodemo_perclient_discardable`
+- `sv_autodemo_perclient_nameformat`  _( unregistered )_
+- `sv_autopause`  _( unregistered )_
+- `sv_autoscreenshot`
+- `sv_autotaunt`  _( unregistered )_
+- `sv_catchup_wallbudget_ms`
+- `sv_cheats`  _( cross-boundary )_
+- `sv_checkforpacketsduringsleep`  _( unregistered )_
+- `sv_clientcommand_antispam_count`
+- `sv_clientcommand_antispam_time`
+- `sv_clmovement_enable`  _( unregistered )_
+- `sv_clmovement_inputtimeout`  _( unregistered )_
+- `sv_clmovement_minping`  _( unregistered )_
+- `sv_clmovement_minping_disabletime`  _( unregistered )_
+- `sv_clones`
+- `sv_cullentities_nevercullbmodels`  _( unregistered )_
+- `sv_cullentities_pvs`
+- `sv_cullentities_stats`  _( unregistered )_
+- `sv_cullentities_trace`
+- `sv_cullentities_trace_delay`
+- `sv_cullentities_trace_delay_players`
+- `sv_cullentities_trace_enlarge`
+- `sv_cullentities_trace_entityocclusion`  _( unregistered )_
+- `sv_cullentities_trace_expand`
+- `sv_cullentities_trace_eyejitter`
+- `sv_cullentities_trace_lookahead_max`
+- `sv_cullentities_trace_players_only`
+- `sv_cullentities_trace_prediction`  _( unregistered )_
+- `sv_cullentities_trace_prediction_time`  _( unregistered )_
+- `sv_cullentities_trace_samples`
+- `sv_cullentities_trace_samples_extra`  _( unregistered )_
+- `sv_cullentities_trace_samples_players`
+- `sv_cullentities_trace_spectators`
+- `sv_curl_defaulturl`  _( unregistered )_
+- `sv_curl_maxspeed`  _( unregistered )_
+- `sv_curl_serverpackages`  _( unregistered )_
+- `sv_damagetext`  _( unregistered )_
+- `sv_debugmove`  _( unregistered )_
+- `sv_dedicated`
+- `sv_dedicated_fps`
+- `sv_dedicated_slim`
+- `sv_defaultcharacter`  _( unregistered, cross-boundary )_
+- `sv_defaultplayermodel`  _( unregistered )_
+- `sv_defaultplayerskin`  _( unregistered )_
+- `sv_demo_bookmark`
+- `sv_disablenotify`  _( unregistered )_
+- `sv_dodging_air_dodging`  _( unregistered )_
+- `sv_dodging_air_maxspeed`  _( unregistered )_
+- `sv_dodging_clientselect`  _( unregistered )_
+- `sv_dodging_delay`  _( unregistered )_
+- `sv_dodging_frozen`  _( unregistered )_
+- `sv_dodging_frozen_doubletap`  _( unregistered )_
+- `sv_dodging_height_threshold`  _( unregistered )_
+- `sv_dodging_horiz_force_fastest`  _( unregistered )_
+- `sv_dodging_horiz_force_frozen`  _( unregistered )_
+- `sv_dodging_horiz_force_slowest`  _( unregistered )_
+- `sv_dodging_horiz_speed_max`  _( unregistered )_
+- `sv_dodging_horiz_speed_min`  _( unregistered )_
+- `sv_dodging_maxspeed`  _( unregistered )_
+- `sv_dodging_ramp_time`  _( unregistered )_
+- `sv_dodging_sound`  _( unregistered )_
+- `sv_dodging_up_speed`  _( unregistered )_
+- `sv_dodging_wall_distance_threshold`  _( unregistered )_
+- `sv_dodging_wall_dodging`  _( unregistered )_
+- `sv_doublejump`  _( unregistered )_
+- `sv_echobprint`  _( unregistered )_
+- `sv_entfields_noescapes`  _( unregistered )_
+- `sv_entpatch`  _( unregistered )_
+- `sv_eventlog`
+- `sv_eventlog_console`
+- `sv_eventlog_files`
+- `sv_eventlog_files_counter`
+- `sv_eventlog_files_nameprefix`
+- `sv_eventlog_files_namesuffix`
+- `sv_eventlog_files_timestamps`
+- `sv_eventlog_ipv6_delimiter`
+- `sv_forbid_pickuptimer`
+- `sv_freezenonclients`  _( unregistered )_
+- `sv_friction`  _( unregistered, cross-boundary )_
+- `sv_friction_on_land`  _( unregistered )_
+- `sv_friction_slick`  _( unregistered, cross-boundary )_
+- `sv_gameplayfix_blowupfallenzombies`  _( unregistered )_
+- `sv_gameplayfix_consistentplayerprethink`  _( unregistered )_
+- `sv_gameplayfix_delayprojectiles`  _( unregistered )_
+- `sv_gameplayfix_downtracesupportsongroundflag`  _( unregistered )_
+- `sv_gameplayfix_droptofloorstartsolid`  _( unregistered )_
+- `sv_gameplayfix_droptofloorstartsolid_nudgetocorrect`  _( unregistered )_
+- `sv_gameplayfix_easierwaterjump`  _( unregistered )_
+- `sv_gameplayfix_findradiusdistancetobox`  _( unregistered )_
+- `sv_gameplayfix_fixedcheckwatertransition`  _( unregistered )_
+- `sv_gameplayfix_gravityunaffectedbyticrate`  _( unregistered )_
+- `sv_gameplayfix_grenadebouncedownslopes`  _( unregistered )_
+- `sv_gameplayfix_impactbeforeonground`  _( unregistered )_
+- `sv_gameplayfix_multiplethinksperframe`  _( unregistered )_
+- `sv_gameplayfix_noairborncorpse`  _( unregistered )_
+- `sv_gameplayfix_noairborncorpse_allowsuspendeditems`  _( unregistered )_
+- `sv_gameplayfix_nogravityonground`  _( unregistered )_
+- `sv_gameplayfix_nosquashentities`  _( unregistered )_
+- `sv_gameplayfix_nostepmoveonsteepslopes`  _( unregistered )_
+- `sv_gameplayfix_nudgeoutofsolid`  _( unregistered )_
+- `sv_gameplayfix_nudgeoutofsolid_separation`  _( unregistered )_
+- `sv_gameplayfix_q1bsptracelinereportstexture`  _( unregistered )_
+- `sv_gameplayfix_q2airaccelerate`  _( unregistered )_
+- `sv_gameplayfix_setmodelrealbox`  _( unregistered )_
+- `sv_gameplayfix_slidemoveprojectiles`  _( unregistered )_
+- `sv_gameplayfix_stepdown`  _( unregistered )_
+- `sv_gameplayfix_stepdown_maxspeed`  _( unregistered )_
+- `sv_gameplayfix_stepmultipletimes`  _( unregistered )_
+- `sv_gameplayfix_swiminbmodels`  _( unregistered )_
+- `sv_gameplayfix_unstickentities`  _( unregistered )_
+- `sv_gameplayfix_unstickplayers`  _( unregistered )_
+- `sv_gameplayfix_upwardvelocityclearsongroundflag`  _( unregistered )_
+- `sv_gentle`
+- `sv_gibhealth`
+- `sv_gravity`  _( cross-boundary )_
+- `sv_heartbeatperiod`  _( unregistered )_
+- `sv_hook_gameend`  _( unregistered )_
+- `sv_idealpitchscale`  _( unregistered )_
+- `sv_init_frame_count`  _( unregistered )_
+- `sv_intermission_cdtrack`
+- `sv_itemstime`
+- `sv_join_notices`  _( unregistered )_
+- `sv_join_notices_time`  _( unregistered )_
+- `sv_jumpspeedcap_max`  _( unregistered )_
+- `sv_jumpspeedcap_max_disable_on_ramps`  _( unregistered )_
+- `sv_jumpspeedcap_min`  _( unregistered )_
+- `sv_jumpstep`  _( unregistered )_
+- `sv_jumpvelocity`  _( unregistered )_
+- `sv_jumpvelocity_crouch`  _( unregistered )_
+- `sv_lagreporting_always`  _( unregistered )_
+- `sv_lagreporting_strict`  _( unregistered )_
+- `sv_legacy_bbox_expand`  _( unregistered )_
+- `sv_logscores_bots`
+- `sv_logscores_console`
+- `sv_logscores_file`
+- `sv_logscores_filename`
+- `sv_mapchange_delay`
+- `sv_mapformat_is_quake2`  _( unregistered )_
+- `sv_mapformat_is_quake3`  _( unregistered )_
+- `sv_mapvote_again`
+- `sv_mapvote_pairs`
+- `sv_mapvote_random`
+- `sv_mapvote_show_voters`
+- `sv_mapvote_style`
+- `sv_mapvote_veto_bans`
+- `sv_mapvote_veto_time`
+- `sv_mapvote_weight_players`
+- `sv_mapvote_weight_spectators`
+- `sv_master1`  _( unregistered )_
+- `sv_master2`  _( unregistered )_
+- `sv_master3`  _( unregistered )_
+- `sv_master4`  _( unregistered )_
+- `sv_master_catalog`
+- `sv_master_catalog_refresh`
+- `sv_master_catalog_url`
+- `sv_master_url`
+- `sv_masterextra1`  _( unregistered )_
+- `sv_masterextra2`  _( unregistered )_
+- `sv_masterextra3`  _( unregistered )_
+- `sv_maxairspeed`  _( unregistered, cross-boundary )_
+- `sv_maxairstrafespeed`  _( unregistered, cross-boundary )_
+- `sv_maxclients`  _( unregistered )_
+- `sv_maxidle`
+- `sv_maxidle_alsokickspectators`
+- `sv_maxidle_minplayers`
+- `sv_maxidle_playertospectator`
+- `sv_maxidle_slots`
+- `sv_maxidle_slots_countbots`
+- `sv_maxphysicsframesperserverframe`  _( unregistered )_
+- `sv_maxrate`  _( unregistered )_
+- `sv_maxspectators`
+- `sv_maxspeed`  _( unregistered, cross-boundary )_
+- `sv_maxvelocity`  _( unregistered )_
+- `sv_minigames`  _( unregistered )_
+- `sv_minigames_observer`  _( unregistered )_
+- `sv_mod_author`
+- `sv_mod_capabilities`
+- `sv_mod_description`
+- `sv_mod_id`
+- `sv_mod_module`
+- `sv_mod_packs`
+- `sv_mod_required`
+- `sv_mod_server_assembly`  _( unregistered )_
+- `sv_mod_title`
+- `sv_mod_version`
+- `sv_motd`
+- `sv_name_maxlength`
+- `sv_namechangetimer`  _( unregistered )_
+- `sv_nostep`  _( unregistered )_
+- `sv_onlycsqcnetworking`  _( unregistered )_
+- `sv_overload_timedrop`
+- `sv_password`
+- `sv_player_softcollision`  _( unregistered )_
+- `sv_player_softcollision_pushspeed`  _( unregistered )_
+- `sv_playerphysicsqc`  _( unregistered )_
+- `sv_predict_hits`
+- `sv_predict_kills`
+- `sv_predict_spread`
+- `sv_predict_weapons`
+- `sv_progs`  _( unregistered )_
+- `sv_projectile_forward_max`
+- `sv_protocolname`  _( unregistered )_
+- `sv_public`  _( unregistered, cross-boundary )_
+- `sv_public_rejectreason`  _( unregistered )_
+- `sv_qcstats`  _( unregistered )_
+- `sv_quickmenu_file`  _( unregistered )_
+- `sv_qwmaster1`  _( unregistered )_
+- `sv_qwmaster2`  _( unregistered )_
+- `sv_qwmaster3`  _( unregistered )_
+- `sv_qwmaster4`  _( unregistered )_
+- `sv_qwmasterextra1`  _( unregistered )_
+- `sv_qwmasterextra2`  _( unregistered )_
+- `sv_qwmasterextra3`  _( unregistered )_
+- `sv_random_seed`  _( unregistered )_
+- `sv_ratelimitlocalplayer`  _( unregistered )_
+- `sv_ready_restart`
+- `sv_ready_restart_after_countdown`
+- `sv_ready_restart_repeatable`
+- `sv_relay_address`
+- `sv_relay_buffer_mb`
+- `sv_relay_catchup`
+- `sv_relay_chat`
+- `sv_relay_chat_burst`
+- `sv_relay_chat_rate`
+- `sv_relay_delay`
+- `sv_relay_delay_min`
+- `sv_relay_dvr_seconds`
+- `sv_relay_dvr_viewers`
+- `sv_relay_key`
+- `sv_relay_listen_port`
+- `sv_relay_record`
+- `sv_relay_timeline_rate`
+- `sv_relay_uplink`
+- `sv_relay_upstream`
+- `sv_rollangle`  _( unregistered )_
+- `sv_rollspeed`  _( unregistered )_
+- `sv_sendentities_csqc_randomize_order`  _( unregistered )_
+- `sv_show_entnum`  _( unregistered )_
+- `sv_simple_items`  _( unregistered )_
+- `sv_slick_applygravity`  _( unregistered )_
+- `sv_slickaccelerate`  _( unregistered )_
+- `sv_sound_land`  _( unregistered )_
+- `sv_sound_watersplash`  _( unregistered )_
+- `sv_spawn_debug`
+- `sv_spectate`
+- `sv_spectator_speed_multiplier`  _( unregistered )_
+- `sv_spectator_speed_multiplier_max`  _( unregistered )_
+- `sv_spectator_speed_multiplier_min`  _( unregistered )_
+- `sv_startdownload`  _( unregistered )_
+- `sv_status_privacy`
+- `sv_status_show_qcstatus`  _( unregistered )_
+- `sv_step_upspeed_max`
+- `sv_step_upspeed_scale`
+- `sv_stepheight`  _( unregistered )_
+- `sv_stopspeed`  _( unregistered, cross-boundary )_
+- `sv_strengthsound_antispam_refire_threshold`  _( unregistered )_
+- `sv_strengthsound_antispam_time`  _( unregistered )_
+- `sv_taunt`  _( unregistered )_
+- `sv_teamnagger`
+- `sv_termsofservice_url`  _( unregistered )_
+- `sv_threaded`
+- `sv_timeout`
+- `sv_timeout_leadtime`
+- `sv_timeout_length`
+- `sv_timeout_number`
+- `sv_timeout_resumetime`
+- `sv_track_canjump`  _( unregistered )_
+- `sv_vote_call`
+- `sv_vote_change`
+- `sv_vote_command_restriction_votemode`
+- `sv_vote_commands`
+- `sv_vote_debug`
+- `sv_vote_gamestart`
+- `sv_vote_gametype`
+- `sv_vote_gametype_default_current`
+- `sv_vote_gametype_detail`
+- `sv_vote_gametype_maplist_reset`
+- `sv_vote_gametype_options`
+- `sv_vote_gametype_reduce_count`
+- `sv_vote_gametype_reduce_time`
+- `sv_vote_gametype_timeout`
+- `sv_vote_limit`
+- `sv_vote_majority_factor`
+- `sv_vote_majority_factor_of_voted`
+- `sv_vote_master`
+- `sv_vote_master_callable`
+- `sv_vote_master_commands`
+- `sv_vote_master_ids`  _( unregistered )_
+- `sv_vote_master_password`
+- `sv_vote_master_playerlimit`
+- `sv_vote_menu`
+- `sv_vote_menu_file`
+- `sv_vote_menu_hide`
+- `sv_vote_menu_presets`
+- `sv_vote_menu_reload`
+- `sv_vote_menu_title`
+- `sv_vote_no_stops_vote`
+- `sv_vote_nospectators`
+- `sv_vote_override_mostrecent`
+- `sv_vote_show_voters`
+- `sv_vote_singlecount`
+- `sv_vote_stop`
+- `sv_vote_timeout`
+- `sv_vote_wait`
+- `sv_wallclip`  _( unregistered )_
+- `sv_wallfriction`  _( unregistered )_
+- `sv_warpzone_allow_selftarget`
+- `sv_warpzone_trace`  _( unregistered, cross-boundary )_
+- `sv_warsowbunny_accel`  _( unregistered )_
+- `sv_warsowbunny_airforwardaccel`  _( unregistered )_
+- `sv_warsowbunny_backtosideratio`  _( unregistered )_
+- `sv_warsowbunny_topspeed`  _( unregistered )_
+- `sv_warsowbunny_turnaccel`  _( unregistered )_
+- `sv_wateraccelerate`  _( unregistered )_
+- `sv_waterfriction`  _( unregistered )_
+- `sv_waypointsprite_deadlifetime`  _( unregistered )_
+- `sv_waypointsprite_deployed_lifetime`  _( unregistered )_
+- `sv_waypointsprite_limitedrange`  _( unregistered )_
+- `sv_weaponstats_file`
+- `sv_weather_fog_required`
+- `sv_world`  _( unregistered )_
+- `sv_worldauthor`  _( unregistered )_
+- `sv_worldbasename`  _( unregistered )_
+- `sv_worldmessage`  _( unregistered )_
+- `sv_worldname`  _( unregistered )_
+- `sv_worldnamenoextension`  _( unregistered )_
+- `sv_writepicture_quality`  _( unregistered )_
+
 ### `chase` (17)
 
 - `chase_active`  _( cross-boundary )_
@@ -4618,7 +4650,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `chase_zoom_firstperson`
 - `chase_zoom_pullin`
 
-### `bot` (93)
+### `bot` (105)
 
 - `bot_add`
 - `bot_ai_aimskill_blendrate`
@@ -4672,10 +4704,12 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `bot_god`
 - `bot_ignore_bots`
 - `bot_join_empty`
+- `bot_movement_skill`
 - `bot_navigation_ignoreplayers`
 - `bot_neural`  _( cross-boundary )_
 - `bot_neural_auto_reset`
 - `bot_neural_bake`  _( cross-boundary )_
+- `bot_neural_climb_recovery`
 - `bot_neural_corridor_frame`  _( unregistered )_
 - `bot_neural_ctf_defender`
 - `bot_neural_ctf_hazard_start_chance`  _( unregistered )_
@@ -4683,13 +4717,20 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `bot_neural_ctf_return_start_chance`  _( unregistered )_
 - `bot_neural_expert_aim_ownership`  _( cross-boundary )_
 - `bot_neural_failure_replay`
+- `bot_neural_fast_capture_reward`
 - `bot_neural_force_nocrouch`  _( unregistered )_
+- `bot_neural_hazard_curriculum`
 - `bot_neural_hz`  _( cross-boundary )_
 - `bot_neural_isolate_generated`
 - `bot_neural_map_cache`
+- `bot_neural_mw_hop_veto_speed`
 - `bot_neural_pro_strafe`
+- `bot_neural_ramp_jump_guard`
+- `bot_neural_real_map_speed_sup`
 - `bot_neural_s11_hard_circuit_chance`  _( unregistered )_
 - `bot_neural_s12_ramp`  _( unregistered )_
+- `bot_neural_safety_early_ticks`
+- `bot_neural_safety_progress_mask`
 - `bot_neural_safety_verifier`
 - `bot_neural_settle_guard`  _( cross-boundary )_
 - `bot_neural_speed_drills`
@@ -4699,6 +4740,7 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `bot_neural_train_supervision`
 - `bot_neural_traversal_gaze`
 - `bot_neural_traversal_shadow`
+- `bot_neural_w26_weapons`
 - `bot_neural_water_resolve`
 - `bot_neural_weights`  _( cross-boundary )_
 - `bot_neural_world_reuse`
@@ -4709,10 +4751,12 @@ _Generated by `python tools/find-cvars.py` - 4430 distinct cvars._
 - `bot_remove`
 - `bot_sound_monopoly`  _( unregistered )_
 - `bot_suffix`
+- `bot_tactics`
 - `bot_typefrag`
 - `bot_usemodelnames`
 - `bot_vs_human`  _( cross-boundary )_
 - `bot_wander_enable`
+- `bot_weapon_skill`
 
 ### `capturevideo` (8)
 

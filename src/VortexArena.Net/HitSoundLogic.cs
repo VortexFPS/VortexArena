@@ -86,7 +86,7 @@ public sealed class HitSoundLogic
         float now, int mode, float antispamTime,
         float maxPitch, float minPitch, float nomDamage,
         bool haveArc, int spectatee,
-        float hitTime, float damageTotal, float typeHitTime, float killTime)
+        float hitTime, float damageTotal, float typeHitTime, float killTime, bool prompt = false)
     {
         var cues = default(HitSoundCues);
         cues.HitPitch = 1f;
@@ -139,9 +139,11 @@ public sealed class HitSoundLogic
                 cues.PlayHit = true;
                 cues.HitPitch = ComputePitch(mode, _unaccounted, maxPitch, minPitch, nomDamage);
             }
-            // QC clears the accumulator and restamps the window whether or not a beep played.
+            // QC clears the accumulator and restamps the window whether or not a beep played. A hit can then wait
+            // for the rest of a window in which nothing happened, which a predicted one must not.
+            if (!prompt || _unaccounted > 0f)
+                _windowPrev = now;
             _unaccounted = 0f;
-            _windowPrev = now;
         }
 
         // ---- QC HitSound (view.qc:963-977): typehit + kill on stat-time advance ----

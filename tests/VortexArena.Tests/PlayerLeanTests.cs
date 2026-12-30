@@ -311,7 +311,7 @@ public class PlayerLeanTests
     [Fact]
     public void Lean_RoundTrips_Through_The_Codec()
     {
-        // The lean block is the FINAL append in WriteDelta/ReadDelta — a round-trip pins both the bit and
+        // The lean block is appended after VehicleView in WriteDelta/ReadDelta — a round-trip pins both the bit and
         // the wire order. 8i angle quantization = 360/256 ≈ 1.406°/step → within ~0.71° per component.
         var baseline = NetEntityState.Empty(9);
         NetEntityState current = baseline;

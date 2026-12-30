@@ -100,8 +100,14 @@ public partial class ClientWorld : Node3D
     /// per-peer except pass. Null on a pure client (no in-process emission to mirror).</summary>
     public VortexArena.Common.Gameplay.Player? LocalHostPlayer { get; set; }
 
-    /// <summary>cl_predictfire: when true, suppress the local host player's own in-process fire effects (they are
-    /// predicted locally). False = render them (the host sees the networked copy, e.g. cl_predictfire 0).</summary>
+    /// <summary>
+    /// Effects reach this renderer in the server's bundles, on a listen host as well, so the in-process mirror
+    /// must leave those to the bundle. Drawn from both, each would show twice.
+    /// </summary>
+    public bool EffectsArriveInBundles { get; set; }
+
+    /// <summary>cl_predict_weapons: when true, suppress the local host player's own in-process fire effects (they are
+    /// predicted locally). False = render them (the host sees the networked copy, e.g. cl_predict_weapons 0).</summary>
     public bool SuppressOwnFireEffects { get; set; }
 
     /// <summary>Per-entity render nodes for non-projectile networked entities (players/monsters/items).</summary>
@@ -496,6 +502,7 @@ public partial class ClientWorld : Node3D
         AddChild(weapons);
         Effects = new EffectSystem { Name = "Effects", WeaponsFx = weapons };
         AddChild(Effects);
+        Effects.Muzzles = Muzzles;
         // The host set Assets before AddChild (so before this _Ready), when Effects was still null; now that it
         // exists, push the particlefont/effectinfo loaders into it so the real sprites/decals are used.
         WireEffectAssets();
@@ -743,10 +750,15 @@ public partial class ClientWorld : Node3D
     //  Public API — called by the networking layer
     // =================================================================================================
 
-    /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.</summary>
-    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null)
+    /// <summary>The guns whose muzzles weapon effects start from and stay on. The host supplies their places.</summary>
+    public MuzzleAnchors Muzzles { get; } = new();
+
+    /// <summary>A networked particle effect fired at a point (Send_Effect). Names are EFFECT_* or effectinfo.
+    /// <paramref name="shooter"/> names the gun that made it, if one did (see <see cref="MuzzleAnchors"/>).</summary>
+    public void OnEffect(string name, NVec3 origin, NVec3 velocity = default, int count = 1, Color? color = null, ArcPath? path = null,
+        int shooter = MuzzleAnchors.Nobody)
     {
-        Effects.Spawn(name, origin, velocity, count, color, path);
+        Effects.SpawnAtMuzzle(shooter, name, origin, velocity, count, color, path);
     }
 
     /// <summary>Effect fired from a decoded <see cref="EffectRequest"/> (the wire form).</summary>
@@ -1885,13 +1897,17 @@ public partial class ClientWorld : Node3D
         } // cw.process
 
         // Pump DpFrame + ClientWorld's 17 child renderers + EffectSystem's 4 sub-renderers OUTSIDE cw.process so
-        // FrameProfiler.TopLevelNodeScopes never double-counts them, in exact scene-tree order.
+        // FrameProfiler.TopLevelNodeScopes never double-counts them, in scene-tree order but for the projectiles.
         DriveCapes();
         DrainDeferredEffects();
         if (VortexArena.Game.Audio.DpNative.Active) DpFrame((float)delta);
+        // The view and every gun are in place by now, so the effects of this frame's shots can start at the muzzles.
+        Muzzles.Update(ClientRenderTime.ScaleDelta((float)delta));
+        Effects.FlushMuzzleSpawns();
+        // Before the particles' own step, as in DarkPlaces, so a trail is drawn right up to its projectile.
+        Projectiles.TickFrame(delta);
         Effects.TickFrame(delta);
         Effects.TickChildren(delta);
-        Projectiles.TickFrame(delta);
         Effects.WeaponsFx?.TickFrame(delta);
         Lasers.TickFrame(delta);
         _lightBudget.TickFrame(delta);
@@ -3759,18 +3775,18 @@ public partial class ClientWorld : Node3D
             if (!GodotObject.IsInstanceValid(_world))
                 return;
 
-            // A listen host receives other players' model flashes in its loopback bundle,
-            // including the particles. Mirroring those here would also light the muzzle twice.
-            if (request.FlashWeapon is not null && _world.LocalHostPlayer is { } host
-                && !ReferenceEquals(request.Except, host))
+            // The bundle has everything but two kinds: what the wire cannot carry (a point effect without a count,
+            // such as a lightning bolt), and the host's own muzzle flash for a shot the bundle does not name.
+            bool ownFlash = request.Except is not null && ReferenceEquals(request.Except, _world.LocalHostPlayer);
+            if (_world.EffectsArriveInBundles && (request.IsTrail || request.Count != 0)
+                && (!ownFlash || WeaponShot.Seq != 0))
                 return;
 
             // Drop the local host player's OWN excepted effect (their muzzle flash) — it's predicted locally on the
-            // refire clock (cl_predictfire), so rendering the in-process copy here would double it. The networked
+            // refire clock (cl_predict_weapons), so rendering the in-process copy here would double it. The networked
             // path already excludes the shooter (Send_Effect_Except → ServerNet's per-peer pass), so remote players
             // are unaffected; this only fixes the listen-server in-process mirror, which otherwise ignores Except.
-            if (_world.SuppressOwnFireEffects && request.Except is not null
-                && ReferenceEquals(request.Except, _world.LocalHostPlayer))
+            if (_world.SuppressOwnFireEffects && ownFlash)
                 return;
 
             // Render on the client. Defer onto the node's thread — emission can come from a sim tick, and

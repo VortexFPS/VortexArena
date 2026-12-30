@@ -32,6 +32,19 @@ At application exit the queue now rejects new work, drops both priority backlogs
 dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter FullyQualifiedName~SerialDecodeQueueTests
 ```
 
+## Trace ObjectDB warnings after a local match
+
+Run the first command against a Debug host. To check the engine shipped to players, run the second command against an existing release export. The editor and the export can contain different engine fixes.
+
+```sh
+python3 planning/parity/asset-lifecycle/check.py listen-shutdown --repeat 3
+python3 planning/parity/asset-lifecycle/check.py listen-shutdown --client dist/windows-client/VortexArena.exe
+```
+
+The probe hosts a private Catharsis deathmatch with three bots, full world loading, dummy audio and no window. It uses a temporary profile, disables demo recording and requests a timed quit after 30 seconds. It checks for a completed handshake, a playable frame, model worker shutdown and Vorbis decoder shutdown.
+
+Both shutdown checks now run Godot with `--verbose`. A client leak fails the check even when the process returns zero. Look for `Leaked instance:` lines in the failure report to identify the native class, instance ID and reference count or path where available. The remote check reports dedicated host leaks separately. A clean headless run cannot rule out a leak that depends on a physical audio device or graphics driver.
+
 ## Isolate early texture release
 
 ```sh

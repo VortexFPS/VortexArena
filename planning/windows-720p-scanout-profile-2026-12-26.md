@@ -188,22 +188,23 @@ results and corrects several of the expectations below.
 ## 6. What was implemented, and what it did (2026-12-29)
 
 **Result.** Slow frames got faster on both maps. The 99th-percentile frame time fell by about a quarter on
-space-elevator and by about a fifth on solarium. Mean FPS rose about 10% on space-elevator. On solarium the mean did
-not move by more than the noise between runs.
+space-elevator and by about a third on solarium. Mean FPS rose about 10% on space-elevator and did not change on
+solarium.
 
 | 1280x720, median of runs | runs | FPS | p50 ms | p95 ms | p99 ms | 1% low FPS |
 |---|---|---|---|---|---|---|
 | space-elevator, before | 4 | 682 | 1.27 | 2.62 | 3.83 | 206 |
 | space-elevator, after | 4 | 748 | 1.25 | 2.19 | 2.87 | 268 |
-| solarium, before | 4 | 424 | 2.08 | 4.73 | 8.00 | 96 |
-| solarium, after | 3 | 352 | 2.67 | 4.32 | 6.44 | 110 |
+| solarium, before | 3 | 475 | 1.91 | 3.69 | 6.25 | 132 |
+| solarium, after | 3 | 472 | 2.05 | 3.18 | 4.06 | 183 |
+| solarium, after, without the bulk-bone call | 3 | 477 | 2.02 | 3.10 | 3.85 | 193 |
 
 Both builds come from `66249d3e` and use the same engine template, built with symbols and with the bulk-bone patch.
-Runs were interleaved (before, after, after, before), 26 s each, muted and on a hidden Windows desktop
-(`tools/lib/hidden-desktop.ps1`), on a machine that was also in normal use. The matches are not deterministic, so
-single runs of one build differ by up to 30% on solarium. Two earlier pairs had solarium 8% and 21% faster after the
-change, the opposite of this table, so **read nothing into the solarium mean**. Its p95 and p99 improved in both sets.
-FPS is lower than in section 2 because `main` has gained features since, and other programs were running.
+Runs were interleaved, about 26 s each, muted and on a hidden Windows desktop (`tools/lib/hidden-desktop.ps1`). The
+matches are not deterministic, so single runs of one build differ by up to 30% on solarium. One of the three solarium
+"after" runs came out at 334 FPS with the GPU clock down to 1,764 MHz; the other two gave 472 and 502. An earlier
+solarium set, taken while the PC was in use, had a noisier mean and the same direction in the slow frames (p99 8.00 to
+6.44 ms). FPS is lower than in section 2 because `main` has gained features since.
 
 **What each change turned out to be worth**
 
@@ -214,9 +215,10 @@ FPS is lower than in section 2 because `main` has gained features since, and oth
 - **Cvar locks (items 4 and 5).** `DpNative` was already gated by a version number on `main`, so less was left to
   gain than section 4 suggests. The missing cvars were not registered.
 - **Bulk bones (item 6).** Works on an engine that has the patch: native stacks show one
-  `skeleton_set_bone_transforms` call per skeleton, and a player looks the same either way. **No published template
-  has it.** It is recorded in `engine.lock.json` for vortex9, and until that is published every shipped build uses
-  the old per-bone path. `VORTEX_NO_BULK_BONES=1` forces that path for comparison.
+  `skeleton_set_bone_transforms` call per skeleton, and a player looks the same either way. **It made no measurable
+  difference on solarium** (last two rows of the table), so it is not a reason by itself to publish a new engine.
+  No published template has it. It is recorded in `engine.lock.json` for vortex9, and until that is published every
+  shipped build uses the per-bone path, which is the last row. `VORTEX_NO_BULK_BONES=1` forces that path.
 - **Unchanged transforms (item 7).** `EntityNode.DriveSync` already skipped idle entities, so the gain is small.
 
 **Item 8 was wrong, so nothing was deferred.** It blamed tick frames on `cw.process` rebuilding things. With the server
@@ -231,6 +233,9 @@ and without a simulation tick:
 | network receive (`ng.poll`), space-elevator | 0.002 | 0.265 | +0.264 |
 | server tick (own thread in a normal game), solarium | 0.029 | 3.051 | +3.022 |
 | server tick (own thread in a normal game), space-elevator | 0.030 | 2.315 | +2.285 |
+
+A capture of the normal game, with the server on its own thread, agrees: tick frames cost `cw.process` 0.084 ms more
+on solarium (0.440 to 0.524) and 0.093 ms more on space-elevator (0.275 to 0.368).
 
 The likely cause of the long `cw.process` frames in section 2 is waiting: a client trace that lands during a server
 tick may wait up to 2 ms a frame for the lock (`BoundedGateTracer.FrameWaitBudgetMs`). Item 3 removes most of those
@@ -257,10 +262,15 @@ GPU allocation to refresh memory counters that nothing reads during play.
 The sampler is a small stand-alone program that suspends its own child process and walks the stacks, so it needs no
 administrator rights. It replaced the Windows Performance Recorder run that section 4 calls for.
 
-**Seen once, not fixed.** One of 12 benchmark runs at 720p with the changed build never finished loading solarium: the engine
-logged `Condition "p_elem->_root" is true` without end. The list it names is `MaterialStorage::material_update_list`.
-Freeing a material unlinks it from that list in `~SelfList` without the mutex every other user takes, which is stock
-Godot code and would explain it. That cause is inferred from the source, not proven.
+**Seen once, not fixed.** One launch of the changed build never finished loading solarium: the engine logged
+`Condition "p_elem->_root" is true` without end. It did not come back. Counting every launch, that is 1 in 30 for the
+changed build and 0 in 25 for the old one, including 10 load-only launches of each made to provoke it, which is too
+few to tell the two apart. The list it names is `MaterialStorage::material_update_list`. Freeing a material unlinks it
+from that list in `~SelfList` without the mutex every other user takes, and `_update_queued_materials` loops until the
+list is empty, so one corrupt entry spins forever. That is stock Godot code, and no change here touches materials. The
+cause is inferred from the source, not proven.
+
+One launch of the old build finished its run, logged its shutdown and then never exited. That was not investigated.
 
 ## Reproduction
 

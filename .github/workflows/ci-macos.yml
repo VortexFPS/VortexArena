@@ -1,0 +1,158 @@
+# macOS CI for VortexArena (split out of .github/workflows/ci.yml).
+#
+# WHY THIS IS A SEPARATE WORKFLOW.
+# GitHub's hosted macOS arm64 pool periodically hits capacity and cancels queued jobs after ~15 minutes
+# with "The job was not acquired by Runner of type hosted even after multiple attempts" (0 steps ran,
+# no runner assigned). GitHub marks the entire workflow run as `failure` when that happens — even if
+# every other job passed and even when `continue-on-error: true` is set on the job.
+#
+# Keeping macOS in its own workflow gives us two things:
+#   1. The main `Tests` workflow (ci.yml) and its README badge stay green whenever Linux, Windows,
+#      Godot host builds and oldest-SDK tests pass.
+#   2. Rapid pushes to `main` can cancel superseded macOS queue entries without cancelling Linux/Windows
+#      runs, reducing contention on the hosted macOS arm64 pool.
+#   3. When GitHub cancels the macOS job before any step starts, the lightweight Ubuntu follow-up job
+#      inspects the Jobs API and surfaces a clear "No macOS runner was available" warning and summary —
+#      while real test failures (`needs.macos.result == 'failure'`) and mid-run timeouts (steps > 0)
+#      still fail loudly.
+#
+# WHY THIS JOB EXISTS. Four separate bugs were fixed on 2026-08-01 — hardcoded Windows Godot paths, a
+# committed local NuGet source, bare `python`, and `timeout` — and every one of them survived for the same
+# reason: the dev box is Windows, CI was Linux, and nothing ever ran on a Mac. They were not four
+# oversights, they were one blind spot with four symptoms. This job is the fix for the blind spot.
+#
+# It runs ci/ci.sh rather than dotnet directly, deliberately: the SHELL SCRIPTS are what rotted, so the
+# thing worth exercising is tools/lib/find-godot.sh, find-python.sh and run-timeout.sh under a real BSD
+# userland with bash 3.2 — not just whether the C# compiles. --no-smoke because there is no Godot here;
+# every other step runs.
+
+name: Tests (macOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+# Cancel superseded runs on both pull requests and main (never on release tags) so rapid pushes do not
+# stack competing macos-15 requests in GitHub's capacity-constrained arm64 queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  # Run the Node-20 JS actions on Node 24 now (documented opt-in; no-op once Node 24 is the default).
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  macos:
+    name: macOS (arm64) — local gate scripts + suite
+    # Pin macos-15 (arm64) rather than macos-latest (macos-26), which has been hitting GitHub's
+    # 15-minute hosted-runner acquisition timeout under peak capacity.
+    runs-on: macos-15
+    # Bound macOS runs so a platform-specific hang fails fast instead of holding all concurrent
+    # macOS runner slots for GitHub's 6-hour default (hit 2026-12-20 on run 50581575328), while
+    # leaving headroom above 20 minutes for ci/ci.sh --no-smoke on busy macOS runners.
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "10.0.x"
+
+      # Record what this runner actually is. Cheap, and it is the evidence for the portability claims the
+      # scripts make — e.g. that `timeout` is genuinely absent here rather than assumed to be.
+      - name: Toolchain facts
+        run: |
+          uname -sm
+          sw_vers || true
+          /bin/bash --version | head -1
+          for t in python3 python timeout gtimeout perl curl; do
+            printf '%-10s %s\n' "$t" "$(command -v $t || echo '(absent)')"
+          done
+
+      - name: Local gate (ci/ci.sh --no-smoke)
+        run: bash ci/ci.sh --no-smoke
+
+  # Runs ONLY when the macOS job itself was cancelled while the workflow run was NOT cancelled by a
+  # user or concurrency group (`!cancelled()`). That matches two distinct cases:
+  #   - GitHub had no free macOS runner and cancelled the job after ~15 min (0 steps, no runner) ->
+  #     report clearly as runner capacity, not a test failure.
+  #   - The job acquired a runner and ran steps before timing out (timeout-minutes: 35) ->
+  #     report as a real mid-run timeout and fail this job too.
+  # Real test/script failures (`needs.macos.result == 'failure'`) skip this job completely and fail
+  # directly on the `macos` job.
+  runner-availability:
+    name: Diagnose macOS cancellation
+    needs: [macos]
+    if: ${{ !cancelled() && needs.macos.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+    steps:
+      - name: Distinguish runner unavailability from a mid-run cancellation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          job_fields="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name | startswith("macOS (arm64)"))] | last | if . == null then "" else "\(.id)\t\(.steps | length)\t\(.runner_name // "")" end')"
+
+          if [ -z "$job_fields" ]; then
+            echo "::warning title=macOS job cancelled::Could not inspect the macOS job via the Actions API."
+            exit 0
+          fi
+
+          IFS=$'\t' read -r job_id steps_count runner_name <<< "$job_fields"
+          annotations="$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job_id/annotations" \
+            --jq '[.[].message | gsub("\\|"; "/")] | join("; ")' 2>/dev/null || true)"
+
+          if [ "$steps_count" -eq 0 ] && [ -z "$runner_name" ]; then
+            echo "::warning title=No macOS runner was available::GitHub cancelled the macOS job before any step started (hosted macOS arm64 capacity). This is not a test or script failure. Re-run failed jobs once capacity clears: gh run rerun $GITHUB_RUN_ID --failed"
+            {
+              echo "### macOS CI: No runner was available (not a test failure)"
+              echo ""
+              echo "GitHub cancelled the \`macos\` job before assigning a runner or starting any step."
+              echo ""
+              echo "| Field | Value |"
+              echo "| --- | --- |"
+              echo "| Assigned runner | *(none)* |"
+              echo "| Steps started | \`0\` |"
+              if [ -n "$annotations" ]; then
+                echo "| GitHub annotations | $annotations |"
+              fi
+              echo ""
+              echo "Re-run failed jobs to retry on macOS:"
+              echo ""
+              echo '```bash'
+              echo "gh run rerun $GITHUB_RUN_ID --failed"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "::error title=macOS job cancelled after starting::The macOS job acquired runner '$runner_name' and ran $steps_count step(s) before being cancelled (likely hit the 35-minute timeout). Inspect the macOS job log."
+          {
+            echo "### macOS CI: Cancelled after starting (real timeout or mid-run cancellation)"
+            echo ""
+            echo "The \`macos\` job acquired a runner and began executing before it was cancelled."
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Assigned runner | \`$runner_name\` |"
+            echo "| Steps recorded | \`$steps_count\` |"
+            if [ -n "$annotations" ]; then
+              echo "| GitHub annotations | $annotations |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

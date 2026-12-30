@@ -58,7 +58,7 @@ public class ModClientEventTests
     private static string OnEvent(string body) => $"""(func (export "mod_event") (param $id i32) (param $ptr i32) (param $len i32) (local $until f64) {body})""";
 
     /// <summary>A guest that captures <paramref name="capture"/> when it starts and reports every event it is given.</summary>
-    private static WasmModSandbox Start(Host host, int capture, string? handlers = null, int budgetMs = 100)
+    private static WasmModSandbox Start(Host host, int capture, string? handlers = null, int budgetMs = 100, string frame = "")
     {
         WasmModSandbox sandbox = WasmModSandbox.Load("test", Module.ConvertText($"""
             (module
@@ -67,7 +67,7 @@ public class ModClientEventTests
             (import "vortex_1" "time_now" (func $now (result f64)))
             (memory (export "memory") 1)
             (func (export "mod_init") (call $capture (i32.const {capture})))
-            (func (export "mod_frame") (param f32))
+            (func (export "mod_frame") (param f32) {frame})
             {handlers ?? Alloc + OnEvent(Report)})
             """), host, ModLimits.Default with { FrameBudgetMs = budgetMs, InitBudgetMs = 500 });
         Assert.True(sandbox.Init(), sandbox.DisabledReason);
@@ -245,6 +245,24 @@ public class ModClientEventTests
             Assert.Empty(host.Events);
             Assert.True(sandbox.Frame(0f), sandbox.DisabledReason);
         }
+    }
+
+    [Fact]
+    public void FrameTimeout_ReleasesInputEvenBeforeTheSandboxIsDisposed()
+    {
+        if (!WasmModSandbox.IsAvailable) return;
+        Host host = new();
+        const int capture = (int)ModInputCapture.All;
+        using WasmModSandbox sandbox = Start(host, capture, budgetMs: ModLimits.Default.FrameBudgetMs,
+            frame: "(loop $busy (br $busy))");
+
+        Assert.False(sandbox.Frame(1f / 60f));
+        Assert.Contains("mod_frame: exceeded its time budget", sandbox.DisabledReason);
+        Assert.Equal(ModSandboxState.Disabled, sandbox.State);
+        Assert.Equal(new[] { capture, 0 }, host.Captures);
+        Assert.False(sandbox.DeliverClientEvent(ModAbi.ClientEventKey, Key(A, Down)));
+        Assert.False(sandbox.Frame(1f / 60f));
+        Assert.Empty(host.Events);
     }
 
     [Fact]

@@ -120,7 +120,7 @@ public partial class DialogMediaDemo : QcTab
             : $"Camera scripts for {System.IO.Path.GetFileName(demo)}:";
     }
 
-    private static string ScriptsDirectory => System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+    private static string ScriptsDirectory => VortexArena.Game.Net.DemoFiles.ScriptsDir;
 
     private DemoScriptEntry? SelectedScript()
     {
@@ -242,7 +242,7 @@ public partial class DialogMediaDemo : QcTab
     private static List<(string Name, string Path)> ScanNativeDemos(string? glob)
     {
         var entries = new List<(string Name, string Path)>();
-        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "demos");
+        string dir = VortexArena.Game.Net.DemoFiles.Dir;
         if (!System.IO.Directory.Exists(dir))
             return entries;
         foreach (string path in System.IO.Directory.GetFiles(dir, "*.xgd"))

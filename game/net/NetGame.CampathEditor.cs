@@ -134,7 +134,7 @@ public sealed partial class NetGame : Node3D
     /// <summary>[T75] Replay teardown: unsaved edits go to demos/scripts/autosave/ rather than being lost.</summary>
     private void AutosaveCampath()
     {
-        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+        string dir = DemoFiles.ScriptsDir;
         if (CampathCommands.AutosaveIfDirty(_campath, dir) is { } path)
             GD.Print($"campath: the script had unsaved changes; saved them to {path}");
     }

@@ -179,7 +179,7 @@ public sealed partial class NetGame : Node3D
 
         public string DescribeSubject(int recordedId) => CampathSubjects.Describe(recordedId, Players());
 
-        public string ScriptsDirectory => System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+        public string ScriptsDirectory => DemoFiles.ScriptsDir;
 
         public bool Previewing => string.Equals((_g.ClientViewCvars.GetString("cl_camera_director") ?? "").Trim(),
             ScriptedDirector.DirectorName, StringComparison.OrdinalIgnoreCase);

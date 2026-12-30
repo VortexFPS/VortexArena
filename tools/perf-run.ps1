@@ -42,7 +42,8 @@ param(
     [ValidateSet("demo", "idle")]
     [string]$Scenario = "demo",
     [ValidateSet("Bsp", "Original", "Themed")]
-    [string]$MapArm = "Bsp"
+    [string]$MapArm = "Bsp",
+    [switch]$Quiet  # run muted (--audio-driver Dummy) on a hidden Windows desktop (no focus steal, no sound)
 )
 
 $ErrorActionPreference = "Stop"
@@ -189,11 +190,19 @@ $exeArgs += @("--host", ('"' + $Map + '"'), "--gametype", $Gametype, "--bots", "
               "--cvar", "cl_frameprofiler_hitchms", "8",
               "--cvar", "cl_frameprofiler_rendertime", "1",
               "--cvar", "cl_autopause", "0",
+              "--cvar", "cl_autodemo", "0",
+              "--cvar", "sv_autodemo", "0",
               "--cvar", "cl_portal_render", "0",
               "--cvar", "vid_vsync", "0",
               "--cvar", "cl_maxfps", "0",
               "--cvar", "cl_maxidlefps", "0",
               "--quit-after-seconds", "$Secs")
+if ($Quiet) {
+    $exeArgs += @("--audio-driver", "Dummy",
+                  "--cvar", "mastervolume", "0",
+                  "--cvar", "bgmvolume", "0",
+                  "--cvar", "sv_autopause", "0")
+}
 if ($Scenario -eq "demo") {
     # The spectated-bot gameplay scenario (see param help). The arena list is ONE argv token - embedded
     # quotes keep Start-Process from splitting it (PS 5.1 does not auto-quote ArgumentList elements).
@@ -222,12 +231,25 @@ if ($null -ne $nvsmi -and $env:PERF_GPU_TELEMETRY -ne "0") {
     }
 }
 try {
-    $proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -WorkingDirectory $workDir `
-        -RedirectStandardOutput $stdout -PassThru
-    $null = $proc | Wait-Process -Timeout ($Secs + 90) -ErrorAction SilentlyContinue
-    if (-not $proc.HasExited) {
-        Write-Warning "self-quit did not fire - killing the process"
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    if ($Quiet) {
+        $hiddenScript = Join-Path $root "tools\lib\hidden-desktop.ps1"
+        $rawArgs = @($exeArgs | ForEach-Object {
+            if ($_.Length -ge 2 -and $_.StartsWith('"') -and $_.EndsWith('"')) { $_.Substring(1, $_.Length - 2) } else { $_ }
+        })
+        Push-Location $workDir
+        try {
+            & $hiddenScript ($Secs + 90) $stdout $exe @rawArgs
+        } finally {
+            Pop-Location
+        }
+    } else {
+        $proc = Start-Process -FilePath $exe -ArgumentList $exeArgs -WorkingDirectory $workDir `
+            -RedirectStandardOutput $stdout -PassThru
+        $null = $proc | Wait-Process -Timeout ($Secs + 90) -ErrorAction SilentlyContinue
+        if (-not $proc.HasExited) {
+            Write-Warning "self-quit did not fire - killing the process"
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
     }
 } finally {
     if ($null -ne $gpuProc -and -not $gpuProc.HasExited) {

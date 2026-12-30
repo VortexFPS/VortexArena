@@ -5,6 +5,7 @@ using System.Linq;
 using Godot;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
+using VortexArena.Net.Demo;
 
 namespace VortexArena.Game.Net;
 
@@ -16,8 +17,13 @@ public static class DemoFiles
 {
     public const string AutoCvar = "cl_autodemo", KeepCvar = "cl_autodemo_keep", Extension = ".xgd";
 
-    public static string Dir => Path.Combine(OS.GetUserDataDir(), "demos");
+    public static string UserRoot => DemoPathResolver.ResolveUserRoot(
+        System.Environment.GetEnvironmentVariable(UserPaths.OverrideEnvVar),
+        OS.GetUserDataDir());
+    public static string Dir => Path.Combine(UserRoot, "demos");
     public static string AutoDir => Path.Combine(Dir, "auto");
+    public static string ScriptsDir => Path.Combine(Dir, "scripts");
+    public static string TelemetryDir => Path.Combine(UserRoot, "telemetry");
 
     public static void RegisterDefaults(CvarService c)
     {

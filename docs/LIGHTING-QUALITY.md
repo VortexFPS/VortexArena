@@ -73,12 +73,12 @@ Solarium is an expensive map to decorate, with a wide pool and long views across
 |---|---:|---:|---:|
 | Before | 159 fps | 88 fps | |
 | Balanced | 357 fps | 209 fps *(206–211 across two runs; 4.5–4.7 ms GPU)* | 2.4 × |
-| Balanced, resolution scaling at 75 % (FSR 1) | not measured | 267 fps *(3.6 ms GPU; 197 fps with default FSR 2.2)* | 3.0 × |
+| Balanced, resolution scaling at 75 % (FSR 1) | not measured | 267 fps *(3.6 ms GPU; 197 fps with FSR 2.2)* | 3.0 × |
 | Fast | 483 fps | 260 fps *(3.9 ms GPU)* | 3.0 × |
-| Fast, resolution scaling at 75 % (FSR 1) | not measured | 413 fps *(2.1 ms GPU; 244 fps with default FSR 2.2)* | 4.7 × |
+| Fast, resolution scaling at 75 % (FSR 1) | not measured | 413 fps *(2.1 ms GPU; 244 fps with FSR 2.2)* | 4.7 × |
 | The map without any decoration | 584 fps | 387 fps *(2.2 ms GPU)* | 4.4 × |
 
-Runs of one build differ by up to 15 percent. The last row is the ceiling: players, weapons, items, the head-up display and the map's own geometry take that long whatever the decoration does. Resolution scaling is a player's setting (Settings → Video, or `r_viewscale` + `r_upscaler`). It draws the world at a lower resolution and enlarges it, and leaves the head-up display sharp; at 4K on an RTX 3080, FSR 1 (`r_upscaler 1`) delivers full scaling gains (`267` / `413` fps), whereas default FSR 2.2 (`r_upscaler 2`) adds ~1.2–2.0 ms of temporal reconstruction overhead that offsets 75 % scaling. The lighting preset belongs to the map.
+Runs of one build differ by up to 15 percent. The last row is the ceiling: players, weapons, items, the head-up display and the map's own geometry take that long whatever the decoration does. Resolution scaling is a player's setting (Settings → Video, or `r_viewscale` + `r_upscaler`). It draws the world at a lower resolution and enlarges it, and leaves the head-up display sharp; at 4K on an RTX 3080, default FSR 1 (`r_upscaler 1`) delivers full scaling gains (`267` / `413` fps), whereas optional FSR 2.2 (`r_upscaler 2`) adds ~1.5–1.8 ms of output-resolution temporal reconstruction overhead that offsets 75 % scaling. The lighting preset belongs to the map.
 
 At 4K a Release frame of Balanced takes ~4.8 ms (~4.5–4.7 ms GPU, down from 5.6 ms prior to the 4K shader/water and baked-folding passes) and a frame of Fast takes ~3.9 ms. Earlier ablation of one part at a time from the same view showed where the 5.6 ms / 4.0 ms baseline went:
 

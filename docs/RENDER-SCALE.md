@@ -1,16 +1,18 @@
 # Game resolution and upscaling
 
 In **Settings → Video**, leave **3D render scale** at **Native** for the original image.
-For a lighter 3D workload try **67%** with **FSR 2.2**. At 1920×1080 that asks Godot
-for 1286×723 before reconstruction, roughly 45% of the native pixel count. This
-doesn't reduce simulation work or draw calls. Reconstruction also costs time.
+For a lighter 3D workload try **75%** or **67%** with **FSR 1** (the default below native
+on Forward+). At 1920×1080, 67% asks Godot for 1286×723 before reconstruction, roughly
+45% of the native pixel count; at 3840×2160, 75% renders 2880×1620 (56% of native pixels)
+while keeping 4× multisample anti-aliasing (MSAA). This doesn't reduce simulation work or
+draw calls. Reconstruction also costs time.
 
 | Console setting | Effect |
 | --- | --- |
 | `r_viewscale 1` | Native, no upscaler. Values from 0.5 to 1 scale each 3D dimension. Nonpositive or nonfinite values reset to native, other values clamp. |
-| `r_upscaler 2` | Default below native on Forward+. FSR 2.2 uses motion history and replaces multisample anti-aliasing (MSAA). Watch for trails on fast movement and particles. |
-| `r_upscaler 1` | FSR 1 sharpens each frame independently. Keeps MSAA. Can emphasize fine texture shimmer. |
-| `r_upscaler 0` | Bilinear, softer and cheaper to reconstruct. Also used for unknown modes or without a Forward+ rendering device. |
+| `r_upscaler 1` | Default below native on Forward+. FSR 1 sharpens each frame independently, keeps MSAA, adds ~0.33 ms at 4K, avoids motion trails, and adds no extra shader warmup. |
+| `r_upscaler 2` | FSR 2.2 uses motion history and replaces MSAA. Useful at 1080p or low scales (50–67%) if you prefer temporal anti-aliasing, but adds ~1.52–1.75 ms of output-resolution compute at 4K (which makes 75% slower than native 4K on lean arenas), extends match shader warmup (`gpu.pso-warm`), and can leave motion trails. |
+| `r_upscaler 0` | Bilinear, softer and cheapest to reconstruct. Also used for unknown modes or without a Forward+ rendering device. |
 
 Both settings apply live in native matches and use the existing saved config.
 The upscaler preference survives renderer fallback. Changing the window size
@@ -93,8 +95,8 @@ All renderer probes exited 0 and printed PASS.
 | --- | --- |
 | Forward+ fixed camera and match | Native 960×540. At 67% the renderer reported 643×361 with bilinear and FSR 2.2. |
 | Resize with Video open | FSR 2.2 rendered 536×335 to 800×500. No invalid font handles after preserving the bitmap face during rebake. |
-| Config round trip | Saved 0.67 and mode 1, reverted to native on invalid input, reloaded 536×335 FSR 1. |
-| Editor restart | Loaded 0.67 and mode 1, rendered 960×540 to 960×540. Switching editor HUD fonts from 1080p menu-space `DpBitmapFont` to scalable `MenuSkin.RawBodyFont`/`RawBoldFont`, scaling below 1180×640, and lifting Quick Tour above the Blocks bottom dock removed all toolbar clipping and overlap at 960×540. |
+| Config round trip | Fresh boot defaulted to mode 1 (FSR 1, 643×361 → 960×540 on Forward+); saved non-default 0.67 and mode 2 (FSR 2.2), reverted to native on invalid input, reloaded 536×335 FSR 2.2. |
+| Editor restart | Loaded saved 0.67 and mode 2 preferences, rendered 960×540 to 960×540. Switching editor HUD fonts from 1080p menu-space `DpBitmapFont` to scalable `MenuSkin.RawBodyFont`/`RawBoldFont`, scaling below 1180×640, and lifting Quick Tour above the Blocks bottom dock removed all toolbar clipping and overlap at 960×540. |
 | Compatibility | Both FSR requests fell back to bilinear. Fixed view and full match now match Forward+ brightness after skipping `InverseOutputTable()` / `ForEngine` pre-encoding on `gl_compatibility` and guarding `LightmapShader`, `PlayerSkinShader`, and `dp_fb` with `#if CURRENT_RENDERER == RENDERER_COMPATIBILITY`. |
 | Missing texture audit | `r_missingtextures fuse` reports `108 textures, 0 missing, 0 partial (0 of 6292 faces affected)` once `space-elevator.pk3` is present in `data/maps/`. |
 | Render thread A/B | On stock Godot 4.6.3, `thread_model=2` (Separate) logs 3–4× `p_image->is_empty()` in Forward+ `_texture_2d_update` during loading, exits with the documented `finalize`/`ObjectDB` warning, and aborts (`CowData::get(0)`) on a full Compatibility match (`engine-4.6.3-stable-vortex3` patches the font-atlas upload race in custom engine builds). `thread_model=1` (Safe, enforced automatically by `./vx run` for Compatibility) runs both Forward+ and Compatibility full matches with zero errors, zero leaks, and clean exit 0. |
@@ -107,3 +109,27 @@ The targeted unit tests passed (112/112) with
 `DOTNET_ROLL_FORWARD=Major dotnet test tests/VortexArena.Tests/VortexArena.Tests.csproj --filter "FullyQualifiedName~EditorHudH910Tests|FullyQualifiedName~LegacyColourTests|FullyQualifiedName~DarkPlacesRenderTests|FullyQualifiedName~ArchivedNamesToPersist"`
 on the .NET 10 host. The standard perf smoke uses a map outside this check's
 scope. No hardware speedup, motion quality or DLSS result is claimed.
+
+## 4K and 1080p Vulkan pass profile (RTX 3080)
+
+Why `r_upscaler` defaults to **1 (FSR 1)** instead of **2 (FSR 2.2)** on Forward+:
+Godot 4.6.3's FidelityFX FSR 2.2 compute pipeline runs primarily at **output** resolution
+and costs **1.52–1.75 ms** at 3840×2160 on an RTX 3080 regardless of scene complexity
+(`1.753 ms` on decorated Solarium Foundry Balanced, `1.743 ms` on undecorated plain
+Solarium — 41–53% of the entire GPU frame, 5.3–5.5× the ~0.33 ms cost of FSR 1 inside
+`Tonemap`). Turning on FSR 2.2 also enables Godot's `MOTION_VECTORS` pass and disables
+MSAA, extending `gpu.pso-warm` shader warmup from `2.1–2.5 s` to `15.1–26.9 s` on match
+load.
+
+| Scene & resolution | Native (4× MSAA) | 75% FSR 1 (4× MSAA) | 75% FSR 2.2 (MSAA off) | 67% FSR 2.2 (MSAA off) |
+| --- | ---: | ---: | ---: | ---: |
+| 3840×2160 Solarium Foundry Balanced (`--gpu-profile`) | 4.63 ms | 3.50–3.60 ms | 4.27 ms *(1.75 ms FSR2)* | 3.82 ms *(1.63 ms FSR2)* |
+| 3840×2160 Plain Solarium (`--gpu-profile`) | 2.58 ms | 2.30 ms *(2.05 norm)* | 3.30 ms *(1.74 ms FSR2)* | — |
+| 1920×1080 Solarium Foundry Balanced (`--gpu-profile`, 1755 MHz) | 3.20 ms | 2.37 ms | 2.26 ms *(0.71 ms FSR2)* | — |
+| 3840×2160 Solarium Foundry Balanced (8-bot Release gameplay) | 209 fps | 267 fps | 197 fps | — |
+| 3840×2160 Solarium Foundry Fast (8-bot Release gameplay) | 260 fps | 413 fps | 244 fps | — |
+
+At 1080p, FSR 2.2's ~0.71 ms cost roughly matches the MSAA and FSR 1 savings, so it
+remains selectable for players who prefer temporal anti-aliasing at lower resolutions or
+50–67% scales. At 4K, FSR 1 keeps 4× hardware MSAA, preserves crisp edges without
+temporal trails or extra shader warmup, and delivers full render-scale speedups.

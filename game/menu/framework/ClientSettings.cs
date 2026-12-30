@@ -1165,8 +1165,8 @@ public static class ClientSettings
         c.Register("vid_borderless", "0", save);
         c.Register("r_viewscale", "1", save,
             "Live game 3D resolution per axis (0.5 to 1, native 1). HUD and editor stay native.");
-        c.Register("r_upscaler", "2", save,
-            "Below native: 0 bilinear, 1 FSR 1 spatial, 2 FSR 2.2 temporal. FSR requires Forward+, otherwise bilinear.");
+        c.Register("r_upscaler", "1", save,
+            "Below native: 0 bilinear, 1 FSR 1 spatial (default, keeps MSAA), 2 FSR 2.2 temporal (replaces MSAA; heavy at 4K). FSR requires Forward+, otherwise bilinear.");
         // (§12.7) AboveNormal process priority by default — see ApplyVideo's priority block. 0 = stock priority.
         c.Register("sys_priority_boost", "1", save);
         // Applied live by PictureSettings. DarkPlaces' own default is 1; 4 is what this game has always drawn with.

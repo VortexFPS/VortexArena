@@ -306,7 +306,8 @@ but has not been run.
 
 **Catharsis is slower than its checked-in baseline, and not because of these patches.** After loading, it ran at
 407 and 530 FPS on the old engine and 618 and 619 on the new one, against 1,170 in the baseline of 2026-12-26. Both
-allocate about 9.2 GB in a run against 1.9 GB. The game code changed in between; the cause was not looked for. The
+allocate about 9.2 GB in a run against 1.9 GB. The game code changed in between. A likely cause, not
+checked here, is `IdleWarmer` decoding unused Player Forge models in the background, which another session measured. The
 baseline was captured in a visible window and these runs on a hidden desktop, which may explain part of the FPS gap but
 not the allocations.
 

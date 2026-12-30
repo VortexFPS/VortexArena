@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Godot;
+using VortexArena.Game.Console;
 
 namespace VortexArena.Game.Menu;
 
@@ -116,15 +117,7 @@ public static class KeyBindings
         switch (ev)
         {
             case InputEventKey k when k.Pressed && !k.Echo:
-            {
-                // Prefer the physical keycode so binds are layout-stable; fall back to the logical one.
-                Key code = k.PhysicalKeycode != Key.None
-                    ? DisplayServer.KeyboardGetKeycodeFromPhysical(k.PhysicalKeycode)
-                    : k.Keycode;
-                if (code == Key.None)
-                    code = k.Keycode;
-                return EncodeKey(code);
-            }
+                return EncodeKey(BindInput.ResolveKeycode(k));
             case InputEventMouseButton m when m.Pressed:
                 return EncodeMouse(m.ButtonIndex);
             default:

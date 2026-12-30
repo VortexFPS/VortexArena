@@ -87,11 +87,11 @@ public partial class Entity
     public WeaponSlotState WeaponState(WeaponSlot slot)
     {
         if (slot.Index == 0)
-            return _slot0 ??= new WeaponSlotState();
+            return _slot0 ??= new WeaponSlotState { Owner = this };
         _weaponSlots ??= new Dictionary<int, WeaponSlotState>(2);
         if (!_weaponSlots.TryGetValue(slot.Index, out var s))
         {
-            s = new WeaponSlotState();
+            s = new WeaponSlotState { Owner = this };
             _weaponSlots[slot.Index] = s;
         }
         return s;
@@ -170,6 +170,9 @@ public sealed class WeaponSlotState
     /// <summary>QC <c>.state</c> (WS_*): the raise/ready/fire/drop lifecycle phase of this slot.</summary>
     public WeaponFireState State = WeaponFireState.Clear;
 
+    /// <summary>The melee swing this slot's commands are moving on, or null.</summary>
+    public Shotgun.MeleeSwing? Swing;
+
     /// <summary>
     /// QC <c>ATTACK_FINISHED(actor, weaponentity)</c> (the per-slot attack-finished server time). A fire is
     /// only allowed once <c>time &gt;= AttackFinished</c>; <see cref="WeaponFireDriver"/> advances it by the
@@ -195,6 +198,21 @@ public sealed class WeaponSlotState
     /// scheduled state transition — usually "become READY"). Null when nothing is scheduled.
     /// </summary>
     public Action<Entity, WeaponSlot>? WeaponThink;
+
+    /// <summary>
+    /// Which step <see cref="WeaponThink"/> is (<see cref="WeaponThinkTag"/>), so the slot can be sent to the
+    /// client that predicts it. 0 while nothing is scheduled, or for a weapon that cannot be predicted yet.
+    /// </summary>
+    public byte ThinkTag;
+
+    /// <summary>
+    /// When the scheduled step now running was due, or null outside one. A step that schedules the next one
+    /// counts from here, so a stream of shots keeps its rate however long the commands driving it are.
+    /// </summary>
+    public float? RunningThinkDue;
+
+    /// <summary>The actor this slot belongs to; its weapon clock is the one the slot's timers are on.</summary>
+    public Entity? Owner;
 
     /// <summary>QC <c>.bulletcounter</c>: total shots fired with this slot since it was raised (burst logic).</summary>
     public int BulletCounter;

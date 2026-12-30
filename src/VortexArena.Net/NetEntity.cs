@@ -49,19 +49,17 @@ public enum NetEntityFlags : ushort
     NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
     RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
     NoSimpleItem = 1 << 12, // QC !ITS_ALLOWSI: the server forbids drawing this item as a flat icon (sv_simple_items 0)
+    Typing = 1 << 13,       // the player is typing (they also wear a chat bubble); a hit on them sounds different
 }
 
 /// <summary>
 /// Which fields of a <see cref="NetEntityState"/> are present in a delta — the C# successor to QC's
 /// <c>SendFlags</c>/<c>ReadFlags</c> change mask (csqcmodel <c>ALLPROPERTIES</c>). A 32-bit mask leads each
-/// entity's delta; only the set fields follow on the wire, so an idle entity (mask 0) costs just its id.
-/// (Widened from 16-bit to 32-bit when <see cref="StatusEffects"/> was added — bit 16 overflowed the old
-/// <c>ushort</c>; <see cref="EntityStateCodec.WriteDelta"/>/<see cref="EntityStateCodec.ReadDelta"/> carry the
-/// mask as a 32-bit value accordingly.) Highest bit currently in use: bit 26 <see cref="ColormapOverride"/> (the
-/// 32-bit mask still has ample headroom).
+/// entity's delta. Bits 0–30 encode fields directly. Wire bit 31 signals an extra byte carrying
+/// logical bits 31–38, starting with cosmetics and projectile identity. Only changed fields follow.
 /// </summary>
 [Flags]
-public enum EntityField : uint
+public enum EntityField : ulong
 {
     None = 0,
     Kind = 1 << 0,
@@ -183,8 +181,40 @@ public enum EntityField : uint
     Ragdoll = 1 << 30,
 
     // The hat and the cape of a player or a player's body (PlayerCosmetics), one byte each. Sent once per life of
-    // the entity and whenever the player changes them. The last bit of the mask.
-    Cosmetics = 1u << 31,
+    // the entity and whenever the player changes them. First bit of the optional extension byte.
+    Cosmetics = 1UL << 31,
+
+    // Which player's input command fired this projectile, and which of the command's projectiles it is. The
+    // shooter's client flies its own copy from the moment of the click and recognises the server's by this.
+    // Set once, when the projectile appears; clear on everything that no command fired.
+    ProjectileShot = 1UL << 32,
+}
+
+/// <summary>
+/// The identity of a projectile fired by an input command (see <see cref="ShotTag"/>).
+/// </summary>
+/// <param name="Shooter">The network id of the player who fired it. It stays when a bounce clears the owner.</param>
+/// <param name="Command">The low 16 bits of the command's sequence number.</param>
+/// <param name="Index">Which of the command's projectiles it is, from 1. 0 for no identity.</param>
+/// <param name="Born">The server time at which it was fired: with the time of the snapshot, how far it has flown.</param>
+public readonly record struct ProjectileShot(ushort Shooter, ushort Command, byte Index, float Born)
+{
+    /// <summary>The <see cref="ShotTag"/> of the projectile, 0 for none.</summary>
+    public int Tag => Index == 0 ? 0 : ShotTag.FromWire(Command, Index);
+
+    /// <summary>The bytes it takes on the wire.</summary>
+    public const int Length = 2 + 2 + 1 + 4;
+
+    internal void Write(BitWriter w)
+    {
+        w.WriteUShort(Shooter);
+        w.WriteUShort(Command);
+        w.WriteByte(Index);
+        w.WriteFloat(Born);
+    }
+
+    internal static ProjectileShot Read(ref BitReader r)
+        => new((ushort)r.ReadUShort(), (ushort)r.ReadUShort(), (byte)r.ReadByte(), r.ReadFloat());
 }
 
 /// <summary>
@@ -205,12 +235,14 @@ public struct NetEntityState
 
     // ent_cs is independent of world-model culling. Outside the potentially visible set
     // send just the permitted pose, never a full player or an enemy location.
-    public bool ApplyPlayerVisibility(bool modelVisible, bool privateData)
+    // health: the receiver may know this enemy's health while they see them, to predict a kill.
+    public bool ApplyPlayerVisibility(bool modelVisible, bool privateData, bool health = false)
     {
         if (!privateData)
         {
             Flags |= NetEntityFlags.RadarHidden;
-            Health = Armor = 0;
+            if (!health)
+                Health = Armor = 0;
             return modelVisible;
         }
         if (!modelVisible)
@@ -234,6 +266,9 @@ public struct NetEntityState
     /// <summary>[lean] The playermodel lean offset (PlayerLean.Step output; Zero = no lean) — a render-only
     /// angle transform the client composes onto the body basis. See <see cref="EntityField.Lean"/>.</summary>
     public Vector3 Lean;
+
+    /// <summary>For a projectile that a player's input command fired: which one it is.</summary>
+    public ProjectileShot Shot;
     public int Effects;          // EF_* render flags bitfield
     public int Colormap;         // player colors (top/bottom) or team tint
     public int Colors;           // [r15 #43] packed 16*shirt+pants clientcolors (0 = colorless, bit stays clear)
@@ -255,6 +290,8 @@ public struct NetEntityState
     /// The client maps 0 → opaque, 255 → hidden (-1), else <c>Alpha/255</c>.
     /// </summary>
     public int Alpha;
+    /// <summary>The <see cref="Alpha"/> of something that must not be drawn at all (QC alpha -1).</summary>
+    public const int HiddenAlpha = 255;
     public NetEntityFlags Flags;
     public int Owner;            // owning player's entnum (view-models / nameplates / projectiles); 0 = none
     // KIND-SELECTED semantics — mirror any change at ALL THREE sites: ServerNet encode, ClientEntityView
@@ -490,6 +527,7 @@ public struct NetEntityState
                 || Quantize.EncodeAngle8(baseline.Lean.Y) != Quantize.EncodeAngle8(current.Lean.Y)
                 || Quantize.EncodeAngle8(baseline.Lean.Z) != Quantize.EncodeAngle8(current.Lean.Z)))
             m |= EntityField.Lean;
+        if (baseline.Shot != current.Shot) m |= EntityField.ProjectileShot;
         if (!ReferenceEquals(baseline.Ragdoll, current.Ragdoll) && !StatusBlobEqual(baseline.Ragdoll, current.Ragdoll)) m |= EntityField.Ragdoll;
         if (baseline.Hat != current.Hat || baseline.Cape != current.Cape) m |= EntityField.Cosmetics;
         return m;
@@ -515,7 +553,8 @@ public struct NetEntityState
 /// the changed fields; <see cref="ReadDelta"/> applies them on top of the baseline. A spawn is just a delta
 /// against <see cref="NetEntityState.Empty"/>; an idle entity is a single zero mask. The append-only tail beyond
 /// the original 16-bit set is, in wire order: StatusEffects(16), Alpha(17), AnimAction(18), Wepent(19),
-/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24), Lean(29), Ragdoll(30), Cosmetics(31) — every new field MUST be
+/// WepentView(20), TurretHead(21), ObjState(22), NadeOrbState(23), VehicleView(24), Lean(29), Ragdoll(30),
+/// Cosmetics(31), ProjectileShot(32) — every new field MUST be
 /// appended AFTER the existing blocks in both WriteDelta and ReadDelta or every later field desyncs. (The
 /// NadeDarknessTime/NadeBonus/NadeBonusType/NadeBonusScore nade owner-stats are appended INSIDE the Feedback(14)
 /// block after ReviveProgress, in lockstep on both sides.)
@@ -540,8 +579,11 @@ public static class EntityStateCodec
     /// avoiding a redundant second diff pass in <see cref="ServerSnapshotHistory.EncodeSnapshot"/>.</summary>
     public static void WriteDelta(BitWriter w, in NetEntityState current, EntityField mask)
     {
-        // 32-bit mask (widened from ushort when EntityField.StatusEffects = bit 16 was added).
-        w.WriteULong((uint)mask);
+        // v44 reserves bit 31 on the wire. Keep idle and ordinary deltas at four mask bytes.
+        uint low = (uint)((ulong)mask & 0x7fff_ffff);
+        byte extension = (byte)((ulong)mask >> 31);
+        w.WriteULong(extension == 0 ? low : low | 0x8000_0000u);
+        if (extension != 0) w.WriteByte(extension);
 
         if ((mask & EntityField.Kind) != 0) w.WriteByte((byte)current.Kind);
         if ((mask & EntityField.ModelIndex) != 0) w.WriteUShort(current.ModelIndex);
@@ -652,12 +694,13 @@ public static class EntityStateCodec
             w.WriteByte((byte)body.Length);
             if (body.Length > 0) w.WriteBytes(body);
         }
-        // Hat and cape: the FINAL block.
+        // Hat and cape: extension bit 0.
         if ((mask & EntityField.Cosmetics) != 0)
         {
             w.WriteByte(current.Hat);
             w.WriteByte(current.Cape);
         }
+        if ((mask & EntityField.ProjectileShot) != 0) current.Shot.Write(w);
     }
 
     /// <summary>Read a delta and apply it onto <paramref name="baseline"/>, returning the reconstructed state.</summary>
@@ -671,7 +714,10 @@ public static class EntityStateCodec
     public static void ReadDeltaInto(ref BitReader r, in NetEntityState baseline, out NetEntityState s)
     {
         s = baseline;
-        var mask = (EntityField)r.ReadULong();
+        uint low = r.ReadULong();
+        var mask = (EntityField)(low & 0x7fff_ffff);
+        if ((low & 0x8000_0000u) != 0)
+            mask |= (EntityField)((ulong)r.ReadByte() << 31);
 
         if ((mask & EntityField.Kind) != 0) s.Kind = (NetEntityKind)r.ReadByte();
         if ((mask & EntityField.ModelIndex) != 0) s.ModelIndex = r.ReadUShort();
@@ -767,11 +813,12 @@ public static class EntityStateCodec
             int n = r.ReadByte();
             s.Ragdoll = n > 0 ? r.ReadBytes(n).ToArray() : null;
         }
-        // Hat and cape: the FINAL block, SAME order as WriteDelta.
+        // Hat and cape: extension bit 0, SAME order as WriteDelta.
         if ((mask & EntityField.Cosmetics) != 0)
         {
             s.Hat = (byte)r.ReadByte();
             s.Cape = (byte)r.ReadByte();
         }
+        if ((mask & EntityField.ProjectileShot) != 0) s.Shot = VortexArena.Net.ProjectileShot.Read(ref r);
     }
 }

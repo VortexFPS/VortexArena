@@ -892,6 +892,21 @@ public static class StatusEffectsCatalog
     }
 
     /// <summary>
+    /// Give <paramref name="e"/> exactly the effects in <paramref name="data"/>, as produced by <see cref="Write"/>
+    /// (null or empty = none). Doing it again with the same array costs nothing: a client calls this every frame and
+    /// gets a new array only when something changed. The strength does not travel, so it reads as 1.
+    /// </summary>
+    public static void Replace(Entity e, byte[]? data)
+    {
+        if (ReferenceEquals(data, e.LastStatusBlob))
+            return;
+        e.LastStatusBlob = data;
+        List<ActiveStatusEffect> list = e.StatusEffects;
+        list.Clear();
+        ReadInto(data, list);
+    }
+
+    /// <summary>
     /// Zero-allocation variant of <see cref="Read"/> that decodes a status-effect wire blob directly into
     /// <paramref name="dst"/> (used on the per-frame client entity bridge).
     /// </summary>

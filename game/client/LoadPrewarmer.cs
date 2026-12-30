@@ -59,7 +59,7 @@ internal sealed class LoadPrewarmer : IDisposable
     // Value = best (lowest) priority lane already queued for that texture so a higher-priority consumer can
     // still promote a texture that was only queued in a lower-priority lane.
     private readonly ConcurrentDictionary<string, int> _queuedTextures = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, byte> _queuedModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<(string Path, int Skin), byte> _queuedModels = new();
     private readonly ConcurrentDictionary<string, byte> _queuedPlayerModels = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedSounds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _queuedReflectCubes = new(StringComparer.OrdinalIgnoreCase);
@@ -275,11 +275,11 @@ internal sealed class LoadPrewarmer : IDisposable
         }, lane);
     }
 
-    private void QueueModelAndTextures(string vpath, PhaseLatch texLatch, ConcurrentBag<string> matBag, int lane)
+    private void QueueModelAndTextures(string vpath, PhaseLatch texLatch, ConcurrentBag<string> matBag, int lane, int skin = 0)
     {
         if (string.IsNullOrEmpty(vpath))
             return;
-        if (!_queuedModels.TryAdd(vpath, 0))
+        if (!_queuedModels.TryAdd((vpath.ToLowerInvariant(), skin), 0))
             return;
 
         texLatch.Add();
@@ -288,7 +288,7 @@ internal sealed class LoadPrewarmer : IDisposable
             try
             {
                 if (_stopping) return;
-                IReadOnlyList<string> mats = _loader.PrepareModel(vpath, 0);
+                IReadOnlyList<string> mats = _loader.PrepareModel(vpath, skin);
                 for (int i = 0; i < mats.Count; i++)
                 {
                     string mat = mats[i];
@@ -510,6 +510,11 @@ internal sealed class LoadPrewarmer : IDisposable
                     QueueModelAndTextures("models/flash.md3", _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
                     QueueModelAndTextures("models/uziflash.md3", _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
                 }
+                else
+                {
+                    QueueModelAndTextures("models/flash.md3", _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
+                    QueueModelAndTextures("models/uziflash.md3", _weaponTexSubLatch, _weaponMaterials, PrioWeapons);
+                }
 
                 // Lane 2: Combat & player-voice sounds (consumed SECOND alongside player models).
                 // When DpNative is active, warm DpSampleBank directly (including misc/*, player/*, items/*,
@@ -670,12 +675,18 @@ internal sealed class LoadPrewarmer : IDisposable
                     if (!string.IsNullOrEmpty(mp))
                         renderModels.Add(mp);
                 }
-                foreach (string gm in ModelGibs.AllModelPaths)
-                    renderModels.Add(gm);
                 renderModels.Add("models/casing_bronze.iqm");
                 renderModels.Add("models/casing_shell.mdl");
                 renderModels.Add("models/sphere/sphere.md3");
                 QueueTexture("models/sphere/sphere", _renderTexSubLatch, PrioItems);
+                QueueTexture("particles/laserbeam", _renderTexSubLatch, PrioItems);
+                QueueTexture("particles/hook_white", _renderTexSubLatch, PrioItems);
+                QueueTexture("particles/hook_red", _renderTexSubLatch, PrioItems);
+                QueueTexture("particles/hook_blue", _renderTexSubLatch, PrioItems);
+                QueueTexture("particles/hook_yellow", _renderTexSubLatch, PrioItems);
+                QueueTexture("particles/hook_pink", _renderTexSubLatch, PrioItems);
+                foreach ((string gm, int skin) in ModelGibs.AllModelSkins)
+                    QueueModelAndTextures(gm, _renderTexSubLatch, _itemMaterials, PrioItems, skin);
                 foreach (Pickup def in Registry<Pickup>.All)
                 {
                     string? mp = StartItem.ResolveModelPath(def);

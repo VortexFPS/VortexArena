@@ -65,6 +65,24 @@ public sealed class EngineServices : IEngineServices
         EntityTable.Models = ModelsImpl; // setmodel resolves index + brush bounds through the model catalog
         EntityTable.Clock = ClockImpl;   // short slot-reuse cooldown so clients observe removals before reuse
     }
+
+    /// <summary>
+    /// A second world over the same map for code that runs ahead of the server, such as a client's own weapons:
+    /// the map's collision is shared, and everything that can change belongs to it alone. Its entity table starts
+    /// empty, so nothing it does can touch a live match, and it needs no lock against one on another thread.
+    /// </summary>
+    /// <param name="like">The services of the world being predicted: its map and how it traces.</param>
+    /// <param name="submodels">The map's inline brush models, for entities the caller adds.</param>
+    /// <param name="cvars">The settings the predicted code reads.</param>
+    public static EngineServices ForPrediction(EngineServices like,
+        IEnumerable<BspCollisionBuilder.Submodel> submodels, CvarService cvars)
+    {
+        var world = new EngineServices(like.CollisionWorld.ShareForThread(followChunkUpdates: true), cvars);
+        world.TraceImpl.DarkPlacesArithmetic = like.TraceImpl.DarkPlacesArithmetic;
+        world.TraceImpl.MissileGrowsOnlyAgainstMonsters = like.TraceImpl.MissileGrowsOnlyAgainstMonsters;
+        BspCollisionBuilder.RegisterSubmodels(submodels, world.ModelsImpl);
+        return world;
+    }
 }
 
 /// <summary>
@@ -1186,7 +1204,8 @@ public sealed class CvarService : ICvarService
 /// </summary>
 public readonly record struct SoundEvent(
     Entity? Source, SoundChannel Channel, string Sample, float Volume, float Attenuation,
-    System.Numerics.Vector3 Origin, bool Loop = false, bool Stop = false, float Pitch = 1f);
+    System.Numerics.Vector3 Origin, bool Loop = false, bool Stop = false, float Pitch = 1f,
+    Entity? Recipient = null);
 
 /// <summary>
 /// Server-side sound service — the C# successor to QC <c>sound()</c> / DP <c>SV_StartSound</c>. On the
@@ -1245,6 +1264,12 @@ public sealed class SoundService : ISoundService
         // endpoint). Source is null → the wire encodes net-id 0, so the client plays it at this fixed point
         // with no emitter-follow and no (entity,channel) keying — exactly right for a stationary impact.
         => Broadcast?.Invoke(new SoundEvent(null, channel, VortexArena.Common.Gameplay.GameHooks.ResolveAsset(null, sample, true), volume, attenuation, point));
+
+    public void PlayAtFor(Entity recipient, Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f)
+    {
+        if (recipient is null) return;
+        Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point, Recipient: recipient));
+    }
 
     public void Stop(Entity e, SoundChannel channel)
     {

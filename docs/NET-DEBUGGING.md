@@ -55,6 +55,65 @@ Read the counters left to right; the stage where numbers stop tracking identifie
 
 ---
 
+## Predicted weapons (`net_weapon_trace`)
+
+`set net_weapon_trace 1` prints one `[weapontrace]` line a second, and one more for every correction with the field
+that differed. Your client runs your weapons ahead of the server ([spec](../planning/specs/predicted-weapons.md)).
+
+| Field | Meaning |
+|---|---|
+| `running` | Your client predicts its weapon state |
+| `active` | It fires shots of its own as well (you are alive, on foot, and the match is on) |
+| `weapon` | The id of the weapon in hand |
+| `shown` | Effects and sounds of your own shots that were played on the click |
+| `covered` | Server copies of those that were left out |
+| `arrived` | Effects and sounds of your own shots that were not predicted and played when the server's copy came |
+| `corrections` | Times the server's weapon state differed and was taken over |
+| `hits` | Hits on others your client saw coming and showed on the click (`cl_predict_hits`) |
+| `confirmed` | Those for which the server's damage number came |
+| `takenback` | Those the server did not agree with; their number faded out quietly |
+| `pushes` | Pushes from your own explosions (blaster and rocket jumps): predicted / confirmed / taken back |
+| `projectiles` | Projectiles your client fired and flies itself (`cl_predict_projectiles`) |
+| `flying` | How many of them are in the air now |
+| `lead` | How far the one furthest ahead is in front of the server's copy. It starts at your round trip and shrinks to about a tick |
+| `corrected` | Times the server had a projectile somewhere else and yours was moved |
+| `behind` | Times the server was further along with a projectile than you |
+| `refused` | Projectiles the server never fired; they faded out |
+| `wrongend` | Projectiles that ended for you while the server's flew on |
+| `events` | Effects and sounds of projectiles (bounces, explosions): shown by your client / server copies left out / played when the server's came |
+
+In steady play `covered` keeps up with `shown` and `corrections` stands still. A correction now and then is normal
+when you pick something up, die, or lose packets. One for every shot is normal only for a weapon the client does not
+run yet (Fireball, Mine Layer, Arc and the like); for any other it means the two sides run different rules.
+
+What the projectile fields look like when nothing is wrong:
+
+- **`corrected` stands still,** except for the Crylink's primary: its spikes change course when you release the
+  button, and the server hears of that later.
+- **`behind` goes up by one or two per projectile after a hitch.** The client's commands do not cover all of a long
+  frame, so its projectiles have to catch up. A `wrongend` can come of it.
+- **The third number of `events` goes up when an explosion hurts somebody,** yourself included: blood, the cry of
+  pain and the hit mark are the server's.
+- **A push is taken back now and then in mid-air.** At the very edge of a blast, a few units of height decide
+  whether it reaches you.
+
+---
+
+## Playing at a chosen ping (`net_sim_*`)
+
+To feel what a player with a bad connection feels without leaving one machine, make the client's own link worse:
+
+```text
+set net_sim_latency 100   // milliseconds of round trip to add, half each way
+set net_sim_jitter 10     // random variation of ±10 ms per round trip
+set net_sim_loss 0.02     // share of packets thrown away in each direction (0.02 = 2%)
+```
+
+All three default to zero and use the same packet queues as the Developer settings below.
+A nonzero `net_fakelag`, `net_fakelag_jitter` or `net_fakeloss` takes precedence over its
+corresponding `net_sim_*` value. The simulator converts fractional loss to a percentage.
+Set both sets of controls to zero to restore the real connection. See `src/VortexArena.Net/NetLagSimulator.cs`.
+
 ## Synthetic Ping & Fake Lag Simulation (`net_fakelag*`)
 
 To reproduce real-world online latency, jitter, and packet loss during local listen-server or client-server testing, configure synthetic network impairment via **Settings → Developer → Network Simulation / Fake Lag** (includes quick presets for `0 ms`, `40 ms`, `80 ms`, `150 ms`, and `Poor Wi-Fi`) or via console variables:

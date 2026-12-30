@@ -170,6 +170,14 @@ public interface ICvarService
         => Register(name, defaultValue, flags);
     void MarkPrivate(string name) { }
 
+    /// <summary>
+    /// Give a setting another value for the length of a map or a connection. The player's own value is still the one
+    /// that is saved. False when there is no such setting or it may not be changed.
+    /// </summary>
+    bool SetMapTemporary(string name, string value) => false;
+    /// <summary>Put back the value from before <see cref="SetMapTemporary"/>.</summary>
+    void RestoreMapTemporary(string name) { }
+
     /// <summary>Whether this cvar exists (is registered) in the store — the QC engine's command-vs-cvar dispatch
     /// check, used by the console/rcon cvar-set fallback so a whitelisted cvar-style vote (e.g. <c>fraglimit</c>)
     /// actually applies. The live <see cref="CvarService"/> overrides this with a real registry-membership test;
@@ -231,6 +239,14 @@ public interface ISoundService
     /// no-op so non-audio implementations (tests) ignore it; the real <c>SoundService</c> broadcasts it.
     /// </summary>
     void PlayAt(Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f) { }
+
+    /// <summary>
+    /// QC <c>soundtoat(MSG_ONE, recipient, …)</c>: play a positional sound at <paramref name="point"/> for a
+    /// single client (<paramref name="recipient"/>) only — e.g. the Vortex/Vaporizer <c>nexwhoosh</c> beam
+    /// fly-by, which only the bypassed player hears (never the shooter or other bystanders). Default no-op so
+    /// non-audio implementations (tests) ignore it; the real <c>SoundService</c> tags <c>SoundEvent.Recipient</c>.
+    /// </summary>
+    void PlayAtFor(Entity recipient, Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f) { }
 
     /// <summary>
     /// Stop the sound on <c>(e, channel)</c> — DP <c>sound(e, channel, SND_Null)</c>. Ends a looping sound
@@ -368,6 +384,9 @@ public static class Api
 
     /// <summary>S5: clear this thread's facade override (revert to the process-wide ambient on THIS thread).</summary>
     public static void ClearThreadServices() => _threadOverride = null;
+
+    /// <summary>This thread's override, or null when it reads the process-wide value (so a caller can put it back).</summary>
+    internal static IEngineServices? ThreadServices => _threadOverride;
 
     public static ITraceService Trace => Services.Trace;
     public static IEntityService Entities => Services.Entities;

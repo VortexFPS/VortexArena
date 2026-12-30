@@ -35,6 +35,9 @@ public partial class Entity
     /// <summary>QC <c>.spawnshieldtime</c> on a rocket/mine: the remote-detonate gate. See the type doc.</summary>
     public float ProjectileDetonateTime = -1f;
 
+    /// <summary>When a rocket, grenade or bolt goes off by itself. Set at launch by the weapons that use it.</summary>
+    public float ProjectileExpires;
+
     /// <summary>
     /// QC CSQC projectile sub-variant: the bouncing model selector. Base picks the networked CSQC projectile
     /// type from the grenade's <c>type</c> cvar — <c>PROJECTILE_GRENADE</c> for an impact/stick grenade

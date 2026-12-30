@@ -751,6 +751,32 @@ public sealed partial class GameWorld
     /// </summary>
     public Func<Player, IReadOnlyList<IMovementInput>?>? TickMovementBatch { get; set; }
 
+    /// <summary>
+    /// The round trip to a player in seconds, as the server measures it. Null without a network, which counts as 0.
+    /// </summary>
+    public Func<Player, float>? RoundTrip { get; set; }
+
+    /// <summary>
+    /// Move the projectiles <paramref name="shooter"/> has just fired to where they would be if the command had not
+    /// needed time to get here, but by no more than <c>sv_projectile_forward_max</c> seconds (off at 0).
+    /// </summary>
+    private void GiveHeadStart(Player shooter)
+    {
+        float most = Services.Cvars.GetFloat("sv_projectile_forward_max");
+        if (most <= 0f || RoundTrip is null)
+            return;
+        int ticks = (int)(MathF.Min(RoundTrip(shooter) * 0.5f, most) / Simulation.TickSeconds);
+        if (ticks <= 0)
+            return;
+        // An explosion on the way can take other projectiles with it, but not add to the list.
+        for (int i = 0; i < WeaponShot.Fired.Count; i++)
+            if (!WeaponShot.Fired[i].IsFreed)
+                Simulation.HeadStart(WeaponShot.Fired[i], ticks);
+    }
+
+    // FrameTime refreshed per use from the LIVE tick (sys_ticrate); single-writer (the server tick).
+    // NOT readonly: MovementInput is a struct, so RefreshZeroInput's field write needs a mutable field.
+    private static MovementInput ZeroInput = new() { FrameTime = SimulationLoop.TicRate };
     // FrameTime refreshed per use from this world's LIVE tick (sys_ticrate); instance-scoped so concurrent or
     // sequential GameWorld instances (e.g. tests booting at 64 Hz vs 72 Hz) never contaminate each other.
     private MovementInput _zeroInput = new() { FrameTime = SimulationLoop.TicRate };
@@ -2496,12 +2522,23 @@ public sealed partial class GameWorld
     /// balance re-derive at the top of <see cref="OnStartFrame"/> (see <see cref="OnServerCvarChanged"/>).</summary>
     private bool _weaponBalanceDirty;
 
+    private int _weaponSettingsVersion = 1;
+
+    /// <summary>Counts changes to the settings a predicting client needs
+    /// (<see cref="VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings"/>), so the network layer collects them
+    /// again only after one changed.</summary>
+    public int WeaponSettingsVersion => System.Threading.Volatile.Read(ref _weaponSettingsVersion);
+
     /// <summary>This world's cvar-store <see cref="CvarService.Changed"/> hook: a runtime <c>g_balance_*</c> change
     /// marks the weapon balance dirty so the next tick re-runs <see cref="Weapons.ConfigureAll"/> (the QC autocvar
     /// re-read). Only flags here — the actual reconfigure runs in <see cref="OnStartFrame"/> where this world is
     /// the ambient facade.</summary>
     private void OnServerCvarChanged(string name)
     {
+        // Clients that predict their shots hold a copy of these settings; ServerNet sends the new values.
+        if (VortexArena.Common.Gameplay.Prediction.PredictedWeaponSettings.Covers(name))
+            System.Threading.Interlocked.Increment(ref _weaponSettingsVersion);
+
         if (name is "bot_neural" or "bot_neural_weights"
             || (name == "bot_neural_bake" && Services.Cvars.GetFloat(name) != 0 && NeuralBots?.Field is null))
             RequestPolicyRefresh();
@@ -3451,6 +3488,19 @@ public sealed partial class GameWorld
         using (Prof.Sample("move.in"))
             input = p.IsBot ? Bots.InputFor(p, Simulation.FrameTime) : InputProvider(p);
 
+        // Per-frame mode: the commands drained this tick, each with its own length (see the movement step below).
+        IReadOnlyList<IMovementInput>? batch = p.IsBot ? null : TickMovementBatch?.Invoke(p);
+        // Weapons run once per command too, each right after its command moved the player, so that a client can
+        // run the same steps ahead of the server and get the same shots. sv_predict_weapons 0 keeps them once
+        // per tick, after the whole batch.
+        bool weaponsPerCommand = batch is not null && WeaponsFollowCommands(p);
+        if (batch is null || !PredictsWeapons)
+            WeaponTime.Release(p);
+        UpdateSpreadKey(p, weaponsPerCommand);
+        if (batch is not null && !weaponsPerCommand && !p.IsObserver)
+            for (int i = 0; i < batch.Count; i++)
+                DispatchWeaponImpulse(p, batch[i]);
+
         // QC ecs/systems/sv_physics.qc sys_phys_monitor (parm_idlesince update):
         // When the player is NOT typing/chatting, any change to buttons, wish-move, or view-angle counts as
         // "active" and resets parm_idlesince to now. The idle clock is only tracked for real (non-bot) clients.
@@ -3561,7 +3611,6 @@ public sealed partial class GameWorld
             // rubberband — Path B; ListenServerDiagnosisTests proves command-driven drives the per-frame reconcile
             // correction to 0 at any fps). Legacy mode (or bot, or no net layer) → null batch → a single Move with
             // this tick's one merged command.
-            IReadOnlyList<IMovementInput>? batch = p.IsBot ? null : TickMovementBatch?.Invoke(p);
             if (batch is not null)
             {
                 // QC anticheat_physics (ecs/systems/sv_physics): run the statistical detectors PER COMMAND, not once
@@ -3594,6 +3643,23 @@ public sealed partial class GameWorld
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
                     AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
+
+                    if (weaponsPerCommand)
+                    {
+                        // With warpzones on the map the angles were set before the move, which may have turned them.
+                        if (Warpzones.Zones.Count == 0)
+                            p.ViewAngles = p.Angles = command.ViewAngles;
+                        using (Prof.Sample("mp.weapon"))
+                        {
+                            WeaponCommandStep.Begin(p, command.CommandSeq, ft, Time);
+                            DispatchWeaponImpulse(p, command);
+                            WeaponCommandStep.Run(p, command);
+                            if (WeaponShot.Fired.Count != 0)
+                                GiveHeadStart(p);
+                        }
+                        if (p.IsDead)
+                            break; // killed by their own shot: the dead do not walk through the rest of the batch
+                    }
                     // Mirror DP's per-command SV_LinkEdict(ent, true) and the client predictor's per-step
                     // PredictTeleportsAmbient/PredictJumppadsAmbient: fire triggers between batched sub-steps
                     // so a player entering a trigger_teleport or trigger_push on cmd[0] relocates/launches
@@ -3717,7 +3783,18 @@ public sealed partial class GameWorld
                     StatusEffectsCatalog.Tick(p, Time);
 
             // QC PlayerThink `if (frametime) { for(slot) { if (charge_always) W_Vortex_Charge(...); W_WeaponFrame(...); } ... }`
-            if (_vortexWeapon is { } vortexWep)
+            // (server/client.qc). The Vortex's always-on charge regen runs BEFORE the weapon frame: with
+            // g_balance_vortex_charge_always set, wr_think's per-tick regen is gated off and THIS path charges the
+            // held Vortex every frame instead. Stock charge_always 0 → no-op. The single active weapon lives on
+            // slot 0 (WeaponFireDriver populatedSlots == 1), so we drive the held Vortex's slot-0 charge here.
+            // A player whose weapons ran per command in OnClientMove only has the once-per-tick rest left here.
+            if (p.HasWeaponClock)
+            {
+                if (p.Vehicle is null)
+                    using (Prof.Sample("mp.weapon"))
+                        WeaponCommandStep.RunTick(p, input);
+            }
+            else if (_vortexWeapon is { } vortexWep)
             {
                 var vortexSlot = new WeaponSlot(0);
                 bool vortexEquipped = p.ActiveWeaponId == vortexWep.RegistryId;
@@ -3746,6 +3823,40 @@ public sealed partial class GameWorld
         // QC PlayerPreThink tail (client.qc:2762): target_voicescript_next(this) — cosmetic scripted voice lines.
         if (!TrainingMode)
             VoiceScript.Next(p);
+    }
+
+    /// <summary>Whether players' weapons run once per input command, so clients can predict them.</summary>
+    public bool PredictsWeapons => Services.Cvars.GetFloat("sv_predict_weapons") != 0f;
+
+    /// <summary>
+    /// Whether <paramref name="p"/>'s next command would run their weapons: alive, on foot, and the match is on.
+    /// Sent with the player's weapon state, so that their client predicts only while the server does the same.
+    /// </summary>
+    public bool WeaponsFollowCommands(Player p)
+        => !p.IsBot && !p.IsDead && !p.IsObserver && p.Vehicle is null && !MatchEnded && !Intermission.Running
+            && !GameStopped && Time >= GameStartTime && PredictsWeapons;
+
+    /// <summary>
+    /// Give <paramref name="p"/> the secret their spread is drawn from, or take it away. Their client learns it
+    /// with their weapon state and draws the same spread, so its tracers land where the server's do.
+    /// sv_predict_spread 0 keeps the spread to the server.
+    /// </summary>
+    private void UpdateSpreadKey(Player p, bool weaponsPerCommand)
+    {
+        if (!weaponsPerCommand || Services.Cvars.GetFloat("sv_predict_spread") == 0f)
+            p.WeaponSpreadKey = 0;
+        else if (p.WeaponSpreadKey == 0)
+            p.WeaponSpreadKey = (uint)System.Security.Cryptography.RandomNumberGenerator.GetInt32(1, int.MaxValue);
+    }
+
+    /// <summary>
+    /// Apply the weapon impulse a command carries, if any, through the same gated command path as every other
+    /// impulse. ServerNet has already dispatched the impulses that do not act on weapons.
+    /// </summary>
+    private void DispatchWeaponImpulse(Player p, IMovementInput command)
+    {
+        if (command.Impulse != 0 && WeaponImpulses.ActsOnWeapons(command.Impulse))
+            Commands.Execute($"impulse {command.Impulse}", isServerConsole: false, caller: p);
     }
 
     /// <summary>

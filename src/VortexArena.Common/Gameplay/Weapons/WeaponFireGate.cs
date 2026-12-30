@@ -97,9 +97,9 @@ public abstract partial class Weapon
             if (st.State != WeaponFireState.Ready)
                 return false;
 
-            float frametime0 = WeaponFireDriver.WeaponFrameTime();
+            float frametime0 = WeaponTime.Frame(actor);
             // Refire gate (QC: ATTACK_FINISHED > time + weapon_frametime*0.5 -> bail).
-            if (st.AttackFinished > Api.Clock.Time + frametime0 * 0.5f)
+            if (st.AttackFinished > WeaponTime.Now(actor) + frametime0 * 0.5f)
                 return false;
         }
 
@@ -132,11 +132,12 @@ public abstract partial class Weapon
         // "if (attacktime >= 0)" block in weapon_prepareattack_do).
         if (useSharedTimer)
         {
-            float frametime = WeaponFireDriver.WeaponFrameTime();
+            float frametime = WeaponTime.Frame(actor);
+            float now = WeaponTime.Now(actor);
             // If the weapon hasn't been firing continuously, reset the timer to now (QC the
             // "ATTACK_FINISHED < time - frametime*1.5" reset) so the first shot of a burst isn't penalized.
-            if (st.AttackFinished < Api.Clock.Time - frametime * 1.5f)
-                st.AttackFinished = Api.Clock.Time;
+            if (st.AttackFinished < now - frametime * 1.5f)
+                st.AttackFinished = now;
             st.AttackFinished += refire * rate;
         }
 
@@ -146,13 +147,8 @@ public abstract partial class Weapon
         // weapon_thinkf(actor, weaponentity, WFRAME_FIRE*, animtime, w_ready): schedule the return to READY
         // once the fire animation ends. With animtime 0 the slot is READY again next tick (the refire timer
         // still gates the actual fire rate). This is the animtime half of the QC gate.
-        WeaponFireDriver.ScheduleThink(st, animtime * rate, static (pl, sl) =>
-        {
-            WeaponSlotState s2 = pl.WeaponState(sl);
-            // Only settle to READY if we're still the in-use action (a switch may have moved us on).
-            if (s2.State == WeaponFireState.InUse)
-                s2.State = WeaponFireState.Ready;
-        });
+        // (FireDone only settles to READY from the in-use action: a switch may have moved the slot on.)
+        WeaponFireDriver.ScheduleThink(st, animtime * rate, WeaponFireDriver.FireDone, WeaponThinkTag.FireDone);
 
         // [W14b LI1] animdecide upper-body action set-site. QC weapon_thinkf (weaponsystem.qc:415-423) latches the
         // SHOOT (or MELEE) upper action only when it schedules a WFRAME_FIRE1/FIRE2 with a NON-ZERO animtime
@@ -208,10 +204,10 @@ public abstract partial class Weapon
 
         // Dry-fire CLICK (QC: sound(actor, CH_WEAPON_A, SND_DRYFIRE, ...)), throttled to once a second so a
         // held trigger on an empty gun clicks rather than spams.
-        if (Api.Services is not null && Api.Clock.Time - st.PrevDryFire > 1f)
+        if (Api.Services is not null && WeaponTime.Now(actor) - st.PrevDryFire > 1f)
         {
             Api.Sound.Play(actor, SoundChannel.Weapon, "weapons/dryfire.wav");
-            st.PrevDryFire = Api.Clock.Time;
+            st.PrevDryFire = WeaponTime.Now(actor);
         }
 
         // The mode is dry. QC: if the OTHER firing mode has ammo, keep this weapon (just don't fire this mode);
@@ -234,13 +230,13 @@ public abstract partial class Weapon
     /// weapons). Weapons whose refire cvar is irregular (MachineGun: sustained/first; Arc: beam/bolt)
     /// override this.
     /// </summary>
-    public virtual float RefireFor(FireMode fire) => BalanceTiming(fire, "refire", 1f);
+    public virtual float RefireFor(FireMode fire) => BalanceTiming(fire, "refire", _refireCvars, 1f);
 
     /// <summary>
     /// The fire-animation time (seconds) for <paramref name="fire"/> — QC
     /// <c>WEP_CVAR_PRI/SEC(this, animtime)</c>. Default mirrors <see cref="RefireFor"/>'s cvar convention.
     /// </summary>
-    public virtual float AnimtimeFor(FireMode fire) => BalanceTiming(fire, "animtime", 0f);
+    public virtual float AnimtimeFor(FireMode fire) => BalanceTiming(fire, "animtime", _animtimeCvars, 0f);
 
     /// <summary>Weapon frame constants for <see cref="FireFrameFor"/> (QC <c>WFRAME_FIRE1</c> / <c>WFRAME_FIRE2</c>).</summary>
     public const int WFrameFire1 = 1, WFrameFire2 = 2;
@@ -313,7 +309,7 @@ public abstract partial class Weapon
             && st.ReloadAmmoMin != 0f
             && !unlimited)
         {
-            float now0 = Api.Services is not null ? Api.Clock.Time : 0f;
+            float now0 = WeaponTime.Now(actor);
             if (st.ReloadComplain < now0)
             {
                 // QC weaponsystem.qc:794 play2(actor, SND(UNAVAILABLE)) — a per-recipient 2D cue on CH_INFO at
@@ -346,11 +342,7 @@ public abstract partial class Weapon
         // schedule W_ReloadedAndReady after reload_time (QC weapon_thinkf(WFRAME_RELOAD, reload_time, ...)).
         st.Reloading = true;
         float rate = WeaponRateFactor(actor);
-        WeaponFireDriver.ScheduleThink(st, st.ReloadTime * rate, static (pl, sl) =>
-        {
-            Weapon? wpn = Inventory.CurrentWeapon(pl);
-            wpn?.WReloadedAndReady(pl, sl);
-        });
+        WeaponFireDriver.ScheduleThink(st, st.ReloadTime * rate, ReloadDone, WeaponThinkTag.ReloadDone);
 
         if (st.ClipLoad < 0)
             st.ClipLoad = 0;
@@ -358,6 +350,37 @@ public abstract partial class Weapon
         st.ClipLoad = -1;
         SetWeaponLoad(st, RegistryId, -1);
     }
+
+    private static readonly Action<Entity, WeaponSlot> ReloadDone
+        = static (pl, sl) => Inventory.CurrentWeapon(pl)?.WReloadedAndReady(pl, sl);
+
+    /// <summary>
+    /// Whether a client may run this weapon's own code ahead of the server. True means every timer the weapon
+    /// keeps is on <see cref="WeaponTime"/>, every step it schedules has a <see cref="WeaponThinkTag"/>, and
+    /// everything its next shot depends on is in the state the server sends to the shooter.
+    /// </summary>
+    public virtual bool SupportsPrediction => false;
+
+    /// <summary>
+    /// Whether <paramref name="player"/> can still do something to a projectile this weapon fired, such as steer
+    /// it or set it off. The player's client keeps such a projectile on the player's own time, so that it answers
+    /// at once. All others ease back to the server's time (planning/specs/predicted-weapons.md, section 6).
+    /// </summary>
+    public virtual bool ControlsProjectile(Entity player, WeaponSlotState state, Entity projectile) => false;
+
+    /// <summary>The step <paramref name="tag"/> names, for a slot whose state arrived from the server.</summary>
+    public Action<Entity, WeaponSlot>? ResolveThink(byte tag) => tag switch
+    {
+        WeaponThinkTag.None => null,
+        WeaponThinkTag.FireDone => WeaponFireDriver.FireDone,
+        WeaponThinkTag.RaiseDone => WeaponFireDriver.RaiseDone,
+        WeaponThinkTag.DropDone => WeaponFireDriver.DropDone,
+        WeaponThinkTag.ReloadDone => ReloadDone,
+        _ => ResolveWeaponThink(tag),
+    };
+
+    /// <summary>The weapon's own steps (<see cref="WeaponThinkTag.WeaponFirst"/> and up).</summary>
+    protected virtual Action<Entity, WeaponSlot>? ResolveWeaponThink(byte tag) => null;
 
     /// <summary>
     /// Port of <c>W_ReloadedAndReady</c> (server/weapons/weaponsystem.qc:726): the reload finished — restore the
@@ -464,10 +487,9 @@ public abstract partial class Weapon
 
     // --- reload / switch-delay balance reads (QC reloading_ammo/reloading_time + switchdelay_raise/drop) ---
 
-    private string? _reloadAmmoCvar;
-    private string? _reloadTimeCvar;
-    private string? _switchDelayRaiseCvar;
-    private string? _switchDelayDropCvar;
+    // The names of this weapon's settings. They are read for every command a player sends, so each is built once.
+    private string? _reloadAmmoCvar, _reloadTimeCvar, _switchDelayRaiseCvar, _switchDelayDropCvar;
+    private readonly string?[] _refireCvars = new string?[3], _animtimeCvars = new string?[3];
 
     /// <summary>QC <c>this.reloading_ammo</c> (== g_balance_&lt;netname&gt;_reload_ammo): the magazine capacity.</summary>
     public virtual float ReloadingAmmo() => Bal(_reloadAmmoCvar ??= $"g_balance_{NetName}_reload_ammo", 0f);
@@ -489,12 +511,14 @@ public abstract partial class Weapon
     /// <c>g_balance_&lt;netname&gt;_{primary|secondary}_&lt;key&gt;</c>, then the single-mode
     /// <c>g_balance_&lt;netname&gt;_&lt;key&gt;</c>, then <paramref name="fallback"/>.
     /// </summary>
-    private float BalanceTiming(FireMode fire, string key, float fallback)
+    /// <param name="names">Holds the names once they are built: primary, secondary, single-mode.</param>
+    private float BalanceTiming(FireMode fire, string key, string?[] names, float fallback)
     {
-        string mode = fire == FireMode.Secondary ? "secondary" : "primary";
-        float v = Bal($"g_balance_{NetName}_{mode}_{key}", float.NaN);
+        float v = fire == FireMode.Secondary
+            ? Bal(names[1] ??= $"g_balance_{NetName}_secondary_{key}", float.NaN)
+            : Bal(names[0] ??= $"g_balance_{NetName}_primary_{key}", float.NaN);
         if (!float.IsNaN(v)) return v;
-        v = Bal($"g_balance_{NetName}_{key}", float.NaN);
+        v = Bal(names[2] ??= $"g_balance_{NetName}_{key}", float.NaN);
         return float.IsNaN(v) ? fallback : v;
     }
 
@@ -512,8 +536,10 @@ public abstract partial class Weapon
     /// <paramref name="actor"/>. The Speed powerup and the Speed buff multiply the factor here, so a sped-up
     /// player fires faster (and reloads faster). Used at the shared fire/reload gates, which have the actor.
     /// </summary>
-    protected static float WeaponRateFactor(Entity actor)
+    public static float WeaponRateFactor(Entity actor)
     {
+        if (PredictionContext.Current is { } prediction)
+            return prediction.RateFactor; // the server's result, mutators included
         float f = WeaponRateFactor();
         // QC: MUTATOR_CALLHOOK(WeaponRateFactor, f, actor); f = M_ARGV(0, float);
         var args = new MutatorHooks.WeaponRateFactorArgs(f, actor);

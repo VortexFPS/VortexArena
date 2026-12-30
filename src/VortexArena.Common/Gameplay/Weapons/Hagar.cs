@@ -121,6 +121,8 @@ public sealed class Hagar : Weapon
         SecondaryLoad = BalBool("g_balance_hagar_secondary_load", true);
     }
 
+    public override bool SupportsPrediction => true;
+
     // METHOD(Hagar, wr_think) — common/weapons/weapon/hagar.qc
     public override void WrThink(Entity actor, WeaponSlot slot, FireMode fire)
     {
@@ -238,7 +240,7 @@ public sealed class Hagar : Weapon
         missile.BotDodge = true;
         missile.BotDodgeRating = Secondary.Damage;
 
-        float deathTime = Api.Clock.Time + Secondary.LifetimeMin + Prandom.Float() * Secondary.LifetimeRand;
+        float deathTime = Api.Clock.Time + Secondary.LifetimeMin + WeaponShot.SeededFloat() * Secondary.LifetimeRand;
         missile.Touch = _bounceTouch ??= BounceTouch;
         missile.Think = _secBounceExplodeThink ??= ExplodeSecondaryBounceThink;
         missile.NextThink = deathTime;
@@ -251,7 +253,7 @@ public sealed class Hagar : Weapon
         MutatorHooks.EditProjectile.Call(ref ep);
 
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/hagar_fire.wav");
-        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1);
+        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
     }
 
     // QC W_Hagar_Touch2 ORs HITTYPE_BOUNCE onto the secondary deathtype once the rocket has bounced (self.Count>0)
@@ -302,7 +304,7 @@ public sealed class Hagar : Weapon
         bool stopped = loaded || !enoughAmmo;
 
         float rate = WeaponRateFactor(actor);
-        float now = Api.Clock.Time;
+        float now = WeaponTime.Now(actor);
 
         if (atck2)
         {
@@ -418,7 +420,7 @@ public sealed class Hagar : Weapon
             missile.BotDodge = true;
             missile.BotDodgeRating = Secondary.Damage;
 
-            float deathTime = Api.Clock.Time + Secondary.LifetimeMin + Prandom.Float() * Secondary.LifetimeRand;
+            float deathTime = Api.Clock.Time + Secondary.LifetimeMin + WeaponShot.SeededFloat() * Secondary.LifetimeRand;
             // QC settouch(missile, W_Hagar_Touch) — "not bouncy": the loaded salvo flies straight and bursts on
             // contact (no bounce), so the deathtype stays HITTYPE_SECONDARY without HITTYPE_BOUNCE.
             missile.Touch = _secSalvoExplodeTouch ??= ExplodeSecondarySalvoTouch;
@@ -434,11 +436,11 @@ public sealed class Hagar : Weapon
         }
 
         Api.Sound.Play(actor, SoundChannel.WeaponAuto, "weapons/hagar_fire.wav");
-        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1);
+        EffectEmitter.Emit("HAGAR_MUZZLEFLASH", shot.Origin, shot.Dir * 1000f, 1, except: actor);
 
         // QC: schedule WFRAME_FIRE2 for load_animtime then w_ready, set hagar_loadstep = time + refire*rate, clear load.
         float rate = WeaponRateFactor(actor);
-        st.HagarLoadStep = Api.Clock.Time + Secondary.Refire * rate;
+        st.HagarLoadStep = WeaponTime.Now(actor) + Secondary.Refire * rate;
         st.HagarLoad = 0;
     }
 

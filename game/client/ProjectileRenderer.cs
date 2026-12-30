@@ -48,8 +48,9 @@ public partial class ProjectileRenderer : Node3D
         public string? SegmentTrail;          // faithful per-segment trail effect (DP CL_ParticleTrail); null = legacy emitters
         public float FadeAlpha = 1f;
         public NVec3 TrailPos;                // Quake-space tail of the last emitted trail segment
-        public NVec3 MuzzleOffset;            // still drawn this far from its true place (ThirdPersonMuzzle)
-        public float MuzzleBlend, Age;
+        /// <summary>The caller works out the place for every frame, so it is neither predicted nor smoothed here.</summary>
+        public bool Placed;
+        internal MuzzleLaunch Launch;         // how it leaves the gun that fired it
         internal IEntityPresence? Presence;   // cached presence adapter reused across pooled projectile spawns
         internal string? CachedClassName;
         internal string? CachedModel;
@@ -65,12 +66,22 @@ public partial class ProjectileRenderer : Node3D
     private static readonly List<GpuParticles3D> s_emptyTrails = new(0);
     private float _trailScale = 1f;
     private const int MaxPooledPerType = 48;
+    private const float LongestLastTrail = 160f;
 
     /// <summary>Reused per-frame iteration buffer so <see cref="Process"/> never allocates a snapshot list.</summary>
     private readonly List<Visual> _iterBuffer = new();
 
     /// <summary>Dependency: the effect system, used when a projectile is removed/explodes (optional).</summary>
     public EffectSystem? Effects { get; set; }
+
+    /// <summary>Whose gun fired the projectile with this network id, as <see cref="MuzzleAnchors"/> counts them.</summary>
+    public Func<int, int>? ShooterOf { get; set; }
+
+    private int ShooterFor(Entity entity, bool placed, PType type)
+        => type is >= PType.NadeNormal and <= PType.GrapplingHook ? MuzzleAnchors.Nobody // not from a gun
+            : placed ? MuzzleAnchors.Own
+            : !Predict ? MuzzleAnchors.Nobody
+            : ShooterOf?.Invoke(entity.Index) ?? MuzzleAnchors.Nobody;
 
     /// <summary>When true, projectiles cast a small dynamic light. Off saves a lot of light updates.</summary>
     [Export] public bool DynamicLights { get; set; } = true;
@@ -87,23 +98,6 @@ public partial class ProjectileRenderer : Node3D
     /// </summary>
     public bool Predict { get; set; } = true;
     public WarpzoneManager? MapWarpzones { get; set; }
-
-    /// <summary>The barrel a new projectile leaves, when its shooter is the player on screen seen from outside.</summary>
-    public Func<Entity, NVec3?>? ShotMuzzle { get; set; }
-
-    private void StartAtMuzzle(Visual v, Entity entity)
-    {
-        v.Age = 0f;
-        v.MuzzleOffset = ShotMuzzle?.Invoke(entity) is { } muzzle
-            ? ThirdPersonMuzzle.ProjectileOffset(muzzle, entity.Origin) : NVec3.Zero;
-        if (v.MuzzleOffset == NVec3.Zero) return;
-        v.MuzzleBlend = ThirdPersonMuzzle.BlendTime(v.MuzzleOffset, entity.Velocity.Length());
-        v.TrailPos = entity.Origin + v.MuzzleOffset;
-        v.LastPos = Coords.ToGodot(v.TrailPos);
-        v.Root.Position = v.LastPos;
-        // Without prediction the picture eases from LastPos to the true place on its own.
-        if (!Predict) v.MuzzleOffset = NVec3.Zero;
-    }
 
     /// <summary>
     /// Resolves a QC sound sample path (e.g. "weapons/rocket_fly") to a Godot audio resource path. Host-set
@@ -133,7 +127,9 @@ public partial class ProjectileRenderer : Node3D
     // =================================================================================================
 
     /// <summary>Begin rendering a projectile entity. Idempotent: re-spawning the same index updates in place.</summary>
-    public Visual? OnSpawn(Entity entity)
+    /// <param name="placed">Draw it exactly at the entity's origin in each frame. For the player's own projectiles,
+    /// which their client flies itself (<see cref="PredictedProjectiles"/>).</param>
+    public Visual? OnSpawn(Entity entity, bool placed = false)
     {
         if (entity is null)
             return null;
@@ -164,6 +160,7 @@ public partial class ProjectileRenderer : Node3D
             if (recycled is not null)
             {
                 recycled.Entity = entity;
+                recycled.Placed = placed;
                 recycled.Type = type;
                 recycled.CachedClassName = entity.ClassName;
                 recycled.CachedModel = entity.Model;
@@ -174,15 +171,16 @@ public partial class ProjectileRenderer : Node3D
                 recycled.SpinDegPerSec = desc.SpinDegPerSec;
                 recycled.LastPos = startPos;
                 recycled.TrailPos = entity.Origin;
+                recycled.Launch = new MuzzleLaunch(ShooterFor(entity, placed, type));
                 recycled.Predictor.Spawn(entity.Origin, entity.Velocity);
                 recycled.Root.Position = startPos;
-                StartAtMuzzle(recycled, entity);
                 if (recycled.Body is not null && GodotObject.IsInstanceValid(recycled.Body))
                 {
                     recycled.Body.Rotation = Vector3.Zero;
                     recycled.Body.Scale = desc.ModelScale is > 0f and not 1f ? Vector3.One * desc.ModelScale : Vector3.One;
                 }
                 ApplyCrylinkAlpha(recycled, 1f);
+                SetTransparency(recycled, 0f);
                 recycled.Root.Visible = true;
                 OrientToVelocity(recycled.Root, entity, null, type);
                 // The pool is per type. Preserve the trail light's effectinfo hue from BuildLight.
@@ -265,6 +263,7 @@ public partial class ProjectileRenderer : Node3D
         var visual = new Visual
         {
             Entity = entity,
+            Placed = placed,
             Root = root,
             Body = body,
             Trails = trails,
@@ -277,6 +276,7 @@ public partial class ProjectileRenderer : Node3D
             Predictor = predictor,
             SegmentTrail = segmentTrail,
             TrailPos = entity.Origin,
+            Launch = new MuzzleLaunch(ShooterFor(entity, placed, type)),
             CachedClassName = entity.ClassName,
             CachedModel = entity.Model,
             CachedNetName = entity.NetName,
@@ -285,7 +285,6 @@ public partial class ProjectileRenderer : Node3D
             CachedBouncing = entity.CsqcProjectileBouncing,
         };
         _visuals[entity.Index] = visual;
-        StartAtMuzzle(visual, entity);
 
         // Bind as the entity's presence link so the sim can find its node (mirrors EntityNode.Bind).
         var presence = new ProjectilePresence(visual.Root);
@@ -359,6 +358,22 @@ public partial class ProjectileRenderer : Node3D
 
     private static readonly StringName ProjectileOpacity = new("effect_opacity");
 
+    /// <summary>Fade a projectile out completely: it was never fired as far as the server is concerned.</summary>
+    public void Fade(int index, float alpha)
+    {
+        if (!_visuals.TryGetValue(index, out Visual? v))
+            return;
+        ApplyCrylinkAlpha(v, alpha);
+        SetTransparency(v, 1f - alpha);
+    }
+
+    private static void SetTransparency(Visual visual, float transparency)
+    {
+        // Unlike the opacity of the effect shader, this works with the materials of the models too.
+        if (visual.Body is MeshInstance3D mesh && mesh.Transparency != transparency)
+            mesh.Transparency = transparency;
+    }
+
     private static void ApplyCrylinkAlpha(Visual visual, float alpha)
     {
         if (visual.FadeAlpha == alpha)
@@ -404,6 +419,12 @@ public partial class ProjectileRenderer : Node3D
         // explode upstream).
         if (!string.IsNullOrEmpty(impactEffect))
             Effects?.Spawn(impactEffect!, origin);
+
+        // The last part of the flight, up to where it ended between two frames.
+        if (v.Placed && v.SegmentTrail is not null
+            && NVec3.DistanceSquared(origin, v.TrailPos) is > 0.01f and < LongestLastTrail * LongestLastTrail)
+            Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, origin, v.Entity.Velocity, v.FadeAlpha,
+                v.Launch.Tie(Effects.Muzzles, v.Launch.Age, ended: true));
 
         // Let each active trail layer finish emitting its tail before the node disappears (detach + linger).
         foreach (GpuParticles3D trail in v.Trails)
@@ -504,7 +525,12 @@ public partial class ProjectileRenderer : Node3D
             var zones = MapWarpzones ?? WarpzoneTrace.AmbientManager;
             Vector3 curPosG;
             NVec3 curPosQ;
-            if (Predict)
+            bool predict = Predict && !v.Placed;
+            if (v.Placed)
+            {
+                curPosQ = v.Entity.Origin;
+            }
+            else if (predict)
             {
                 // Client-side prediction (CSQC Projectile_Draw): snap to the latest authoritative origin and
                 // extrapolate locally by velocity between snapshots. v.Entity.Origin is the RAW server origin
@@ -539,8 +565,6 @@ public partial class ProjectileRenderer : Node3D
                             bounce: !portalBolt && mode == ProjectileCatalog.CollisionMode.Bounce, bounceFactor: 1f,
                             zones: zones, includeGun: !portalBolt);
                 }
-                curPosG = Coords.ToGodot(curPosQ);
-                v.Root.Position = curPosG;
             }
             else
             {
@@ -553,34 +577,28 @@ public partial class ProjectileRenderer : Node3D
                     curPosG = target;
                 else
                     curPosG = prevPos.Lerp(target, Mathf.Clamp(delta * 30f, 0f, 1f));
-                v.Root.Position = curPosG;
                 curPosQ = Coords.ToQuake(curPosG);
             }
 
-            if (v.MuzzleOffset != NVec3.Zero)
+            var velocity = predict ? v.Predictor.Velocity : v.Entity.Velocity;
+            float trailAge = v.Launch.Age; // of the end of the trail laid out so far
+            if (v.Launch.IsActive)
             {
-                v.Age += delta;
-                NVec3 left = ThirdPersonMuzzle.OffsetAt(v.MuzzleOffset, v.Age, v.MuzzleBlend);
-                // Through a warpzone the offset would point somewhere else.
-                if (left == NVec3.Zero || Predict && v.Predictor.EntryPoint is not null)
-                {
-                    v.MuzzleOffset = NVec3.Zero;
-                }
+                if (predict && v.Predictor.EntryPoint is not null
+                    || WarpzoneView.TryUnfold(zones, Coords.ToQuake(v.LastPos), curPosQ, out _))
+                    v.Launch.LetGo();
                 else
-                {
-                    curPosQ += left;
-                    curPosG = Coords.ToGodot(curPosQ);
-                    v.Root.Position = curPosG;
-                }
+                    v.Launch.Advance(Effects?.Muzzles, ref curPosQ, velocity, ref v.TrailPos, delta,
+                        anchorAtLaunch: v.Type is PType.ElectroBeam or PType.Electro);
             }
-
+            curPosG = Coords.ToGodot(curPosQ);
+            v.Root.Position = curPosG;
             v.DpLoop?.UpdateOriginQuake(curPosQ);
 
-            var velocity = Predict ? v.Predictor.Velocity : v.Entity.Velocity;
             OrientToVelocity(v.Root, v.Entity, curPosG - v.LastPos, v.Type, velocity);
             v.LastPos = curPosG;
 
-            if (v.Type is PType.Crylink or PType.CrylinkBouncing)
+            if (!v.Placed && v.Type is PType.Crylink or PType.CrylinkBouncing)
                 ApplyCrylinkAlpha(v, Mathf.Clamp(v.Entity.Alpha, 0f, 1f));
 
             Effects?.WeaponsFx?.Projectile(v.Type, curPosG, velocity, v.FadeAlpha);
@@ -591,7 +609,7 @@ public partial class ProjectileRenderer : Node3D
             if (v.SegmentTrail is not null)
             {
                 NVec3 cur = curPosQ;
-                if (Predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
+                if (predict && v.Predictor.EntryPoint is { } entry && v.Predictor.ExitPoint is { } exit)
                 {
                     Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, entry, v.Entity.Velocity, v.FadeAlpha);
                     v.TrailPos = exit;
@@ -611,7 +629,8 @@ public partial class ProjectileRenderer : Node3D
                 NVec3 seg = cur - v.TrailPos;
                 if (NVec3.Dot(seg, seg) > 0.01f)
                 {
-                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, velocity, v.FadeAlpha);
+                    Effects?.SpawnTrailSegment(v.SegmentTrail, v.TrailPos, cur, velocity, v.FadeAlpha,
+                        v.Launch.Tie(Effects.Muzzles, trailAge));
                     v.TrailPos = cur;
                 }
             }

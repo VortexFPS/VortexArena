@@ -165,6 +165,8 @@ public partial class ViewModel : Node3D
     private bool _internalProcessActive = true;
     private Node3D _modelRoot = null!;     // holds the weapon mesh (+ its tags), under the Quake->camera basis
     private Marker3D? _muzzleMarker;       // muzzle socket on the model (from tags)
+    private Marker3D? _ejectMarker;        // where shells leave the model, when it says so
+    private int _installed;                // counts the models put in hand; MuzzlePose.Gun
     private bool _surfaceFxApplied;        // viewmodel surface state (short-depth-range / legacy fallback) applied to the current model
     private float _modelAlpha = 1f;        // last alpha applied to the model materials (so we only re-touch on change)
     private OmniLight3D _fillLight = null!; // soft constant light so the view-model is never a black silhouette
@@ -287,7 +289,21 @@ public partial class ViewModel : Node3D
         };
         AddChild(_fillLight);
 
+        DrawViewModelMode = (int)CvarFloat(VortexArena.Game.Menu.MenuState.Cvars, "r_drawviewmodel", 1f);
+        ApplyDrawVisibility();
         ApplyRestPlacement();
+    }
+
+    private bool _drawViewModel => DrawViewModelMode != 0;
+
+    private void ApplyDrawVisibility()
+    {
+        if (_modelRoot is not null && GodotObject.IsInstanceValid(_modelRoot))
+            _modelRoot.Visible = _drawViewModel;
+        if (_fillLight is not null && GodotObject.IsInstanceValid(_fillLight))
+            _fillLight.Visible = _drawViewModel && !_gridOn;
+        if (!_drawViewModel)
+            _flash.Clear();
     }
 
     /// <summary>
@@ -326,7 +342,7 @@ public partial class ViewModel : Node3D
         _animator = null;
         _iqmAnimPlayer = null;
         _iqmSkeleton = null;
-        _muzzleMarker = null;
+        ForgetSockets();
         ResetModelFx();
 
         ApplyRestPlacement();
@@ -389,7 +405,7 @@ public partial class ViewModel : Node3D
         _animator = null;
         _iqmAnimPlayer = null;
         _iqmSkeleton = null;
-        _muzzleMarker = null;   // may live inside the released tree — never dereference it detached
+        ForgetSockets();   // may live inside the released tree — never dereference them detached
         ResetModelFx();
         return released;
     }
@@ -406,6 +422,7 @@ public partial class ViewModel : Node3D
         _animator = null;
         _iqmAnimPlayer = null;
         _iqmSkeleton = null;
+        ForgetSockets();
         ResetModelFx();
 
         // The placeholder is authored in Quake view space too (a barrel a few units long forward of the eye),
@@ -466,6 +483,7 @@ public partial class ViewModel : Node3D
         _iqmSkeleton = null;
         _lastAnimTimeScale = float.NaN;
         _lastNetAnimFrame = -1;  // reset so the first networked frame fires on a rising edge after the model swap
+        ForgetSockets();
         ResetModelFx();
 
         ApplyRestPlacement();
@@ -479,6 +497,8 @@ public partial class ViewModel : Node3D
         // Resolve each name on both kinds of rig before trying a less specific socket.
         _muzzleMarker = ResolveMuzzleMarker(name =>
             FindMarkerByName(model, name) ?? MarkerFromSkeletonBone(model, name));
+        _ejectMarker = FindMarkerByName(model, "shell") ?? FindMarkerByName(model, "tag_shell")
+            ?? MarkerFromSkeletonBone(model, "shell") ?? MarkerFromSkeletonBone(model, "tag_shell");
 
         // Capture the IQM/DPM AnimationPlayer (h_* skeletal rigs) so PlayIdle/PlayReload/SetNetAnimFrame can
         // drive the live weapon animation. IqmBuilder and DpmBuilder always name it "AnimationPlayer" (verified
@@ -691,7 +711,7 @@ public partial class ViewModel : Node3D
             return;
         if (effect.Length != 0)
             EmitMuzzleParticles(effect);
-        if (_muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
+        if (_drawViewModel && _muzzleMarker is not null && GodotObject.IsInstanceValid(_muzzleMarker))
             _flash.Play(_muzzleMarker, FlashModelFactory, modelOverride ?? MuzzleModelPath, firstPerson: true, FlashFramesFactory);
         _recoil = Mathf.Min(_recoil + RecoilKick, RecoilKick * 2f);
     }
@@ -718,7 +738,8 @@ public partial class ViewModel : Node3D
             Vector3 md = MovedirAligned();
             NVec3 eye = Coords.ToQuake(GlobalPosition);
             NVec3 org = eye + fwd * md.X + right * -md.Y + up * md.Z; // QC right*-vecs.y: model Y is +left
-            Effects?.MuzzleFlash(effect, org, fwd * 1000f);
+            // While effects follow their guns, the drawn muzzle takes the place of this origin (TryGetMuzzlePose).
+            Effects?.SpawnAtMuzzle(MuzzleAnchors.Own, effect, org, fwd * 1000f, 1f);
         }
         else
         {
@@ -728,6 +749,54 @@ public partial class ViewModel : Node3D
         }
 
     }
+
+    private void ForgetSockets()
+    {
+        _muzzleMarker = _ejectMarker = null;
+        _installed++;
+    }
+
+    /// <summary>
+    /// Where this gun's muzzle is for the world. The gun is drawn squeezed into the space right before the eye, so
+    /// its socket stands short of the real muzzle. The pose keeps the place the socket has on screen, with all sway,
+    /// bob and recoil, and moves it out along that line of sight to the depth the shot starts from. False while no
+    /// gun is shown.
+    /// </summary>
+    public bool TryGetMuzzlePose(out MuzzlePose pose)
+    {
+        pose = default;
+        if (!_drawViewModel || ViewStateProvider is null || !IsInsideTree() || !IsVisibleInTree()) return false;
+        ViewState view = ViewStateProvider();
+        Vector3 shot = MovedirAligned();
+        Vector3 eye = GlobalPosition;
+        Basis eyeBasis = GlobalBasis;
+        Basis gun = _modelRoot.GlobalBasis;
+        pose.Gun = _installed;
+        pose.Velocity = view.VelocityQuake;
+        // The model's own axes: +X forward, +Y up, -Z left.
+        pose.Forward = Coords.ToQuake(gun.X.Normalized());
+        pose.Up = Coords.ToQuake(gun.Y.Normalized());
+        pose.Left = Coords.ToQuake(-gun.Z.Normalized());
+
+        float scale = 1f;
+        Vector3 muzzle = eye + eyeBasis * QuakeViewToCamera(shot);
+        if (SocketPosition(_muzzleMarker) is { } socket && Depth(socket) is > 1f and var depth && shot.X > 1f)
+        {
+            scale = shot.X / depth;
+            muzzle = eye + (socket - eye) * scale;
+        }
+        pose.Origin = Coords.ToQuake(muzzle);
+        pose.Eject = SocketPosition(_ejectMarker) is { } port && Depth(port) > 1f
+            ? Coords.ToQuake(eye + (port - eye) * scale)
+            : pose.Origin - pose.Forward * EjectBehindMuzzle;
+        return true;
+
+        float Depth(Vector3 point) => -(point - eye).Dot(eyeBasis.Z);
+        static Vector3? SocketPosition(Marker3D? marker)
+            => marker is not null && IsInstanceValid(marker) && marker.IsInsideTree() ? marker.GlobalPosition : null;
+    }
+
+    private const float EjectBehindMuzzle = 10f;
 
     /// <summary>
     /// The first <see cref="AnimationPlayer"/> under <paramref name="root"/> that carries at least one clip —
@@ -1120,10 +1189,7 @@ public partial class ViewModel : Node3D
         if (drawVm != DrawViewModelMode)
         {
             DrawViewModelMode = drawVm;
-            if (_modelRoot is not null && GodotObject.IsInstanceValid(_modelRoot))
-                _modelRoot.Visible = drawVm != 0;
-            if (_fillLight is not null && GodotObject.IsInstanceValid(_fillLight))
-                _fillLight.Visible = drawVm != 0 && !_gridOn;
+            ApplyDrawVisibility();
         }
 
         // cl_viewmodel_scale: uniform scale on the viewmodel root (clamped sensibly to 0.25..2.0, default 1.0).

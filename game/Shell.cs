@@ -466,6 +466,11 @@ public partial class Shell : Node
         // Direct hook for callers that must preserve exact quoting in the prefill (the scoreboard's Ctrl+T tell).
         Menu.MenuCommand.OpenCommandPrompt = OpenCommandPrompt;
 
+        // Client weapon/impulse commands: route console-typed, `+command`, and script-driven weapon switches
+        // (`weapnext`, `weapon_devastator`, `weapon_group_9`, `impulse 9`, etc.) through NetGame's impulse queue
+        // so both client-side prediction and the server process them identically to key bindings.
+        RegisterWeaponConsoleCommands();
+
         // The client-side `screenshot` command (DP CF_CLIENT, bound to F12 by binds-xonotic.cfg): a Godot node that
         // grabs the next rendered frame and writes it to user://screenshots/. Registered on the SHARED interpreter
         // so both the F12 bind (NetGame.RunBoundCommand → RunCommand → ExecuteLine) and a console-typed `screenshot`
@@ -887,6 +892,7 @@ public partial class Shell : Node
         MenuCommand.BotStatus = () => _netGame?.ServerWorld?.NeuralStatus;
         MenuCommand.RefreshBotPolicy = () => _netGame?.ServerWorld?.RequestPolicyRefresh();
         MenuCommand._reaches = () => _legacyGame is { } stock ? stock.SettingReaches : null;
+        MenuCommand._serverRule = name => _netGame?.PredictionRule(name) ?? 1;
         Menu.Vortex.ProfilePage.OnLegacyServer = () => _legacyGame is { DemoPath: null or "" };
         Menu.Vortex.ProfilePage.LegacyIdentity = () => _legacyMenu?.IdentityStore;
 
@@ -2377,5 +2383,47 @@ public partial class Shell : Node
             _legacyMenu.ConsoleCommand(line);
         else
             VortexArena.Common.Diagnostics.Log.Help($"\"{line}\": no server — start a match (`map <name>`) or `connect <addr>` first.");
+    }
+
+    private void RegisterWeaponConsoleCommands()
+    {
+        var interp = MenuState.Interp!;
+        interp.RegisterCommand("impulse", args =>
+        {
+            if (args.Count < 2 || !int.TryParse(args[1], System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int imp) || imp <= 0)
+            {
+                _console.Print("usage: impulse <number>");
+                return;
+            }
+            if (_netGame is { } ng)
+            {
+                if (!ng.TryQueueImpulse(imp, fromConsole: true))
+                    _console.Print("impulse requires an active player client.");
+            }
+            else if (_legacyGame is not null)
+                _legacyGame.ConsoleCommand($"impulse {imp}");
+            else
+                _console.Print("Not in a match.");
+        }, "send a client impulse number (weapon switch, reload, drop, etc.)");
+
+        foreach ((string name, string help) in WeaponImpulses.ConsoleCommandNames())
+        {
+            string cmdName = name;
+            interp.RegisterCommand(cmdName, _ =>
+            {
+                if (_netGame is { } ng)
+                {
+                    int cycling = (int)MenuState.Cvars.GetFloat("cl_weaponpriority_useforcycling");
+                    int imp = WeaponImpulses.CommandToImpulse(cmdName, cycling);
+                    if (imp > 0)
+                        ng.TryQueueImpulse(imp, fromConsole: true);
+                }
+                else if (_legacyGame is not null)
+                    _legacyGame.ConsoleCommand(cmdName);
+                else
+                    _console.Print("Not in a match.");
+            }, help);
+        }
     }
 }

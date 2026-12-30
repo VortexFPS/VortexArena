@@ -550,10 +550,12 @@ internal static class Wrappers
     /// </summary>
     internal static readonly (string Preset, string Out)[] Presets =
     [
-        ("windows-client",  "dist/windows-client/VortexArena.exe"),
-        ("linux-client",    "dist/linux-client/VortexArena.x86_64"),
-        ("linux-dedicated", "dist/linux-dedicated/vortexarena-dedicated.x86_64"),
-        ("macos-client",    "dist/macos-client/VortexArena.app"),
+        ("windows-client",        "dist/windows-client/VortexArena.exe"),
+        ("windows-dedicated",     "dist/windows-dedicated/vortexarena-dedicated.exe"),
+        ("linux-client",          "dist/linux-client/VortexArena.x86_64"),
+        ("linux-dedicated",       "dist/linux-dedicated/vortexarena-dedicated.x86_64"),
+        ("linux-dedicated-arm64", "dist/linux-dedicated-arm64/vortexarena-dedicated.arm64"),
+        ("macos-client",          "dist/macos-client/VortexArena.app"),
     ];
 
     /// <summary>

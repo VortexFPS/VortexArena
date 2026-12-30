@@ -56,8 +56,10 @@ public sealed class HookChain<TArgs> where TArgs : struct
     /// <summary>Expose the accumulated handler result to later handlers when it is part of the hook arguments.</summary>
     public bool Call(ref TArgs args, ref bool handled)
     {
-        // index loop avoids allocating an enumerator on the hot path
         var list = _handlers;
+        // Handlers hold the server's state, so a client that runs weapon code ahead of the server skips them.
+        if (list.Length == 0 || Gameplay.PredictionContext.Active)
+            return handled;
         for (int i = 0; i < list.Length; i++)
         {
             // The callback can set the aliased field itself, or return true. Keep either sticky.

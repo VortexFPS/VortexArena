@@ -24,6 +24,22 @@ public class NetLagSimulatorTests
         Assert.Equal(NetLagCvars.PresetOff, NetLagCvars.DetectPreset(in cfg));
     }
 
+    [Fact]
+    public void PredictionDiagnosticsUseTheSameDelayQueueAndConvertFractionalLoss()
+    {
+        var cvars = new CvarService();
+        NetLagCvars.RegisterDefaults(cvars);
+        cvars.Set("net_sim_latency", "100");
+        cvars.Set("net_sim_jitter", "10");
+        cvars.Set("net_sim_loss", "0.02");
+        var cfg = NetLagCvars.ReadConfig(cvars);
+        Assert.Equal(100f, cfg.FakeLagMs);
+        Assert.Equal(10f, cfg.JitterMs);
+        Assert.Equal(2f, cfg.SymmetricLossPercent);
+        cvars.Set(NetLagCvars.FakeLag, "40");
+        Assert.Equal(40f, NetLagCvars.ReadConfig(cvars).FakeLagMs);
+    }
+
     [Theory]
     [InlineData(NetLagCvars.PresetOff, 0f)]
     [InlineData(NetLagCvars.Preset40Ms, 40f)]

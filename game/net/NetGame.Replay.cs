@@ -773,7 +773,7 @@ public sealed partial class NetGame : Node3D
             long startMs = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             string path = !string.IsNullOrEmpty(pairedDemoPath)
                 ? System.IO.Path.ChangeExtension(pairedDemoPath, ".vxac.gz")
-                : System.IO.Path.Combine(OS.GetUserDataDir(), "telemetry", $"{_map}_{_gametype}_{startMs}.vxac.gz");
+                : System.IO.Path.Combine(DemoFiles.TelemetryDir, $"{_map}_{_gametype}_{startMs}.vxac.gz");
             var header = new VortexArena.Net.AntiCheat.VxacHeader(
                 BuildParity: NetProtocol.BuildParity(),
                 TickRate: 1f / _serverWorld.Simulation.TickSeconds,
@@ -821,19 +821,14 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>Resolve a user-typed demo name to a full path: absolute paths pass through; anything else lands
-    /// in <c>&lt;user://&gt;/demos/</c> (DemoControl's auto-names already carry a <c>demos/</c> prefix — strip it
-    /// so they don't nest); the <c>.xgd</c> extension is appended when missing.</summary>
+    /// in <see cref="DemoFiles.Dir"/> (honoring <c>VORTEX_USERDIR</c> when set, else <c>&lt;user://&gt;/demos/</c>;
+    /// DemoControl's auto-names already carry a <c>demos/</c> prefix — strip it so they don't nest); the
+    /// <c>.xgd</c> extension is appended when missing.</summary>
     internal static string ResolveDemoPath(string name)
-    {
-        name = name.Trim().Replace('\\', '/');
-        if (name.StartsWith("demos/", System.StringComparison.OrdinalIgnoreCase))
-            name = name["demos/".Length..];
-        if (!name.EndsWith(".xgd", System.StringComparison.OrdinalIgnoreCase))
-            name += ".xgd";
-        if (System.IO.Path.IsPathRooted(name))
-            return name;
-        return System.IO.Path.Combine(OS.GetUserDataDir(), "demos", name);
-    }
+        => VortexArena.Net.Demo.DemoPathResolver.ResolveDemoPath(
+            name,
+            System.Environment.GetEnvironmentVariable(UserPaths.OverrideEnvVar),
+            OS.GetUserDataDir());
 
     // [T77] The spectator camera's follow-target feed (CollectSpectatorTargets) is gone: directors read the client's
     // entity table through ClientNetEntitySource/InterpolatedEntitySampler at the render clock (NetGame.Camera.cs).

@@ -61,7 +61,7 @@ public sealed partial class LegacyGame
     private void CampathDemoTeardown()
     {
         // The unsaved-changes guard, as the native replay has it: edits made over this .dem go to autosave/.
-        string dir = System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+        string dir = VortexArena.Game.Net.DemoFiles.ScriptsDir;
         if (_demoTimeline is not null && CampathCommands.AutosaveIfDirty(_campath, dir) is { } path)
             GD.Print($"campath: the script had unsaved changes; saved them to {path}");
         if (_demoTimeline is not null && _cvars is { } cvars
@@ -209,7 +209,7 @@ public sealed partial class LegacyGame
 
         public string DescribeSubject(int recordedId) => CampathSubjects.Describe(recordedId, Players());
 
-        public string ScriptsDirectory => System.IO.Path.Combine(OS.GetUserDataDir(), "demos", "scripts");
+        public string ScriptsDirectory => VortexArena.Game.Net.DemoFiles.ScriptsDir;
 
         public bool Previewing => string.Equals(_g.DesiredDirector(), ScriptedDirector.DirectorName, StringComparison.OrdinalIgnoreCase);
 

@@ -301,17 +301,24 @@ public static class BindInput
 
     // ---- key encoding (canonical strings shared with KeyBindings; edge-independent) ----------------------
 
-    // Resolve the physical key against the current layout every time, but reuse its canonical
-    // name. Mod capture checks the binding on auto-repeat too, so this is a hot path.
+    // The display backend is fixed for the process, but the desktop keyboard layout can change.
+    private static readonly bool Headless = DisplayServer.GetName() == "headless";
+
+    internal static Key ResolveKeycode(InputEventKey key)
+    {
+        // Headless events supply a logical keycode. Godot has no keyboard layout to query there.
+        if (Headless || key.PhysicalKeycode == Key.None)
+            return key.Keycode;
+        Key code = DisplayServer.KeyboardGetKeycodeFromPhysical(key.PhysicalKeycode);
+        return code == Key.None ? key.Keycode : code;
+    }
+
+    // Reuse canonical names on auto-repeat.
     private static readonly Dictionary<Key, string> KeyNames = new();
 
     private static string? KeyString(InputEventKey k)
     {
-        Key code = k.PhysicalKeycode != Key.None
-            ? DisplayServer.KeyboardGetKeycodeFromPhysical(k.PhysicalKeycode)
-            : k.Keycode;
-        if (code == Key.None)
-            code = k.Keycode;
+        Key code = ResolveKeycode(k);
         if (code == Key.None)
             return null;
         if (KeyNames.TryGetValue(code, out string? cached)) return cached;

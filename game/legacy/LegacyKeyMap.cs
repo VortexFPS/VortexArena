@@ -59,8 +59,7 @@ public static class LegacyKeyMap
     /// </summary>
     public static int KeyNumber(InputEventKey key)
     {
-        Key code = key.PhysicalKeycode != Key.None ? DisplayServer.KeyboardGetKeycodeFromPhysical(key.PhysicalKeycode) : key.Keycode;
-        if (code == Key.None) code = key.Keycode;
+        Key code = BindInput.ResolveKeycode(key);
         if (NamedNumbers.TryGetValue(code, out int named)) return named;
         long value = (long)code;
         // Godot's codes for printable keys are their upper-case Latin-1 characters.

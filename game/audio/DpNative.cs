@@ -36,16 +36,10 @@ public static class DpNative
         DpAudio.Instance.Sound.Settings = Settings;
     }
 
-    private static int s_readCvarVer = int.MinValue;
-
-    /// <summary>The cvars as DarkPlaces reads them: refreshed only when a cvar changes.</summary>
+    /// <summary>The cvars as DarkPlaces reads them: refreshed only when a cvar changes (<see cref="DpCvars.Read"/>).</summary>
     public static void ReadSettings()
     {
-        if (s_cvars is not { } cvars) return;
-        int ver = cvars.ChangeVersion;
-        if (ver != 0 && ver == s_readCvarVer) return;
-        s_readCvarVer = ver;
-        DpCvars.Read(cvars, Settings);
+        if (s_cvars is { } cvars) DpCvars.Read(cvars, Settings);
     }
 
     /// <summary>

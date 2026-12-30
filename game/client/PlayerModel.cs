@@ -808,6 +808,7 @@ public partial class PlayerModel : Node3D
     private int[]? _activeBindSlots;
     private Transform3D[]? _skinPending;
     private Transform3D[]? _skinPushed;
+    private float[]? _skinBuffer; // SkeletonBones.SetAll's
     private Transform3D[]? _worldGodot;
     private readonly List<MeshInstance3D> _rsSkinnedMeshes = new();
     private readonly List<Skin> _ownedDetachedSkins = new();
@@ -1184,8 +1185,13 @@ public partial class PlayerModel : Node3D
         {
             int bindCount = bindBones.Length;
             first = _skinPushed is null || _skinPushed.Length != bindCount;
+            bool bulk = SkeletonBones.Bulk, changed = false;
             if (first)
+            {
                 _skinPushed = new Transform3D[bindCount];
+                // Sent whole, so the slots no mesh uses need a value too: the one they were created with.
+                if (bulk) Array.Fill(_skinPushed, Transform3D.Identity);
+            }
             Transform3D[] skinPushed = _skinPushed!;
             Rid rid = _rsSkelRid;
             if (_activeBindSlots is { } activeSlots)
@@ -1197,7 +1203,8 @@ public partial class PlayerModel : Node3D
                     if (!first && TransformNearEqual(in skinPushed[k], in skinPose))
                         continue;
                     skinPushed[k] = skinPose;
-                    RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
+                    changed = true;
+                    if (!bulk) RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
                 }
             }
             else
@@ -1208,9 +1215,11 @@ public partial class PlayerModel : Node3D
                     if (!first && TransformNearEqual(in skinPushed[k], in skinPose))
                         continue;
                     skinPushed[k] = skinPose;
-                    RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
+                    changed = true;
+                    if (!bulk) RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
                 }
             }
+            if (bulk && changed) SkeletonBones.SetAll(rid, skinPushed, ref _skinBuffer);
         }
         else
         {

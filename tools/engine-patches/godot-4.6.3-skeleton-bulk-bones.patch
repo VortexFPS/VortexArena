@@ -1,0 +1,159 @@
+diff --git a/doc/classes/RenderingServer.xml b/doc/classes/RenderingServer.xml
+index 50dbb32..651c900 100644
+--- a/doc/classes/RenderingServer.xml
++++ b/doc/classes/RenderingServer.xml
+@@ -3620,6 +3620,14 @@
+ 			<description>
+ 			</description>
+ 		</method>
++		<method name="skeleton_set_bone_transforms">
++			<return type="void" />
++			<param index="0" name="skeleton" type="RID" />
++			<param index="1" name="buffer" type="PackedFloat32Array" />
++			<description>
++				Sets the [Transform3D] of every bone of this skeleton in one call, which is faster than calling [method skeleton_bone_set_transform] for each of them. [param buffer] must hold 12 floats per bone, in bone order: [code](basis.x.x, basis.y.x, basis.z.x, origin.x, basis.x.y, basis.y.y, basis.z.y, origin.y, basis.x.z, basis.y.z, basis.z.z, origin.z)[/code]. The skeleton must not be a 2D skeleton.
++			</description>
++		</method>
+ 		<method name="sky_bake_panorama">
+ 			<return type="Image" />
+ 			<param index="0" name="sky" type="RID" />
+diff --git a/drivers/gles3/storage/mesh_storage.cpp b/drivers/gles3/storage/mesh_storage.cpp
+index e51bef1..beda195 100644
+--- a/drivers/gles3/storage/mesh_storage.cpp
++++ b/drivers/gles3/storage/mesh_storage.cpp
+@@ -2451,6 +2451,23 @@ void MeshStorage::skeleton_bone_set_transform(RID p_skeleton, int p_bone, const
+ 	_skeleton_make_dirty(skeleton);
+ }
+ 
++void MeshStorage::skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) {
++	Skeleton *skeleton = skeleton_owner.get_or_null(p_skeleton);
++
++	ERR_FAIL_NULL(skeleton);
++	ERR_FAIL_COND(skeleton->use_2d);
++	ERR_FAIL_COND(p_buffer.size() != skeleton->size * 12);
++
++	if (skeleton->size == 0) {
++		return;
++	}
++
++	// The buffer is laid out as skeleton_bone_set_transform() stores a bone: the rows of a 3x4 matrix.
++	memcpy(skeleton->data.ptr(), p_buffer.ptr(), p_buffer.size() * sizeof(float));
++
++	_skeleton_make_dirty(skeleton);
++}
++
+ Transform3D MeshStorage::skeleton_bone_get_transform(RID p_skeleton, int p_bone) const {
+ 	Skeleton *skeleton = skeleton_owner.get_or_null(p_skeleton);
+ 
+diff --git a/drivers/gles3/storage/mesh_storage.h b/drivers/gles3/storage/mesh_storage.h
+index 52074c9..0e09f3e 100644
+--- a/drivers/gles3/storage/mesh_storage.h
++++ b/drivers/gles3/storage/mesh_storage.h
+@@ -632,6 +632,7 @@ public:
+ 	virtual void skeleton_set_base_transform_2d(RID p_skeleton, const Transform2D &p_base_transform) override;
+ 	virtual int skeleton_get_bone_count(RID p_skeleton) const override;
+ 	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) override;
++	virtual void skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) override;
+ 	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const override;
+ 	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) override;
+ 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const override;
+diff --git a/servers/rendering/dummy/storage/mesh_storage.h b/servers/rendering/dummy/storage/mesh_storage.h
+index 0871c91..1364d17 100644
+--- a/servers/rendering/dummy/storage/mesh_storage.h
++++ b/servers/rendering/dummy/storage/mesh_storage.h
+@@ -209,6 +209,7 @@ public:
+ 	virtual void skeleton_set_base_transform_2d(RID p_skeleton, const Transform2D &p_base_transform) override {}
+ 	virtual int skeleton_get_bone_count(RID p_skeleton) const override { return 0; }
+ 	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) override {}
++	virtual void skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) override {}
+ 	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const override { return Transform3D(); }
+ 	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) override {}
+ 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const override { return Transform2D(); }
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+index 189262f..fc9c158 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp
+@@ -2407,6 +2407,23 @@ void MeshStorage::skeleton_bone_set_transform(RID p_skeleton, int p_bone, const
+ 	_skeleton_make_dirty(skeleton);
+ }
+ 
++void MeshStorage::skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) {
++	Skeleton *skeleton = skeleton_owner.get_or_null(p_skeleton);
++
++	ERR_FAIL_NULL(skeleton);
++	ERR_FAIL_COND(skeleton->use_2d);
++	ERR_FAIL_COND(p_buffer.size() != skeleton->size * 12);
++
++	if (skeleton->size == 0) {
++		return;
++	}
++
++	// The buffer is laid out as skeleton_bone_set_transform() stores a bone: the rows of a 3x4 matrix.
++	memcpy(skeleton->data.ptr(), p_buffer.ptr(), p_buffer.size() * sizeof(float));
++
++	_skeleton_make_dirty(skeleton);
++}
++
+ Transform3D MeshStorage::skeleton_bone_get_transform(RID p_skeleton, int p_bone) const {
+ 	Skeleton *skeleton = skeleton_owner.get_or_null(p_skeleton);
+ 
+diff --git a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+index 776c860..54ea445 100644
+--- a/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/mesh_storage.h
+@@ -782,6 +782,7 @@ public:
+ 	virtual void skeleton_set_base_transform_2d(RID p_skeleton, const Transform2D &p_base_transform) override;
+ 	virtual int skeleton_get_bone_count(RID p_skeleton) const override;
+ 	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) override;
++	virtual void skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) override;
+ 	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const override;
+ 	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) override;
+ 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const override;
+diff --git a/servers/rendering/rendering_server.cpp b/servers/rendering/rendering_server.cpp
+index ccaa6d0..6bd4faa 100644
+--- a/servers/rendering/rendering_server.cpp
++++ b/servers/rendering/rendering_server.cpp
+@@ -2556,6 +2556,7 @@ void RenderingServer::_bind_methods() {
+ 	ClassDB::bind_method(D_METHOD("skeleton_allocate_data", "skeleton", "bones", "is_2d_skeleton"), &RenderingServer::skeleton_allocate_data, DEFVAL(false));
+ 	ClassDB::bind_method(D_METHOD("skeleton_get_bone_count", "skeleton"), &RenderingServer::skeleton_get_bone_count);
+ 	ClassDB::bind_method(D_METHOD("skeleton_bone_set_transform", "skeleton", "bone", "transform"), &RenderingServer::skeleton_bone_set_transform);
++	ClassDB::bind_method(D_METHOD("skeleton_set_bone_transforms", "skeleton", "buffer"), &RenderingServer::skeleton_set_bone_transforms);
+ 	ClassDB::bind_method(D_METHOD("skeleton_bone_get_transform", "skeleton", "bone"), &RenderingServer::skeleton_bone_get_transform);
+ 	ClassDB::bind_method(D_METHOD("skeleton_bone_set_transform_2d", "skeleton", "bone", "transform"), &RenderingServer::skeleton_bone_set_transform_2d);
+ 	ClassDB::bind_method(D_METHOD("skeleton_bone_get_transform_2d", "skeleton", "bone"), &RenderingServer::skeleton_bone_get_transform_2d);
+diff --git a/servers/rendering/rendering_server.h b/servers/rendering/rendering_server.h
+index 6cf24e6..e2aaca7 100644
+--- a/servers/rendering/rendering_server.h
++++ b/servers/rendering/rendering_server.h
+@@ -525,6 +525,7 @@ public:
+ 	virtual void skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_skeleton = false) = 0;
+ 	virtual int skeleton_get_bone_count(RID p_skeleton) const = 0;
+ 	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) = 0;
++	virtual void skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) = 0;
+ 	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const = 0;
+ 	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) = 0;
+ 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const = 0;
+diff --git a/servers/rendering/rendering_server_default.h b/servers/rendering/rendering_server_default.h
+index 5ddde49..c456e5f 100644
+--- a/servers/rendering/rendering_server_default.h
++++ b/servers/rendering/rendering_server_default.h
+@@ -435,6 +435,7 @@ public:
+ 	FUNC3(skeleton_allocate_data, RID, int, bool)
+ 	FUNC1RC(int, skeleton_get_bone_count, RID)
+ 	FUNC3(skeleton_bone_set_transform, RID, int, const Transform3D &)
++	FUNC2(skeleton_set_bone_transforms, RID, const Vector<float> &)
+ 	FUNC2RC(Transform3D, skeleton_bone_get_transform, RID, int)
+ 	FUNC3(skeleton_bone_set_transform_2d, RID, int, const Transform2D &)
+ 	FUNC2RC(Transform2D, skeleton_bone_get_transform_2d, RID, int)
+diff --git a/servers/rendering/storage/mesh_storage.h b/servers/rendering/storage/mesh_storage.h
+index 153750b..be7e0ba 100644
+--- a/servers/rendering/storage/mesh_storage.h
++++ b/servers/rendering/storage/mesh_storage.h
+@@ -210,6 +210,7 @@ public:
+ 	virtual void skeleton_allocate_data(RID p_skeleton, int p_bones, bool p_2d_skeleton = false) = 0;
+ 	virtual int skeleton_get_bone_count(RID p_skeleton) const = 0;
+ 	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform3D &p_transform) = 0;
++	virtual void skeleton_set_bone_transforms(RID p_skeleton, const Vector<float> &p_buffer) = 0;
+ 	virtual Transform3D skeleton_bone_get_transform(RID p_skeleton, int p_bone) const = 0;
+ 	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) = 0;
+ 	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const = 0;

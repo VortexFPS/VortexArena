@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
 using VortexArena.Common.Framework;
@@ -72,7 +73,63 @@ public sealed class BoundedGateTracer : ITraceService
     {
         _waitTicksThisFrame = 0;
         BudgetedWaitsSinceReset = 0;
+        _frame++;
     }
+
+    // --- brush models near a trace (perf 2026-12-29) ---------------------------------------------------
+    // The boots of every visible player are traced to the floor each frame, against the map AND its lifts,
+    // trains and doors. Those entities belong to the sim worker, so each trace queued for the gate, though
+    // hardly any passes near one. Their bounds are copied once a frame instead, whenever the gate is free,
+    // and a trace that stays clear of all of them is answered by the twin exactly as the live tracer would.
+
+    // How far a brush model may have moved since its bounds were copied: it covers 480 units a second for the
+    // longest a copy is kept, and a copy that old needs the worker to hold the gate for frames on end.
+    private const float BrushModelPad = 48f;
+    private const double BrushModelKeepSeconds = 0.1;
+
+    private static int _frame; // counts ResetFrame, so a copy is tried once a frame. Main-thread only.
+    private readonly List<(Vector3 Mins, Vector3 Maxs)> _brushModels = new();
+    private int _brushModelsFrame = -1;
+    private long _brushModelsAt;
+    private bool _brushModelsKnown;
+
+    /// <summary>Whether a move within these bounds could meet a lift, train, door or other brush-model entity.
+    /// Errs towards true. False means a <see cref="MoveFilter.NoMonsters"/> trace there meets only the map.
+    /// Main-thread only.</summary>
+    public bool BrushModelNear(Vector3 mins, Vector3 maxs)
+    {
+        if (!_worldOnlyIsStatic) return true;
+        if (_brushModelsFrame != _frame)
+        {
+            _brushModelsFrame = _frame;
+            if (Monitor.TryEnter(_gate))
+            {
+                try
+                {
+                    _brushModels.Clear();
+                    _brushModelsKnown = ((TraceService)_live).TryCopyBrushModelBounds(_brushModels, BrushModelPad);
+                    _brushModelsAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
+                finally { Monitor.Exit(_gate); }
+            }
+            else if (System.Diagnostics.Stopwatch.GetElapsedTime(_brushModelsAt).TotalSeconds > BrushModelKeepSeconds)
+                _brushModelsKnown = false;
+        }
+        if (!_brushModelsKnown) return true;
+        for (int i = 0; i < _brushModels.Count; i++)
+        {
+            var (low, high) = _brushModels[i];
+            if (CollisionWorld.BoxesOverlap(mins, maxs, low, high)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>A <see cref="MoveFilter.NoMonsters"/> trace that takes the sim gate only when a brush-model entity
+    /// is near enough to be hit. For what is drawn, not for movement: the bounds may be a frame old.</summary>
+    public TraceResult TraceNoMonsters(Vector3 start, Vector3 mins, Vector3 maxs, Vector3 end, Entity? ignore)
+        => BrushModelNear(Vector3.Min(start, end) + mins, Vector3.Max(start, end) + maxs)
+            ? Trace(start, mins, maxs, end, MoveFilter.NoMonsters, ignore)
+            : _staticOnly.Trace(start, mins, maxs, end, MoveFilter.NoMonsters, ignore);
 
     private bool BudgetBlown
         => _waitTicksThisFrame * 1000.0 / System.Diagnostics.Stopwatch.Frequency >= FrameWaitBudgetMs;

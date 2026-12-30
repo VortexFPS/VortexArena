@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Globalization;
 using VortexArena.Engine.Audio;
 using VortexArena.Engine.Simulation;
@@ -14,7 +14,11 @@ public static class DpCvars
 {
     private static readonly string[] s_ent = Names("snd_entchannel{0}volume"), s_player = Names("snd_playerchannel{0}volume"),
         s_world = Names("snd_worldchannel{0}volume"), s_csqc = Names("snd_csqcchannel{0}volume"), s_channel = Names("snd_channel{0}volume");
-    private static readonly Dictionary<int, string> s_extraNames = new();
+    private static readonly ConcurrentDictionary<int, string> s_extraNames = new();
+    // What the last Read took from where: until a cvar changes, reading the same store again changes nothing.
+    private static CvarService? s_from;
+    private static DpSoundSettings? s_into;
+    private static int s_version;
 
     private static string[] Names(string format)
     {
@@ -30,8 +34,12 @@ public static class DpCvars
         return float.IsFinite(value) ? value : fallback;
     }
 
+    /// <summary>Main-thread only. The settings are this method's to write: nothing else may change them.</summary>
     public static void Read(CvarService cvars, DpSoundSettings s)
     {
+        int version = cvars.ChangeVersion; // before the values, so that a write during the read is seen next time
+        if (version == s_version && ReferenceEquals(cvars, s_from) && ReferenceEquals(s, s_into)) return;
+        (s_from, s_into, s_version) = (cvars, s, version);
         s.Volume = Get(cvars, "volume", 0.7f);
         s.MasterVolume = Get(cvars, "mastervolume", 0.7f);
         s.StaticVolume = Get(cvars, "snd_staticvolume", 1f);
@@ -65,10 +73,7 @@ public static class DpCvars
         // "snd_channel%dvolume" for a channel outside 0..7 (Xonotic declares 8, music, and 9, ambient).
         s.ExtraChannelVolume ??= channel =>
         {
-            string? name;
-            lock (s_extraNames)
-                if (!s_extraNames.TryGetValue(channel, out name))
-                    s_extraNames[channel] = name = "snd_channel" + channel.ToString(CultureInfo.InvariantCulture) + "volume";
+            string name = s_extraNames.GetOrAdd(channel, static n => "snd_channel" + n.ToString(CultureInfo.InvariantCulture) + "volume");
             return Get(cvars, name, 1.0f);
         };
     }

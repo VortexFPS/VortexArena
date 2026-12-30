@@ -807,13 +807,15 @@ public sealed class CvarService : ICvarService
     /// absent name that is later <see cref="Set"/> stays in this set but is filtered out by
     /// <see cref="UnregisteredReadNames"/>, which only reports names still missing.
     /// </summary>
-    private readonly HashSet<string> _unregisteredReads = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _unregisteredReads = new(StringComparer.Ordinal);
 
     /// <summary>Reentrancy guard: emitting the "unregistered read" log itself reads cvars (e.g. <c>developer</c>),
     /// which would recurse back into <see cref="NoteMissing"/> while that name is still absent.</summary>
     private bool _noting;
 
     private int _changeVersion = 1;
+    /// <summary>Goes up after any cvar is created, removed or given another value, so a reader can keep what it
+    /// parsed. Read it BEFORE the values: a write in between then shows as a newer version next time.</summary>
     public int ChangeVersion => System.Threading.Volatile.Read(ref _changeVersion);
 
     /// <summary>
@@ -841,10 +843,9 @@ public sealed class CvarService : ICvarService
     private void NoteMissing(string name)
     {
         if (_noting) return;                    // read triggered by our own logging — ignore
-        lock (_unregisteredReads)               // cross-thread read-misses (threaded listen server) — see _vars
-        {
-            if (!_unregisteredReads.Add(name)) return; // already noted this name
-        }
+        // Cross-thread read-misses (threaded listen server) — see _vars. Some names are read while absent every
+        // frame, so the already-noted answer takes no lock.
+        if (_unregisteredReads.ContainsKey(name) || !_unregisteredReads.TryAdd(name, 0)) return;
         _noting = true;
         try
         {
@@ -866,6 +867,8 @@ public sealed class CvarService : ICvarService
             // real default), so an inferred default never masquerades as authoritative once code declares one.
             v = new Var { Default = value, HasDefault = true, Allocated = true };
             PutVar(name, v);
+            // Existing at all is a change to a reader with a fallback for an absent cvar, even when the value is "".
+            System.Threading.Interlocked.Increment(ref _changeVersion);
         }
         if ((v.Flags & CvarFlags.ReadOnly) != 0)
             return;
@@ -957,7 +960,10 @@ public sealed class CvarService : ICvarService
     {
         bool removed = _varsSafe is not null ? _varsSafe.TryRemove(name, out _) : _varsFast!.Remove(name);
         if (removed)
+        {
+            System.Threading.Interlocked.Increment(ref _changeVersion);
             Changed?.Invoke(name);
+        }
         return removed;
     }
 
@@ -984,13 +990,7 @@ public sealed class CvarService : ICvarService
     {
         get
         {
-            string[] noted;
-            lock (_unregisteredReads) // snapshot vs cross-thread Adds
-            {
-                noted = new string[_unregisteredReads.Count];
-                _unregisteredReads.CopyTo(noted);
-            }
-            foreach (string n in noted)
+            foreach (string n in _unregisteredReads.Keys) // Keys is a snapshot, safe against cross-thread adds
                 if (!HasVar(n))
                     yield return n;
         }

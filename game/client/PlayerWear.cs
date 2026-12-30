@@ -200,11 +200,12 @@ internal sealed partial class PlayerWear : Node3D
         _bones[^1] = ToGodot(_skins[0] * _unworld);
     }
 
+    private float[]? _boneBuffer; // SkeletonBones.SetAll's
+
     /// <summary>After <see cref="Move"/>, on the main thread: hand the new shape to the renderer.</summary>
     public void Upload()
     {
-        for (int i = 0; i < _bones.Length; i++)
-            RenderingServer.SkeletonBoneSetTransform(_skeleton, i, _bones[i]);
+        SkeletonBones.SetAll(_skeleton, _bones, ref _boneBuffer);
         if (_attach)
         {
             PlayerModel.AttachSkeleton(_cape!, _skeleton);

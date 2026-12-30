@@ -12,6 +12,7 @@ using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Formats.Vfs;
 using VortexArena.Net;
+using VortexArena.Net.Transport;
 using VortexArena.Server;
 using NVec3 = System.Numerics.Vector3;
 using BitWriter = VortexArena.Net.BitWriter;
@@ -48,7 +49,7 @@ namespace VortexArena.Game.Net;
 /// </summary>
 public sealed partial class ServerNet : IDisposable
 {
-    private readonly NetTransport.Server _transport;
+    private readonly INetServerTransport _transport;
     private readonly GameWorld _world;
     private readonly string _serverName;
 
@@ -446,11 +447,12 @@ public sealed partial class ServerNet : IDisposable
         public bool Rejected;
     }
 
-    public ServerNet(NetTransport.Server transport, GameWorld world, string serverName = "VortexArena Server")
+    public ServerNet(INetServerTransport transport, GameWorld world, string serverName = "VortexArena Server")
     {
         _transport = transport;
         _world = world;
         _serverName = serverName;
+        _maxClients = transport.MaxClients;
         if (_world.GameType is Onslaught ons)
             ons.RadarRequested += SendOnslaughtRadar;
 
@@ -552,8 +554,30 @@ public sealed partial class ServerNet : IDisposable
         };
     }
 
+    /// <summary>
+    /// Start an authoritative server combining native ENet on <paramref name="port"/> with an optional
+    /// <paramref name="webRtcTransport"/> behind a single <see cref="CompositeServerTransport"/> (ADR-0021).
+    /// When <paramref name="webRtcTransport"/> is null (e.g. a no-WebRTC host), uses native ENet directly
+    /// with zero wrapper overhead.
+    /// </summary>
+    public static ServerNet? StartHybrid(
+        GameWorld world,
+        int port,
+        int maxClients = 32,
+        string serverName = "VortexArena Server",
+        INetServerTransport? webRtcTransport = null)
+    {
+        NetTransport.Server? enet = NetTransport.Server.Start(port, maxClients);
+        if (enet is null)
+            return null;
+        INetServerTransport transport = webRtcTransport is null
+            ? enet
+            : new CompositeServerTransport(maxClients, enet, webRtcTransport);
+        return new ServerNet(transport, world, serverName) { _maxClients = maxClients };
+    }
+
     /// <summary>Attach an in-process listen-server client transport bypassing ENet/UDP loopback.</summary>
-    public NetTransport.Client AttachLocalClientTransport() => _transport.AttachLocalClient();
+    public INetClientTransport AttachLocalClientTransport() => _transport.AttachLocalClient();
 
     // =====================================================================================
     //  Per-frame drive

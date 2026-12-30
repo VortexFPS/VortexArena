@@ -192,6 +192,18 @@ preset added later cannot go unchecked.
   sends bone by bone on an engine without it, so an older template draws the same players at the old cost;
   `VORTEX_NO_BULK_BONES=1` forces the old path for an A/B on one binary. Cross-platform
   (`servers/rendering/`, `drivers/gles3/`), no binary marker. A deliberate addition, not a backport.
+- **godot-4.6.3-material-update-list-lock.patch** (2026-12-29, target `vortex9`) — an unchanged backport of
+  [godot#126394](https://github.com/godotengine/godot/pull/126394). Fixes a hang while a map loads. Godot
+  keeps a list of materials whose values changed. Loading threads add to that list under a lock, but freeing
+  a material took it off the list without the lock. When the two overlapped, the list kept pointing at freed
+  memory and the render thread looped over it forever. The log then repeats two errors from
+  `core/templates/self_list.h` without end: `p_elem->_root != this` and `p_elem->_root`. Cross-platform, no
+  binary marker. Drop it with the first engine release that contains the pull request.
+- **godot-4.6.3-memory-total-on-request.patch** (2026-12-29, target `vortex9`) — stock Godot adds up the
+  total GPU memory in use on every frame, on the render thread, in case somebody reads the figure. On Vulkan
+  and D3D12 that means walking every allocation. With this patch the total is added up when
+  `RENDERING_INFO_VIDEO_MEM_USED` is read. The texture and buffer figures are plain counters and are still
+  copied every frame. Cross-platform, no binary marker. A deliberate change, not a backport.
 
 ## Rebuilding the template
 

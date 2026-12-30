@@ -1,0 +1,36 @@
+diff --git a/servers/rendering/renderer_rd/storage_rd/utilities.cpp b/servers/rendering/renderer_rd/storage_rd/utilities.cpp
+index 374eeb6..8fc4f01 100644
+--- a/servers/rendering/renderer_rd/storage_rd/utilities.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/utilities.cpp
+@@ -296,7 +296,8 @@ bool Utilities::has_os_feature(const String &p_feature) const {
+ void Utilities::update_memory_info() {
+ 	texture_mem_cache = RenderingDevice::get_singleton()->get_memory_usage(RenderingDevice::MEMORY_TEXTURES);
+ 	buffer_mem_cache = RenderingDevice::get_singleton()->get_memory_usage(RenderingDevice::MEMORY_BUFFERS);
+-	total_mem_cache = RenderingDevice::get_singleton()->get_memory_usage(RenderingDevice::MEMORY_TOTAL);
++	// The total is not cached here: the driver has to walk every allocation to add it up,
++	// which is too slow to do every frame for a number that is rarely read.
+ }
+ 
+ uint64_t Utilities::get_rendering_info(RS::RenderingInfo p_info) {
+@@ -305,7 +306,8 @@ uint64_t Utilities::get_rendering_info(RS::RenderingInfo p_info) {
+ 	} else if (p_info == RS::RENDERING_INFO_BUFFER_MEM_USED) {
+ 		return buffer_mem_cache;
+ 	} else if (p_info == RS::RENDERING_INFO_VIDEO_MEM_USED) {
+-		return total_mem_cache;
++		// The allocators take their own locks for this, so any thread may ask.
++		return RenderingDevice::get_singleton()->get_memory_usage(RenderingDevice::MEMORY_TOTAL);
+ 	}
+ 	return 0;
+ }
+diff --git a/servers/rendering/renderer_rd/storage_rd/utilities.h b/servers/rendering/renderer_rd/storage_rd/utilities.h
+index dc21b2f..10a4aaf 100644
+--- a/servers/rendering/renderer_rd/storage_rd/utilities.h
++++ b/servers/rendering/renderer_rd/storage_rd/utilities.h
+@@ -57,7 +57,6 @@ private:
+ 	//keep cached since it can be called form any thread
+ 	uint64_t texture_mem_cache = 0;
+ 	uint64_t buffer_mem_cache = 0;
+-	uint64_t total_mem_cache = 0;
+ 
+ public:
+ 	static Utilities *get_singleton() { return singleton; }

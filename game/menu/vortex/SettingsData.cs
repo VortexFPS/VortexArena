@@ -49,7 +49,7 @@ public sealed partial class SettingsPage
             Options = Sizes(), Get = () => $"{WantedSize.X} {WantedSize.Y}", Set = v => { string[] t = v.Split(' '); s_size = new Vector2I(int.Parse(t[0]), int.Parse(t[1])); }, When = () => WantedMode < 2 },
         S.Choice("3D render scale", "r_viewscale", "Live in matches. Lower values draw fewer pixels and run faster at some cost to sharpness. Menus, HUD, and the editor stay native.",
             ("50%", "0.5"), ("59%", "0.59"), ("67%", "0.67"), ("75%", "0.75"), ("85%", "0.85"), ("Native", "1")),
-        S.Choice("Upscaler", "r_upscaler", "Below native only. Bilinear is fast and soft. FSR 1 sharpens edges. FSR 2.2 replaces anti-aliasing and can leave motion trails.",
+        S.Choice("Upscaler", "r_upscaler", "Below native only. FSR 1 is the fast default: it sharpens edges and keeps anti-aliasing. Bilinear is softer. FSR 2.2 replaces anti-aliasing, can leave motion trails, and adds heavy 4K GPU cost and shader warmup.",
             ("Bilinear", "0"), ("FSR 1", "1"), ("FSR 2.2", "2")).If(() => Client.GameRenderScale.SupportsFsr && S.Num("r_viewscale") < 0.999f),
         S.Choice("Menu size", Vx.SizeCvar, "How large the menus are drawn. It changes nothing in a match.", ("Small", "65"), ("Medium", "75"), ("Large", "85")),
         S.Choice("Menu finish", Vx.FinishCvar, "Changes the menus, loading screen and Vortex scoreboard.", ("Slipstream", "0"), ("Afterburn", "1"), ("Aurora", "2")),

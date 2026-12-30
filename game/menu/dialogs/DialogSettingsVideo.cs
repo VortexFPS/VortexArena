@@ -63,7 +63,7 @@ public partial class DialogSettingsVideo : QcTab
             TD(1, 1.2f, Qc.Label("Upscaler:"));
             if (Client.GameRenderScale.SupportsFsr)
                 TD(1, 1.8f, Qc.Mixed("r_upscaler",
-                    "Below native only. Bilinear is fast but soft. FSR 1 sharpens edges. FSR 2.2 replaces MSAA and can leave motion trails.")
+                    "Below native only. FSR 1 is the fast default (sharpens edges, keeps MSAA). Bilinear is softer. FSR 2.2 replaces MSAA, can leave motion trails, and is heavy at 4K.")
                     .Add("Bilinear", 0).Add("FSR 1", 1).Add("FSR 2.2", 2).Done(10f / 9f));
             else
                 TD(1, 1.8f, Qc.Label("Bilinear (FSR needs Forward+)"));

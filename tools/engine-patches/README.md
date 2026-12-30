@@ -183,6 +183,16 @@ preset added later cannot go unchecked.
   `ObjectDB::cleanup()`. Cross-platform (`servers/audio/`), no binary marker. Drop at Godot 4.9 (not in
   `4.6.3-stable`, `4.7.2-stable`, or `4.8-stable`).
 
+- **godot-4.6.3-skeleton-bulk-bones.patch** (2026-12-29, target `vortex9`) — adds
+  `RenderingServer.skeleton_set_bone_transforms(RID, PackedFloat32Array)`, which sets every bone of a 3D
+  skeleton in one call. Stock Godot takes one bone per call, and with a separate render thread
+  (`thread_model=2`) each of those is its own command in the queue: about 60 for every posed player on every
+  frame. The array holds twelve floats a bone, the rows of its 3x4 matrix, which is how the skeleton buffer
+  already stores them. `game/client/SkeletonBones.cs` asks for the method by name when the game starts and
+  sends bone by bone on an engine without it, so an older template draws the same players at the old cost;
+  `VORTEX_NO_BULK_BONES=1` forces the old path for an A/B on one binary. Cross-platform
+  (`servers/rendering/`, `drivers/gles3/`), no binary marker. A deliberate addition, not a backport.
+
 ## Rebuilding the template
 
 **Use `tools/build-engine.sh`** (`./vx build-engine`). It is the executable copy of the

@@ -376,23 +376,25 @@ public sealed class TraceService : ITraceService
         {
             if (exact && !pointBox) SetExactBox(box, start, end);
             Vector3 centre = (mins + maxs) * 0.5f;
-            var visitor = new BihSweptVisitor
-            {
-                Service = this,
-                Brushes = bihBrushes,
-                Box = box,
-                Start = start,
-                End = end,
-                Delta = end - start,
-                LineStart = start + mins,
-                LineEnd = end + mins,
-                Mins = mins,
-                Maxs = maxs,
-                PointBox = pointBox,
-                Exact = exact,
-                BestFraction = 1f,
-                Trace = trace,
-            };
+            // (perf 2026-12-29) Filled field by field, and the sweep state directly in its place. An object
+            // initializer builds a second copy of this ~190-byte struct and moves it over with the GC-aware
+            // bulk copy (CORINFO_HELP_BULK_WRITEBARRIER), once per trace.
+            BihSweptVisitor visitor = default;
+            visitor.Service = this;
+            visitor.Brushes = bihBrushes;
+            visitor.Box = box;
+            visitor.Start = start;
+            visitor.End = end;
+            visitor.Delta = end - start;
+            visitor.LineStart = start + mins;
+            visitor.LineEnd = end + mins;
+            visitor.Mins = mins;
+            visitor.Maxs = maxs;
+            visitor.PointBox = pointBox;
+            visitor.Exact = exact;
+            visitor.BestFraction = 1f;
+            visitor.Trace.Fraction = 1f;
+            visitor.Trace.HitMask = hitMask;
             Vector3 pad = new(2f, 2f, 2f);
             Vector3 activeMins = Vector3.Min(start, end) + mins - pad;
             Vector3 activeMaxs = Vector3.Max(start, end) + maxs + pad;
@@ -2093,6 +2095,24 @@ public sealed class TraceService : ITraceService
             if (!b.IsTriangle && b.ContainsPoint(Point))
                 Contents |= b.Contents;
         }
+    }
+
+    /// <summary>Append the bounds of every brush-model (<see cref="Solid.Bsp"/>) entity a trace could be clipped
+    /// to, grown by <paramref name="pad"/>. False when the bounds alone cannot tell which moves those are: no
+    /// list is kept, or the map clips with Quake 1 hulls, which round the moving box up. The caller holds
+    /// whatever guards the entities.</summary>
+    internal bool TryCopyBrushModelBounds(List<(Vector3 Mins, Vector3 Maxs)> bounds, float pad)
+    {
+        if (_world.Hulls is not null) return false;
+        if (_entities is null) return true;
+        if (_entities.BspEntities is not { } brushes) return false;
+        Vector3 grow = new(pad);
+        for (int i = 0; i < brushes.Count; i++)
+        {
+            Entity e = brushes[i];
+            if (!e.IsFreed) bounds.Add((e.Origin + e.Mins - grow, e.Origin + e.Maxs + grow));
+        }
+        return true;
     }
 
     private struct BihSweptVisitor : CollisionBih.ISweptLeafVisitor

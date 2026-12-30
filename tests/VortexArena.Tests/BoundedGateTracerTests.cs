@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
 using VortexArena.Common.Framework;
@@ -328,4 +329,98 @@ public class BoundedGateTracerTests
         Assert.Equal(4f, Height(client));
         Assert.InRange(Height(worker), 40f, 41f);
     }
+
+    /// <summary>One lift, whose top is 40 units over the floor, that counts how often it is traced.</summary>
+    private sealed class LiftProvider : TraceService.IEntityProvider
+    {
+        private static readonly Brush[] s_box = [Brush.FromBox(new(-64, -64, 0), new(64, 64, 40), SuperContents.Solid)];
+        public readonly Entity Lift = new() { Solid = Solid.Bsp, Mins = new(-64, -64, 0), Maxs = new(64, 64, 40) };
+        public int ModelLookups;
+        public IReadOnlyList<Entity> SolidEntities => [Lift];
+        public IReadOnlyList<Entity>? BspEntities => [Lift];
+        public void EntitiesInBox(Vector3 mins, Vector3 maxs, List<Entity> results) { results.Clear(); results.Add(Lift); }
+        public bool TryGetEntityBrushModel(Entity e, out IReadOnlyList<Brush> localBrushes, out EntityMatrix toWorld)
+        {
+            ModelLookups++;
+            localBrushes = s_box;
+            toWorld = EntityMatrix.FromQuakeEntity(e.Origin, e.Angles);
+            return true;
+        }
+    }
+
+    private static TraceResult Down(BoundedGateTracer tracer, float x)
+        => tracer.TraceNoMonsters(new(x, 0, 100), Vector3.Zero, Vector3.Zero, new(x, 0, -10), null);
+
+    [Fact]
+    public void NoMonstersTrace_StillLandsOnALift_AndFollowsIt()
+    {
+        var world = FloorWorld();
+        var entities = new LiftProvider();
+        var gate = new object();
+        var live = new TraceService(world, entities) { ConcurrencyGate = gate };
+        var tracer = new BoundedGateTracer(live, world, gate);
+
+        // Every spot across the lift's edge answers as the live tracer does, wherever the lift has gone.
+        for (int step = 0; step < 4; step++)
+        {
+            entities.Lift.Origin = new Vector3(step * 300, 0, step * 8);
+            BoundedGateTracer.ResetFrame();
+            for (float x = -200; x <= 1200; x += 7)
+            {
+                TraceResult expected = live.Trace(new(x, 0, 100), Vector3.Zero, Vector3.Zero, new(x, 0, -10), MoveFilter.NoMonsters, null);
+                TraceResult got = Down(tracer, x);
+                Assert.Equal(expected.EndPos, got.EndPos);
+                Assert.Equal(expected.PlaneNormal, got.PlaneNormal);
+                Assert.Same(expected.Ent, got.Ent);
+            }
+            Assert.Same(entities.Lift, Down(tracer, step * 300).Ent);
+        }
+    }
+
+    [Fact]
+    public void NoMonstersTrace_AwayFromBrushModels_NeitherWaitsNorAsksTheEntities()
+    {
+        var world = FloorWorld();
+        var entities = new LiftProvider();
+        var gate = new object();
+        var live = new TraceService(world, entities) { ConcurrencyGate = gate };
+        var tracer = new BoundedGateTracer(live, world, gate) { TimeoutMs = 1 };
+        BoundedGateTracer.ResetFrame();
+        Assert.False(tracer.BrushModelNear(new(500, -1, 0), new(501, 1, 100)));
+        Assert.True(tracer.BrushModelNear(new(0, -1, 0), new(1, 1, 100)));
+        // just outside the lift: it may have moved this far since its bounds were copied
+        Assert.True(tracer.BrushModelNear(new(90, -1, 0), new(91, 1, 100)));
+
+        using var held = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        var worker = new Thread(() => { lock (gate) { held.Set(); release.Wait(); } });
+        worker.Start();
+        held.Wait();
+        int fallbacks = BoundedGateTracer.FallbacksSinceRead, lookups = entities.ModelLookups;
+        try
+        {
+            TraceResult tr = Down(tracer, 500);
+            Assert.True(tr.Fraction < 1f);
+            Assert.Null(tr.Ent);
+            Assert.Equal(0, BoundedGateTracer.BudgetedWaitsSinceReset);
+            Assert.Equal(fallbacks, BoundedGateTracer.FallbacksSinceRead);
+            Assert.Equal(lookups, entities.ModelLookups);
+
+            // A copy older than its keep time no longer vouches for anything.
+            Thread.Sleep(150);
+            BoundedGateTracer.ResetFrame();
+            Assert.True(tracer.BrushModelNear(new(500, -1, 0), new(501, 1, 100)));
+        }
+        finally
+        {
+            release.Set();
+            worker.Join();
+            BoundedGateTracer.ResetFrame();
+            BoundedGateTracer.FallbacksSinceRead = 0;
+        }
+    }
+
+    [Fact]
+    public void BrushModelNear_AnUnknownLiveTracer_AlwaysSaysYes()
+        => Assert.True(new BoundedGateTracer(new SentinelTracer(), FloorWorld(), new object()).BrushModelNear(new(500), new(501)));
 }

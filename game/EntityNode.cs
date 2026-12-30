@@ -34,6 +34,9 @@ public partial class EntityNode : Node3D, IEntityPresence
     private bool _batchedByMultiMesh;
     private Transform3D _cachedTransform = Transform3D.Identity;
     private bool _hasCachedTransform;
+    // The transform this node last wrote to Godot; void after ForceSync, a visibility regain or batching.
+    private Transform3D _sentTransform;
+    private bool _transformSent;
     private int _modelGeneration = 1;
 
     /// <summary>Monotonic counter bumped whenever child model nodes are attached, swapped, or removed under
@@ -60,6 +63,7 @@ public partial class EntityNode : Node3D, IEntityPresence
     {
         if (_batchedByMultiMesh == batched) return;
         _batchedByMultiMesh = batched;
+        _transformSent = false;
         if (!batched && _hasCachedTransform)
             Transform = _cachedTransform;
     }
@@ -76,7 +80,7 @@ public partial class EntityNode : Node3D, IEntityPresence
         bool regained = eff && !_effectiveVisible;
         _effectiveVisible = eff;
         Visible = eff;
-        if (regained) _syncValid = false;
+        if (regained) ForceSync();
     }
 
     /// <summary>Gameplay-side visibility (item ghost / death-fade). ANDs with the PVS cull for the final flag.</summary>
@@ -140,7 +144,11 @@ public partial class EntityNode : Node3D, IEntityPresence
 
     /// <summary>Force the next <see cref="DriveSync"/> to re-sync regardless of the dirty-gate (model swap /
     /// visibility regain — see <see cref="ApplyVisible"/>).</summary>
-    public void ForceSync() => _syncValid = false;
+    public void ForceSync()
+    {
+        _syncValid = false;
+        _transformSent = false;
+    }
 
     // (perf 2026-08-03) PVS-test memo. BoxAnyClusterVisibleFrom is a recursive BSP descent per entity per
     // frame — the dominant cost of the entity drive at ~165 entities. Its result is a pure function of
@@ -256,7 +264,12 @@ public partial class EntityNode : Node3D, IEntityPresence
         var xform = new Transform3D(basis, position);
         _cachedTransform = xform;
         _hasCachedTransform = true;
-        if (!_batchedByMultiMesh)
+        // Transform3D's == is exact, so a node is only left alone when Godot already holds these very numbers.
+        if (!_batchedByMultiMesh && !(_transformSent && xform == _sentTransform))
+        {
             Transform = xform;
+            _sentTransform = xform;
+            _transformSent = true;
+        }
     }
 }

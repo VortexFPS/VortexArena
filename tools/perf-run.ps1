@@ -178,6 +178,8 @@ $before = Get-ChildItem $logDir -Filter "session-*.log" -ErrorAction SilentlyCon
 #                       not hiding variance behind a cap. NOTE: uncapped hitch COUNTS are not
 #                       comparable to capped runs (the hitch threshold rides the median); diff ms/lows.
 #                       For a shipped-cap A/B: -Cvar "cl_maxfps 144".
+#   cl_autodemo 0       a capture must not record a demo: the writes land in the measured frames, and
+#                       the keep limit (cl_autodemo_keep) deletes the player's own recordings to make room
 #   cl_frameprofiler_rendertime 1
 #                       measures the rcpu/gpu columns. Default OFF in the game (reading them stalls the
 #                       main thread on the render thread every frame under thread_model=2), but a capture

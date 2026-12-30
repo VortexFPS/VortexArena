@@ -19,8 +19,10 @@ def read(path):
     return path.read_text(errors="replace")
 
 
-def require_clean(log, code, *markers):
+def require_clean(log, code, *markers, objects=None):
     text = read(log)
+    if objects:
+        check_objects(text, objects)
     if code or ERROR.search(text) or not all(marker in text for marker in markers):
         errors = [line for line in text.splitlines() if ERROR.search(line)]
         raise RuntimeError(f"{log.name} exited {code}. Expected {markers}.\n"
@@ -28,14 +30,51 @@ def require_clean(log, code, *markers):
     return text
 
 
-def shutdown(godot, folder, name):
-    # Don't let a probe modify the player's config or bind an existing server's port.
+def free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        port = str(sock.getsockname()[1])
+        return str(sock.getsockname()[1])
+
+
+def check_objects(text, label, *, fatal=True):
+    # Godot can exit zero. The object type and ID are printed separately from the
+    # warning, sometimes on the other output stream, and only with --verbose.
+    lines = [line for line in text.splitlines() if "ObjectDB instances leaked" in line
+             or "Leaked instance:" in line or "resources still in use at exit" in line
+             or "Resource still in use:" in line]
+    if lines:
+        report = f"{label} shutdown:\n" + "\n".join(lines)
+        if fatal:
+            raise RuntimeError(report)
+        print(report, flush=True)
+
+
+def listen_shutdown(engine, folder):
+    log = folder / "catharsis.log"
+    command = [*engine, "--verbose", "--audio-driver", "Dummy", "--host", "catharsis",
+               "--port", free_port(), "--bots", "3", "--gametype", "dm",
+               "--cvar", "sv_public", "0", "--cvar", "sv_autopause", "0",
+               "--cvar", "sv_autodemo", "0", "--cvar", "cl_autodemo", "0",
+               "--cvar", "sv_dedicated_slim", "0", "--cvar", "r_world_megabatch", "1",
+               "--quit-after-seconds", "30"]
+    with log.open("w") as output:
+        result = subprocess.run(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
+                                timeout=120, env=dict(os.environ, VORTEX_USERDIR=str(folder / "listen")))
+    text = require_clean(log, result.returncode, "host catharsis", "handshake accepted",
+                         "[bench] first-playable=", "[Streamer] joined", "[Audio] joined Vorbis decoder",
+                         objects="Catharsis listen server")
+    for line in text.splitlines():
+        if "handshake accepted" in line or line.startswith(("[Streamer] joined", "[Audio] joined")):
+            print(line, flush=True)
+    print("Catharsis listen server shut down cleanly", flush=True)
+
+
+def shutdown(godot, folder, name):
+    # Don't let a probe modify the player's config or bind an existing server's port.
+    port = free_port()
     host_log = folder / f"{name}-host.log"
     client_log = folder / f"{name}-client.log"
-    base = [*godot, "--render-thread", "safe"]
+    base = [*godot, "--verbose", "--render-thread", "safe"]
     host = [*base, "--host", name, "--port", port, "--dedicated", "--gametype", "dm",
             "--bots", "0", "--cvar", "sv_public", "0", "--cvar", "sv_autopause", "0"]
     client = [*base, "--connect", "127.0.0.1:" + port, "--observe", MAPS[name],
@@ -55,9 +94,8 @@ def shutdown(godot, folder, name):
                 result = subprocess.run(client, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                         timeout=90, env=dict(os.environ, VORTEX_USERDIR=str(folder / "client")))
             text = require_clean(client_log, result.returncode, "handshake accepted",
-                                 "Lifecycle check " + name, "[Streamer] joined", "[Audio] joined Vorbis decoder")
-            if "ObjectDB instances leaked" in text:
-                raise RuntimeError(f"{name} client leaked ObjectDB instances")
+                                 "Lifecycle check " + name, "[Streamer] joined", "[Audio] joined Vorbis decoder",
+                                 objects=f"{name} client")
             for line in text.splitlines():
                 if line.startswith(("Lifecycle check", "[Streamer] joined", "[Audio] joined")):
                     print(line, flush=True)
@@ -69,8 +107,7 @@ def shutdown(godot, folder, name):
                 server.wait()
                 raise
     host_text = require_clean(host_log, server.returncode, "listening on UDP " + port)
-    if "ObjectDB instances leaked" in host_text:
-        print("Dedicated host reported an ObjectDB warning. Check --verbose for the instance type.")
+    check_objects(host_text, f"{name} dedicated host", fatal=False)
 
 
 def menu_focus(godot, folder):
@@ -115,20 +152,28 @@ def textures(godot, folder):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=("shutdown", "textures", "menu-focus"))
+    parser.add_argument("check", choices=("shutdown", "listen-shutdown", "textures", "menu-focus"))
+    parser.add_argument("--client", type=Path, help="Run listen-shutdown using an exported game executable")
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    godot = os.environ.get("GODOT") or subprocess.check_output(
-        ["sh", "-c", '. tools/lib/find-godot.sh && find_godot "$PWD"'], cwd=ROOT, text=True).strip()
-    engine = [godot, "--headless", "--path", str(ROOT)]
+    if args.client:
+        if args.check != "listen-shutdown" or not args.client.is_file():
+            parser.error("--client requires listen-shutdown and an existing game executable")
+        engine = [str(args.client.resolve()), "--headless", "--data", str(ROOT / "data")]
+    else:
+        godot = os.environ.get("GODOT") or subprocess.check_output(
+            ["sh", "-c", '. tools/lib/find-godot.sh && find_godot "$PWD"'], cwd=ROOT, text=True).strip()
+        engine = [godot, "--headless", "--path", str(ROOT)]
     with tempfile.TemporaryDirectory(prefix="asset-lifecycle-") as tmp:
         for _ in range(args.repeat):
             if args.check == "textures":
                 textures(engine, Path(tmp))
             elif args.check == "menu-focus":
                 menu_focus(engine, Path(tmp))
+            elif args.check == "listen-shutdown":
+                listen_shutdown(engine, Path(tmp))
             else:
                 for name in MAPS:
                     shutdown(engine, Path(tmp), name)

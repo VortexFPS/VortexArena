@@ -85,4 +85,24 @@ public sealed class RenderScalePolicyTests
         Assert.Contains("Volatile.Write(ref s_state", fbSrc, System.StringComparison.Ordinal);
         Assert.Contains("Volatile.Read(ref s_state)", fbSrc, System.StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void DefaultUpscaler_IsFsr1_AndVideoMenusKeepAllModesWith4kGuidance()
+    {
+        string repoRoot = TestPaths.RepoRoot;
+        string settingsSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "menu", "framework", "ClientSettings.cs"));
+        string vortexUiSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "menu", "vortex", "SettingsData.cs"));
+        string classicUiSrc = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "game", "menu", "dialogs", "DialogSettingsVideo.cs"));
+
+        // S32-A: Default below-native upscaler is FSR 1 ("1"); FSR 2.2 remains selectable.
+        Assert.Contains("c.Register(\"r_upscaler\", \"1\", save,", settingsSrc, System.StringComparison.Ordinal);
+
+        Assert.Contains("(\"Bilinear\", \"0\"), (\"FSR 1\", \"1\"), (\"FSR 2.2\", \"2\")", vortexUiSrc, System.StringComparison.Ordinal);
+        Assert.Contains("FSR 1 is the fast default", vortexUiSrc, System.StringComparison.Ordinal);
+        Assert.Contains("4K", vortexUiSrc, System.StringComparison.Ordinal);
+
+        Assert.Contains(".Add(\"Bilinear\", 0).Add(\"FSR 1\", 1).Add(\"FSR 2.2\", 2)", classicUiSrc, System.StringComparison.Ordinal);
+        Assert.Contains("FSR 1 is the fast default", classicUiSrc, System.StringComparison.Ordinal);
+        Assert.Contains("4K", classicUiSrc, System.StringComparison.Ordinal);
+    }
 }

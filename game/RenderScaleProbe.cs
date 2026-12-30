@@ -124,14 +124,16 @@ public partial class RenderScaleProbe : Node
 
         if (editor)
         {
-            Require(c.GetFloat("r_viewscale") == 0.67f && c.GetFloat("r_upscaler") == 1, "saved boot preferences");
+            Require(c.GetFloat("r_viewscale") == 0.67f && c.GetFloat("r_upscaler") == 2, "saved boot preferences");
             await Check("editor", 1, Mode.Bilinear);
             return;
         }
 
+        Require(c.GetFloat("r_upscaler") == 1, "default upscaler is FSR 1");
         c.Set("r_viewscale", "1");
         await Check("native", 1, Mode.Bilinear);
         c.Set("r_viewscale", "0.67");
+        await Check("spatial", 0.67f, forward ? Mode.Fsr : Mode.Bilinear);
         c.Set("r_upscaler", "0");
         await Check("bilinear", 0.67f, Mode.Bilinear);
         c.Set("r_upscaler", "2");
@@ -146,14 +148,14 @@ public partial class RenderScaleProbe : Node
         await Check("resize", 0.67f, forward ? Mode.Fsr2 : Mode.Bilinear);
         Require(view.Size == new Vector2I(800, 500), "window resize");
         if (match) MenuCommand.Run("closemenu videosettings");
-        c.Set("r_upscaler", "1");
+        // Save a non-default upscaler ("2") because SaveUserConfig omits cvars equal to their default ("1").
         MenuState.SaveUserConfig();
         c.Set("r_viewscale", "invalid");
         c.Set("r_upscaler", "0");
         await Check("reset", 1, Mode.Bilinear);
         MenuState.LoadUserConfig();
-        Require(c.GetFloat("r_upscaler") == 1, "saved upscaler");
-        await Check("spatial", 0.67f, forward ? Mode.Fsr : Mode.Bilinear);
+        Require(c.GetFloat("r_upscaler") == 2, "saved upscaler");
+        await Check("saved", 0.67f, forward ? Mode.Fsr2 : Mode.Bilinear);
     }
 }
 #endif

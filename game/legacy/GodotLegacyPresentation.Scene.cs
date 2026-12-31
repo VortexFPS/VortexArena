@@ -58,6 +58,7 @@ public sealed partial class GodotLegacyPresentation
         public int[]? DirectBindBones;
         public Transform3D[]? DirectBindPoses;
         public Transform3D[]? DirectSkinPushed;
+        public float[]? DirectSkinBuffer; // SkeletonBones.SetAll's
         public List<Skin>? OwnedDetachedSkins;
         public ModelAnimator? Animator;
 
@@ -1533,14 +1534,17 @@ public sealed partial class GodotLegacyPresentation
             if (first) proxy.DirectSkinPushed = new Transform3D[bindCount];
             Transform3D[] pushed = proxy.DirectSkinPushed!;
             Rid rid = proxy.DirectSkelRid;
+            bool bulk = VortexArena.Game.Client.SkeletonBones.Bulk, changed = false;
             for (int k = 0; k < bindCount; k++)
             {
                 int b = bindBones[k];
                 Transform3D skinPose = (uint)b < (uint)bones ? world[b] * bindPoses[k] : Transform3D.Identity;
                 if (!first && pushed[k] == skinPose) continue;
                 pushed[k] = skinPose;
-                RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
+                changed = true;
+                if (!bulk) RenderingServer.SkeletonBoneSetTransform(rid, k, skinPose);
             }
+            if (bulk && changed) VortexArena.Game.Client.SkeletonBones.SetAll(rid, pushed, ref proxy.DirectSkinBuffer);
         }
         else
         {

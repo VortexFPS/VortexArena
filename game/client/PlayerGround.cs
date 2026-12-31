@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Services;
+using VortexArena.Engine.Collision;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Client;
@@ -36,8 +37,10 @@ internal sealed class PlayerGround
     public bool Rides(Entity player)
     {
         if (!player.OnGround) return false;
-        NVec3 from = player.Origin;
-        TraceResult hit = Api.Trace.Trace(from, NVec3.Zero, NVec3.Zero, from - new NVec3(0, 0, 30), MoveFilter.NoMonsters, player);
+        NVec3 from = player.Origin, to = from - new NVec3(0, 0, 30);
+        // Only a lift, train or door can answer yes, so with none about there is nothing to trace.
+        if (Api.Trace is BoundedGateTracer bounded && !bounded.BrushModelNear(to, from)) return false;
+        TraceResult hit = Api.Trace.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.NoMonsters, player);
         return hit.Fraction < 1f && Moving(hit.Ent);
     }
 
@@ -46,7 +49,9 @@ internal sealed class PlayerGround
     {
         if (Api.Services is null) return null;
         var half = new NVec3(16f, 16f, 0f);
-        TraceResult hit = Api.Trace.Trace(corpse.Origin, -half, half, corpse.Origin - new NVec3(0, 0, 30), MoveFilter.NoMonsters, corpse);
+        NVec3 to = corpse.Origin - new NVec3(0, 0, 30);
+        if (Api.Trace is BoundedGateTracer bounded && !bounded.BrushModelNear(to - half, corpse.Origin + half)) return null;
+        TraceResult hit = Api.Trace.Trace(corpse.Origin, -half, half, to, MoveFilter.NoMonsters, corpse);
         if (hit.StartSolid || hit.Fraction >= 1f || hit.PlaneNormal.Z < 0.99f || hit.Ent is not { Solid: Solid.Bsp } brush) return null;
         NVec3 low = brush.Origin + brush.Mins, high = brush.Origin + brush.Maxs;
         if (brush.Angles != NVec3.Zero || low.X >= high.X || low.Y >= high.Y) return null;
@@ -55,7 +60,9 @@ internal sealed class PlayerGround
 
     private bool Trace(NVec3 from, NVec3 to, out NVec3 point, out NVec3 normal)
     {
-        TraceResult hit = Api.Trace.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.NoMonsters, null);
+        TraceResult hit = Api.Trace is BoundedGateTracer bounded
+            ? bounded.TraceNoMonsters(from, NVec3.Zero, NVec3.Zero, to, null)
+            : Api.Trace.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.NoMonsters, null);
         point = hit.EndPos;
         normal = hit.PlaneNormal;
         return !hit.StartSolid && hit.Fraction < 1f && !Moving(hit.Ent);

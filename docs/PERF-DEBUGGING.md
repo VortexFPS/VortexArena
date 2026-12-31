@@ -139,7 +139,7 @@ Key cvars: `cl_frameprofiler` (`0`/`1`/`2`; defaults to `1` in Debug builds), `c
 | `tools/perf-run.ps1` / `.sh` | One-command release capture + report (`_scratch/perf_<label>.json`); fails loudly if map is missing or degraded |
 | `tools/ab-run.ps1` | Interleaved multi-cell A/B capture driver across two checkouts |
 | `tools/perf-report.py` | Computes percentiles, 1%/0.1% lows, post-load (`pl`) summary, hitch census, and `--diff` |
-| `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` (`catharsis`) and `--heavy` (`space-elevator` + `solarium`, 10 bots) captures |
+| `./vx perf-smoke` (`tools/perf-smoke.*`) | Pre-merge perf gate: headless `ServerTickPerfBench` budgets + optional `--live` (`catharsis`) and `--heavy` (`space-elevator` + `solarium`, 10 bots) captures. On Windows, add `-Quiet` to run the captures muted on a hidden desktop |
 | `dotnet test --filter PerfBench` | Headless micro-benchmarks (`NetSnapshotPerfBench`, `TracePerfBench`, `ServerTickPerfBench`, `BotPerfBench`) |
 | `dotnet-counters` | Live managed allocation rate & GC monitoring on a running Godot PID |
 

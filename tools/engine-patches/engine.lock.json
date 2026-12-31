@@ -274,6 +274,61 @@
         "",
         "Ships in vortex8 (built 2026-12-29, VortexEngine Actions runs 52634532551 and 52637150547 at d0973d58)."
       ]
+    },
+    {
+      "file": "godot-4.6.3-skeleton-bulk-bones.patch",
+      "sha256": "5bd774bfa2ca2b91858e1c51fece559f88965ad0f0b33799ee02302418dc4834",
+      "bytes": 9940,
+      "upstream": "none - deliberate addition: stock RenderingServer only takes one bone per call (skeleton_bone_set_transform)",
+      "drop_at_engine": "never (re-evaluate on engine upgrades: drop it if upstream gains a whole-skeleton setter)",
+      "$comment": [
+        "Adds RenderingServer.skeleton_set_bone_transforms(RID, PackedFloat32Array): every bone of a 3D",
+        "skeleton in one call, twelve floats a bone (the rows of its 3x4 matrix, the layout the skeleton",
+        "buffer already uses). Stock needs one call per bone, and with a render thread each of those is a",
+        "separate command in the queue: about 60 for every posed player on every frame.",
+        "",
+        "CROSS-PLATFORM (servers/rendering/, drivers/gles3/). NO binary marker. The game asks for the method",
+        "by name at start (game/client/SkeletonBones.cs) and sends bone by bone when it is missing, so a",
+        "template without this patch still draws the same players.",
+        "",
+        "Target template: vortex9 (NOT published; vortex8 does not contain it)."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-material-update-list-lock.patch",
+      "sha256": "5a2336c3d85046bf9d69401395757b91f84538a0208213715176d79f7e7b0825",
+      "bytes": 620,
+      "upstream": "https://github.com/godotengine/godot/pull/126394 (commit adf7ee7a, merged 2026-12-14; issue 125309)",
+      "drop_at_engine": "the first engine release that contains PR 126394 (not in the 4.6 branch on 2026-12-29)",
+      "$comment": [
+        "Backport, unchanged. Fixes a hang while a map loads. Godot keeps a list of materials whose values",
+        "changed. Loading threads add to it under a lock, but freeing a material took it off the list without",
+        "that lock (the list element's destructor did it). When the two overlapped, the list kept pointing at",
+        "freed memory, and the render thread then looped over it forever, holding the lock and printing",
+        "'p_elem->_root != this' and 'p_elem->_root' errors. Now the removal takes the lock first.",
+        "",
+        "CROSS-PLATFORM (servers/rendering/renderer_rd/). NO binary marker.",
+        "",
+        "Target template: vortex9 (NOT published; vortex8 does not contain it)."
+      ]
+    },
+    {
+      "file": "godot-4.6.3-memory-total-on-request.patch",
+      "sha256": "6564f785bcd1fb1fc2167632dfc89fd82ef4e6f2ac6e931a5012aa0d6ce05530",
+      "bytes": 1924,
+      "upstream": "none - upstream master still adds up the total every frame (checked 2026-12-29)",
+      "drop_at_engine": "never (re-evaluate on engine upgrades: drop it if upstream stops counting every frame)",
+      "$comment": [
+        "Stock Godot asks the graphics driver layer for the total GPU memory in use on every frame, on the",
+        "render thread, and keeps the answer in case somebody reads it. On Vulkan and D3D12 that walks every",
+        "allocation. This patch adds it up when RENDERING_INFO_VIDEO_MEM_USED is read instead. The texture and",
+        "buffer figures are plain counters and are still copied every frame. The value read is also current",
+        "rather than up to a frame old.",
+        "",
+        "CROSS-PLATFORM (servers/rendering/renderer_rd/). NO binary marker.",
+        "",
+        "Target template: vortex9 (NOT published; vortex8 does not contain it)."
+      ]
     }
   ],
   "unpinned_presets": {

@@ -4,6 +4,8 @@
 #   tools\perf-smoke.ps1 -Live           # + a 30s release-export capture diffed vs the checked-in baseline
 #   tools\perf-smoke.ps1 -Heavy          # + 40s 10-bot release captures on space-elevator (CTF, portals on)
 #                                        #   and solarium (DM, water reflections on)
+#   tools\perf-smoke.ps1 -Live -Quiet    # the same captures, muted and on a hidden desktop: no window, no
+#                                        #   sound, no focus change. Works with -Heavy too.
 #
 # 1) Runs the budget-asserting headless benches (ServerTickPerfBench fails on a >4-5x tick regression).
 # 2) With -Live: a windowed 30s catharsis+bots run via perf-run.ps1, diffed against
@@ -14,7 +16,8 @@
 # NOTE: keep this file pure ASCII - Windows PowerShell 5.1 parses BOM-less scripts as ANSI.
 param(
     [switch]$Live,
-    [switch]$Heavy
+    [switch]$Heavy,
+    [switch]$Quiet  # passed to perf-run.ps1: muted, on a hidden Windows desktop
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -34,7 +37,7 @@ if ($benchExit -ne 0) { Write-Error "perf-smoke FAILED - see output above (missi
 
 function Invoke-LiveCapture([string]$Preset, [string]$Label, [int]$Secs, [string]$MapName) {
     $baseline = Join-Path $root "tools\perf-baselines\$MapName-release.json"
-    $splat = @{ Preset = $Preset; Label = $Label; Secs = $Secs }
+    $splat = @{ Preset = $Preset; Label = $Label; Secs = $Secs; Quiet = $Quiet }
     if (Test-Path $baseline) {
         $splat.Baseline = $baseline
     } else {

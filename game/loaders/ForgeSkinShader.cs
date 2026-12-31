@@ -94,11 +94,6 @@ global uniform float dp_framebuffer;
 global uniform float world_lightmap_scale;
 varying vec3 lightgrid_tc;
 
-// Sides of the detail tiles in model units: paint, cast metal, brushed metal, rubber, webbing, leather, weave,
-// skin. How far each one bends the normal.
-const float TILE[8] = { 5.0, 3.5, 2.5, 1.0, 1.2, 1.4, 1.5, 2.0 };
-const float BEND[8] = { 0.35, 0.3, 0.6, 0.3, 0.7, 0.45, 1.4, 0.4 };
-
 vec3 to_display(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
@@ -192,6 +187,10 @@ void surface(vec2 uv, vec3 t, vec3 b, vec3 n, out vec3 albedo, out vec3 nrm, out
     // A mirror would show every step of an 8-bit normal. Its mesh is fine enough to do without; only grooves count.
     if (glass > 0.5) { tilt *= smoothstep(0.03, 0.12, length(tilt)); }
     if (has_detail && kind < 8) {
+        // Godot 4.6.3 retains the names of global constant arrays after shader disposal.
+        // Tile span and normal strength for paint, cast metal, brushed metal, rubber, webbing, leather, weave, skin.
+        const float TILE[8] = { 5.0, 3.5, 2.5, 1.0, 1.2, 1.4, 1.5, 2.0 };
+        const float BEND[8] = { 0.35, 0.3, 0.6, 0.3, 0.7, 0.45, 1.4, 0.4 };
         float k = span / TILE[kind];
         vec4 d = textureGrad(detail_tex, vec3(uv * k, float(kind)), dFdx(uv) * k, dFdy(uv) * k)
             * (255.0 / 127.0) - 128.0 / 127.0;

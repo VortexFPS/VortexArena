@@ -42,6 +42,39 @@ public class SpectatorOnlyJoinTests
     }
 
     [Fact]
+    public void FreeFlightPressSurvivesReleaseInSameBatchAfterRespawn()
+    {
+        var world = World();
+        var clients = world.Clients;
+        var info = clients.ClientConnect(false, "watcher");
+        var watcher = info.Player;
+        var target = clients.ClientConnect(true, "target").Player;
+        for (int i = 0; i < 200 && Api.Clock.Time <= info.JoinTime + ClientManager.MinSpecTime; i++)
+            world.Frame(SimulationLoop.TicRate);
+        clients.SpectateNext(watcher);
+        target.DeadState = DeadFlag.Dead;
+        clients.ObserverOrSpectatorThink(watcher, false, false);
+        target.DeadState = DeadFlag.No;
+        target.Health = 100;
+        clients.ObserverOrSpectatorThink(watcher, false, false);
+        Assert.Same(target, watcher.Spectatee);
+
+        var batch = new SpectatorButtonBatch();
+        batch.Capture(next: false, freeFlight: true);
+        batch.Capture(next: false, freeFlight: false);
+        clients.ObserverOrSpectatorThink(watcher, false, false, presses: batch.Take());
+        Assert.Null(watcher.Spectatee);
+        Assert.True(watcher.IsObserver);
+        Assert.False(batch.Take().FreeFlight);
+        batch.Capture(next: true, freeFlight: false);
+        clients.ObserverOrSpectatorThink(watcher, false, false, presses: batch.Take());
+        Assert.Same(target, watcher.Spectatee);
+        batch.Capture(next: false, freeFlight: true);
+        clients.ObserverOrSpectatorThink(watcher, false, false, presses: batch.Take());
+        Assert.Null(watcher.Spectatee);
+    }
+
+    [Fact]
     public void PreviousIsOneShotAndRespectsGraceAndServerRestrictions()
     {
         GameWorld world = World();

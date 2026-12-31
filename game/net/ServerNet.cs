@@ -330,6 +330,7 @@ public sealed partial class ServerNet : IDisposable
         public bool PerFrameInput;
         public MovementTimeBudget MoveBudget;
         public int FollowStep;
+        public SpectatorButtonBatch SpectatorButtons;
 
         // The input resolved for the current sim tick + the sim time it was resolved at. GameWorld pulls
         // InputProvider TWICE per tick (movement + the W_WeaponFrame driver); we dequeue/ack only on the first
@@ -1130,6 +1131,9 @@ public sealed partial class ServerNet : IDisposable
     {
         foreach (PeerState st in _peers.Values)
         {
+            var presses = st.SpectatorButtons.Take();
+            int step = st.FollowStep;
+            st.FollowStep = 0;
             if (!st.Accepted || st.Rejected || st.Player is not { IsObserver: true } observer)
                 continue;
             // A REQUIRED mod (sv_mod_required 1): the client watches until it is running the mod. For an
@@ -1137,17 +1141,11 @@ public sealed partial class ServerNet : IDisposable
             if (!ModAllowsPlay(st))
                 continue;
 
-            bool jump = false, attack = false, attack2 = false;
-            if (st.HasLast)
-            {
-                InputButtons b = st.Last.TypedButtons;
-                jump = (b & InputButtons.Jump) != 0;
-                attack = (b & InputButtons.Attack) != 0;
-                attack2 = (b & InputButtons.Attack2) != 0;
-            }
-            int step = st.FollowStep;
-            st.FollowStep = 0;
-            if (!_world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2, step) && st.MustPlay)
+            var buttons = st.HasLast ? st.Last.TypedButtons : InputButtons.None;
+            bool jump = (buttons & InputButtons.Jump) != 0;
+            bool attack = (buttons & InputButtons.Attack) != 0;
+            bool attack2 = (buttons & InputButtons.Attack2) != 0;
+            if (!_world.Clients.ObserverOrSpectatorThink(observer, jump, attack, attack2, step, presses) && st.MustPlay)
             {
                 // The roster has released the seat. Stop sending snapshots during the rejection linger.
                 st.Accepted = false;
@@ -1161,6 +1159,8 @@ public sealed partial class ServerNet : IDisposable
     private static void CaptureFollowStep(PeerState st, Player player, ref InputCommand cmd)
     {
         if (!player.IsObserver) return;
+        st.SpectatorButtons.Capture((cmd.TypedButtons & InputButtons.Attack) != 0,
+            (cmd.TypedButtons & InputButtons.Attack2) != 0);
         int step = player.Spectatee is null ? 0 : SpectatorRules.FollowStep(cmd.Impulse);
         if (step != 0)
             cmd.Impulse = 0; // consumed here, not a change to flight speed

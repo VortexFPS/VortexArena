@@ -3,6 +3,27 @@ using VortexArena.Common.Services;
 
 namespace VortexArena.Server;
 
+/// <summary>Observer actions run once after all simulation ticks for a host frame. Keep taps
+/// separately from the final held state so a release in the same batch also rearms the button.</summary>
+public struct SpectatorButtonBatch
+{
+    public bool Next { get; private set; }
+    public bool FreeFlight { get; private set; }
+
+    public void Capture(bool next, bool freeFlight)
+    {
+        Next |= next;
+        FreeFlight |= freeFlight;
+    }
+
+    public SpectatorButtonBatch Take()
+    {
+        var captured = this;
+        this = default;
+        return captured;
+    }
+}
+
 /// <summary>
 /// The spectator targeting rules — the C# successor to QuakeC's <c>SpectateSet</c>/<c>SpectateNext</c>/
 /// <c>SpectatePrev</c> mutator hooks (the round-mode "spectate-enemies" restriction, e.g. CA

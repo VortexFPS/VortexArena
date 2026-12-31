@@ -543,10 +543,11 @@ public sealed class ClientManager
     /// <param name="jumpHeld">QC PHYS_INPUT_BUTTON_JUMP this tick.</param>
     /// <param name="attackHeld">QC PHYS_INPUT_BUTTON_ATCK this tick (cycle to the next spectatee).</param>
     /// <param name="attack2Held">QC PHYS_INPUT_BUTTON_ATCK2 this tick (drop back to free-fly observing).</param>
+    /// <param name="presses">Buttons pressed by fresh input in this frame, including taps already released.</param>
     /// <param name="followStep">One-shot spectator request, negative for previous and positive for next.</param>
     /// <returns>False if the client is no longer on the roster and its transport should close.</returns>
     public bool ObserverOrSpectatorThink(Player p, bool jumpHeld, bool attackHeld, bool attack2Held = false,
-        int followStep = 0)
+        int followStep = 0, SpectatorButtonBatch presses = default)
     {
         ClientInfo? info = InfoOf(p);
         if (info is null || !info.IsConnected)
@@ -610,7 +611,7 @@ public sealed class ClientManager
         // pre-spawn connect window (before the autojoin) doesn't briefly snap the camera to another player.
         if (!withinGrace)
         {
-            bool nextPressed = info.SpecNextReleased && attackHeld;
+            bool nextPressed = info.SpecNextReleased && (attackHeld || presses.Next);
             info.SpecNextReleased = !attackHeld;
             if (nextPressed || followStep != 0)
             {
@@ -621,11 +622,9 @@ public sealed class ClientManager
                     SpectateNext(p, forward: followStep >= 0);
             }
 
-            if (info.SpecFreeflyReleased)
-            {
-                if (attack2Held) { info.SpecFreeflyReleased = false; StopSpectating(p); }
-            }
-            else if (!attack2Held) { info.SpecFreeflyReleased = true; }
+            if (info.SpecFreeflyReleased && (attack2Held || presses.FreeFlight))
+                StopSpectating(p);
+            info.SpecFreeflyReleased = !attack2Held;
         }
 
         // QC SpectateUpdate keeps the same player through death and respawn. Only a lost

@@ -17314,9 +17314,17 @@ public sealed partial class NetGame : Node3D
     private bool EditorMenuOpen
         => _editorHudShell is { ContextMenu.IsOpen: true };
 
-    /// <summary>True while an editor browser/properties/gallery dialog is up. Modal for the same reason: it owns the keyboard.</summary>
+    internal bool HasUnsavedMapEdits => _editor?.Session?.IsDirty == true || _mapInfoDirty;
+    private bool _mapImportOpen;
+    internal void SetMapImportOpen(bool open)
+    {
+        _mapImportOpen = open;
+        OnEditorHudSettingsStateChanged(open);
+    }
+
+    /// <summary>Modal editor dialogs own the keyboard and pointer.</summary>
     private bool EditorDialogOpen
-        => _editorHudShell is { IsBrowserDialogOpen: true };
+        => _mapImportOpen || _editorHudShell is { IsBrowserDialogOpen: true };
 
     /// <summary>Whether gameplay owns keyboard/mouse input this frame — false whenever a UI owner has it (the DP
     /// key_dest states): the pause/auto-pause, the console, the messagemode chat prompt (key_dest = message:

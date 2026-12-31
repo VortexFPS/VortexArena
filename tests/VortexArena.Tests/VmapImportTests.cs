@@ -37,6 +37,50 @@ public class VmapImportTests
         """;
 
     [Fact]
+    public void BrowseAndImportPreservesSourceAndNeverReplacesAnExistingSave()
+    {
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string source = Path.Combine(folder.FullName, "My Arena.MAP");
+            File.WriteAllText(source, SimpleMap, System.Text.Encoding.UTF8);
+            var warnings = new List<string>();
+            var doc = MapSourceReader.ReadExternal(source, name => name is "My_Arena" or "My_Arena_2", null, warnings);
+            Assert.Empty(warnings);
+            Assert.Equal("My_Arena_3", doc.Manifest.Name);
+            Assert.Equal("My Arena.MAP", doc.Manifest.SourcePath);
+            Assert.Equal(VmapPackage.HashBytes(File.ReadAllBytes(source)), doc.Manifest.SourceHash);
+            Assert.Single(doc.Brushes);
+            string dest = Path.Combine(folder.FullName, doc.Manifest.Name + ".vmap");
+            VmapPackage.Write(doc, dest, overwrite: false);
+            Assert.Single(VmapPackage.Read(dest).Brushes);
+            // Another save can appear between preview and confirmation.
+            doc.Manifest.Name = "different";
+            Assert.Throws<IOException>(() => VmapPackage.Write(doc, dest, overwrite: false));
+            Assert.Equal("My_Arena_3", VmapPackage.Read(dest).Manifest.Name);
+            Assert.Equal(SimpleMap, File.ReadAllText(source));
+            Assert.Empty(folder.GetFiles("*.tmp"));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void BrowseAndImportRejectsNonMapFilesAndMissingWorldspawn()
+    {
+        var warnings = new List<string>();
+        Assert.Throws<InvalidDataException>(() => MapSourceReader.ReadExternal("example.txt", _ => false, null, warnings));
+        var folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(folder.FullName, "empty.map");
+            File.WriteAllText(path, "not a level");
+            Assert.Throws<InvalidDataException>(() => MapSourceReader.ReadExternal(path, _ => false, null, warnings));
+            Assert.Empty(folder.GetFiles("*.vmap"));
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void MapSource_ParsesWorldspawnBrushAndPointEntity()
     {
         var warnings = new List<string>();

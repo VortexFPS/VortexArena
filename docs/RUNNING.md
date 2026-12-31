@@ -161,6 +161,18 @@ Prebuilt releases cover Windows x86_64, Linux x86_64, and macOS universal. `ppc6
 
 ---
 
+### Import a Radiant source map
+
+Choose **Settings → Other → Browse and Import…** or click **Import…** in the editor toolbar.
+The Radiant workspace also offers **File → Browse and Import…**. The console command
+`editor_import` opens the same picker. Select a local `.map`, review the counts and any warnings,
+then choose **Import and Open**. Save outstanding edits before switching maps.
+
+The editor leaves the source in place. If the name is taken, the preview suggests a fresh name
+such as `my_arena_2.vmap`. Use `editor my_arena_2` to reopen the saved copy and `vmap_list` to
+list saves. On Windows they live in `%APPDATA%\Godot\app_userdata\VortexArena\vmaps`.
+The picker reads geometry from the selected file. Textures and models still come from mounted game data.
+
 ## Common Launch Flags
 
 | Flag | Purpose |

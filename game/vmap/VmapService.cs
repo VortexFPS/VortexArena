@@ -54,6 +54,100 @@ public sealed class VmapService
         interp.RegisterCommand("vmap_list", OnList);
     }
 
+    internal bool Browsing { get; private set; }
+
+    // Only a file picker can supply an OS path. Console and config commands can open the
+    // picker, but cannot direct the game to read an arbitrary file or replace a save.
+    internal void Browse(Node owner, Func<string?> blockReason, Action finished, Action<string> open)
+    {
+        Browsing = true;
+        void Finish()
+        {
+            Browsing = false;
+            finished();
+        }
+
+        void ShowError(string message)
+        {
+            Log.Warn($"editor_import: {message}");
+            var error = new AcceptDialog { Title = "Cannot import map", DialogText = message, Exclusive = true };
+            owner.AddChild(error);
+            error.Confirmed += error.QueueFree;
+            error.Canceled += error.QueueFree;
+            error.TreeExited += Finish;
+            error.PopupCentered();
+        }
+
+        if (blockReason() is { } blocked)
+        {
+            ShowError(blocked);
+            return;
+        }
+        var picker = new FileDialog
+        {
+            Name = "MapImportPicker",
+            FileMode = FileDialog.FileModeEnum.OpenFile,
+            Access = FileDialog.AccessEnum.Filesystem,
+            Filters = ["*.map ; Radiant map source"],
+            Title = "Browse and Import",
+            Exclusive = true,
+        };
+        owner.AddChild(picker);
+        picker.CurrentDir = UserPaths.BaseDir;
+        picker.Canceled += () => { picker.QueueFree(); Finish(); };
+        picker.FileSelected += path =>
+        {
+            picker.Hide();
+            picker.QueueFree();
+            try
+            {
+                var warnings = new List<string>();
+                var doc = MapSourceReader.ReadExternal(path,
+                    name => FindPackage(name) is not null || _vfs.Exists($"maps/{name}.bsp") || _vfs.Exists($"maps/{name}.vmap"),
+                    TextureSizeResolver(warnings), warnings);
+                ReportWarnings(warnings);
+                string name = doc.Manifest.Name;
+                string source = Path.GetFileName(path);
+                string summary = $"{source}\n{doc.Brushes.Count} brushes, {doc.Patches.Count} patches, {doc.Entities.Count} entities";
+                if (warnings.Count > 0)
+                    summary += $"\n\n{warnings.Count} import warning(s)\n" + string.Join("\n", warnings.GetRange(0, Math.Min(3, warnings.Count)));
+                summary += $"\n\nOpen a new copy as {name}.vmap?\nThe source and existing saves will stay unchanged.";
+                var confirm = new ConfirmationDialog
+                {
+                    Name = "MapImportPreview", Title = "Import and open map", DialogText = summary,
+                    OkButtonText = "Import and Open", Exclusive = true,
+                };
+                owner.AddChild(confirm);
+                confirm.Canceled += () => { confirm.QueueFree(); Finish(); };
+                confirm.Confirmed += () =>
+                {
+                    confirm.Hide();
+                    confirm.QueueFree();
+                    if (blockReason() is { } reason) { ShowError(reason); return; }
+                    try
+                    {
+                        string dest = OutputPath(name);
+                        VmapPackage.Write(doc, dest, overwrite: false);
+                        Log.Info($"editor_import: imported {source} as {dest}");
+                    }
+                    catch (Exception ex)
+                    {
+                        ShowError(ex.Message);
+                        return;
+                    }
+                    Finish();
+                    open(name);
+                };
+                confirm.PopupCentered();
+            }
+            catch (Exception ex)
+            {
+                ShowError(ex.Message);
+            }
+        };
+        picker.PopupCenteredRatio(0.75f);
+    }
+
     // =============================================================================================
     //  vmap_import
     // =============================================================================================

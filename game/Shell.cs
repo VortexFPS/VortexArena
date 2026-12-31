@@ -504,6 +504,22 @@ public partial class Shell : Node
         {
             var vmaps = new Vmap.VmapService(vfs, MenuState.SharedAssets?.Assets);
             vmaps.RegisterCommands(MenuState.Interp!);
+            MenuState.Interp!.RegisterCommand("editor_import", _ =>
+            {
+                if (vmaps.Browsing) return;
+                var game = _netGame;
+                string? BlockReason() =>
+                    game != _netGame || game is { ServerWorld: null } || _legacyGame is not null
+                        ? "Disconnect from the current server before importing a local map."
+                    : game?.HasUnsavedMapEdits == true
+                        ? "Save your current map and map info before importing another map."
+                    : null;
+                game?.SetMapImportOpen(true);
+                vmaps.Browse(this, BlockReason, () =>
+                {
+                    if (game is not null && IsInstanceValid(game)) game.SetMapImportOpen(false);
+                }, EditorMap);
+            }, "Browse for a Radiant .map file and open a new editable copy");
         }
 
         // `r_missingtextures [map] [-v]` — which of a map's textures will not render. Client-side and local like

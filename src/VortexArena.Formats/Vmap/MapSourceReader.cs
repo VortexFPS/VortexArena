@@ -27,6 +27,28 @@ namespace VortexArena.Formats.Vmap;
 /// </summary>
 public static class MapSourceReader
 {
+    /// <summary>Import a picker-selected file without mounting its directory or storing the user's full path.</summary>
+    public static VmapDocument ReadExternal(string path, Func<string, bool> nameTaken,
+        Func<string, (int Width, int Height)>? textureSize, IList<string> warnings)
+    {
+        if (!Path.GetExtension(path).Equals(".map", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Select a Radiant .map file.");
+        string stem = new string(Path.GetFileNameWithoutExtension(path)
+            .Select(c => char.IsAsciiLetterOrDigit(c) || c == '-' ? c : '_').ToArray()).Trim('_');
+        if (stem.Length == 0) stem = "imported";
+        if (stem.StartsWith("b_", StringComparison.OrdinalIgnoreCase)) stem = "map_" + stem;
+        string name = stem;
+        for (int i = 2; nameTaken(name); i++)
+            name = $"{stem}_{i}";
+
+        byte[] bytes = File.ReadAllBytes(path);
+        var doc = Read(Vfs.VirtualFileSystem.DecodeText(bytes), name, Path.GetFileName(path),
+            VmapPackage.HashBytes(bytes), textureSize, warnings, preserveCompilerSource: true);
+        if (!doc.Entities.Any(e => e.ClassName.Equals("worldspawn", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("The selected map has no worldspawn entity.");
+        return doc;
+    }
+
     /// <summary>Texture size assumed when no resolver is supplied or the image cannot be found.</summary>
     public const int DefaultTextureSize = 64;
 

@@ -163,6 +163,9 @@ public static class EditorRadiantChromeCatalog
         new EditorRadiantMenuSpec("file", "File", new[]
         {
             new EditorRadiantMenuItemSpec(
+                "file.import", "Browse and Import…", "editor_import",
+                "Choose a Radiant .map file and open an editable copy.", EditorIconId.ActionSearch),
+            new EditorRadiantMenuItemSpec(
                 "file.new_room", "New Room Box…", "editor_shape hollow_room",
                 "Opens the Shape Builder with a hollow room shell so you can block out a fresh arena room.",
                 EditorIconId.ModeCreate),

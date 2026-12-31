@@ -123,7 +123,9 @@ public static class VmapPackage
     /// The whole document is serialized BEFORE the existing file is touched: a document that throws part-way
     /// through — and the writer walks every brush, so it can — must not have already replaced the map.
     /// </summary>
-    public static void Write(VmapDocument doc, string path)
+    public static void Write(VmapDocument doc, string path) => Write(doc, path, overwrite: true);
+
+    public static void Write(VmapDocument doc, string path, bool overwrite)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentException.ThrowIfNullOrEmpty(path);
@@ -134,9 +136,16 @@ public static class VmapPackage
         if (!string.IsNullOrEmpty(parent))
             Directory.CreateDirectory(parent);
 
-        string tmp = path + ".tmp";
-        File.WriteAllText(tmp, text, Utf8NoBom);
-        File.Move(tmp, path, overwrite: true);
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, text, Utf8NoBom);
+            File.Move(tmp, path, overwrite);
+        }
+        finally
+        {
+            if (File.Exists(tmp)) File.Delete(tmp);
+        }
     }
 
     /// <summary>

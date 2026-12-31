@@ -360,6 +360,7 @@ public static class EditorCommandFinderModel
         Add("atmosphere.time", "Sky & Weather: Weather over Time", "Map", "Let the weather of the map change in a loop.", "editor_atmosphere time", EditorIconId.SkyWeather, "weather cycle change dynamic storm loop");
 
         // ---- Map & Playtest ----
+        Add("map.import", "Browse and Import…", "Map", "Choose a Radiant .map file and open an editable copy.", "editor_import", EditorIconId.ActionSearch, "file open browse import map radiant");
         Add("map.check", "Check Map Problems", "Map", "Run the live map checker and toggle the clickable Problems panel.", "editor_check_map", EditorIconId.StatusWarning, "problems checker leaks spawns steps doorways lights jumppads");
         Add("map.save", "Save Map", "Map", "Save the current .vmap document to disk.", "editor_save", EditorIconId.ActionSave, "write disk ctrl+s");
         Add("map.playtest", "Toggle Playtest", "Map", "Drop into live gameplay on the edited map or return to editing.", "editor_playtest", EditorIconId.WorkspacePlay, "play test spawn");

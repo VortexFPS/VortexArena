@@ -406,6 +406,7 @@ public class EditorHudH678Tests
             Assert.Contains(EditorWorkspaceInfo.Command(ws), commands);
 
         // Verify key core commands exist
+        Assert.Contains("editor_import", commands);
         Assert.Contains("editor_save", commands);
         Assert.Contains("editor_undo", commands);
         Assert.Contains("editor_redo", commands);

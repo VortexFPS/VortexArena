@@ -43,6 +43,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
 
     private readonly EditorHudChip _problemsChip;
     private readonly EditorHudChip _coEditorsChip;
+    private readonly EditorHudButton _importButton;
     private readonly EditorHudButton _findButton;
     private readonly EditorHudButton _atmosphereButton;
     private readonly EditorHudButton _settingsButton;
@@ -239,6 +240,15 @@ public sealed partial class EditorTopBar : EditorHudPanel
             Visible = false,
         };
         _row.AddChild(_coEditorsChip);
+
+        _importButton = new EditorHudButton("Import…", EditorIconId.ActionSearch, compact: true, scale: HudScale)
+        {
+            Name = "ImportButton",
+            TooltipText = "Browse and Import a Radiant .map file as an editable copy",
+            SizeFlagsVertical = SizeFlags.ShrinkCenter,
+        };
+        _importButton.Pressed += () => RunCommand("editor_import");
+        _row.AddChild(_importButton);
 
         _findButton = new EditorHudButton(
             label: "Find a command",
@@ -475,6 +485,7 @@ public sealed partial class EditorTopBar : EditorHudPanel
         _bspChip.HudScale = s;
         _problemsChip.HudScale = s;
         _coEditorsChip.HudScale = s;
+        _importButton.HudScale = s;
         _findButton.HudScale = s;
         _atmosphereButton.HudScale = s;
         _settingsButton.HudScale = s;

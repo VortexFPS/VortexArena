@@ -698,6 +698,7 @@ public sealed partial class SettingsPage
             S.Button("Every classic setting", "The full settings of the old menu, including some that do nothing in this version.", () => Host.Menu?.Push(new DialogSettings())),
             S.Button("Look up any variable", "Every setting the game has, by its console name.", () => VxCvarListOverlay.Open(Host)),
             S.Button("Map editor", "What the map editor starts with.", () => VxEditorSettingsOverlay.Open(Host)),
+            S.Button("Browse and Import…", "Choose a Radiant .map file to open in the map editor.", () => MenuCommand.Run("editor_import")),
             S.Button("Use the old menu", "Goes back to the classic menu.", () =>
                 Host.Ask("Switch to the old menu?", "To come back here, open Settings there, then Misc, and press Use the Vortex menu.",
                     ("Switch", () => { VxServers.Save(Vx.StyleCvar, "classic"); MenuState.SaveUserConfig(); MenuCommand.Run("menu_restart"); }), ("Stay here", () => { }))),

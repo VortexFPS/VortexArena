@@ -1108,7 +1108,7 @@ public sealed class VirtualFileSystem : IDisposable
         return key.AsSpan(key.Length - lowerExtNoDot.Length).SequenceEqual(lowerExtNoDot);
     }
 
-    private static string DecodeText(byte[] bytes)
+    internal static string DecodeText(byte[] bytes)
     {
         // Honor a UTF-8/UTF-16 BOM if present; otherwise treat as UTF-8 (Xonotic .shader/.cfg are UTF-8).
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)

@@ -176,7 +176,7 @@ public sealed partial class NetGame
         {
             if (!client.TryGetRemoteState(id, out NetEntityState state) || !RemotePlayerStandIns.Concerns(state.Kind))
                 continue;
-            if (!client.SampleRemote(id, now, out var origin, out _))
+            if (!client.SampleRemoteHull(id, now, out var origin))
                 origin = state.Origin;
             others.Place(id, state, origin);
         }

@@ -753,9 +753,18 @@ public static class ClientSettings
     ///   <item><c>cl_stairsmooth_catchuptime</c> (0.1): close a step-sized lag within this time so a fast climb stays
     ///         inside the one-step clamp and never yanks the camera. 0 = fixed-speed (old) behaviour.</item>
     /// </list>
+    /// Both belong to the older smoothers, which are used with <c>cl_stairsmooth_predict 0</c>. With 1, the default,
+    /// <see cref="VortexArena.Net.StairSmoother"/> looks for the next step and climbs at the angle of the stairs.
+    /// <c>cl_stairsmoothspeed 0</c> turns either off.
     /// </summary>
     private static void RegisterStairSmoothDefaults(CvarService c)
     {
+        c.Register("cl_stairsmooth_predict", "1", CvarFlags.None,
+            "look for the next step and climb at the angle of the stairs; 0 = the older smoothing at cl_stairsmoothspeed");
+        c.Register("cl_stairsmooth_time", "0.22", CvarFlags.None,
+            "seconds the view takes to glide over a single step of 16 units");
+        c.Register("cl_stairsmooth_players", "1", CvarFlags.None,
+            "smooth the bodies of other players on stairs as well");
         c.Register("cl_stairsmoothspeed", "200");
         c.Register("cl_stairsmooth_snapspeed", "30");
         c.Register("cl_stairsmooth_catchuptime", "0.1");

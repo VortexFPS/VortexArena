@@ -201,7 +201,8 @@ public sealed record ForgePicture(
     byte[]? Glow,
     byte[]? Shirt,
     byte[]? Pants,
-    byte[]? Marks
+    byte[]? Marks,
+    byte[]? Levels = null
 );
 
 /// <summary>One material slot after the player's choices: linear colour and surface numbers.</summary>
@@ -216,6 +217,10 @@ public struct ForgeInk
     /// <summary>0 keeps its own colour, 1 takes the shirt colour, 2 takes the pants colour, 3 takes the team's
     /// colour in team play and keeps its own otherwise, 4 only leans to the team's hue then.</summary>
     public byte Team;
+
+    /// <summary>What it is in the outfit's team scheme (<see cref="ForgeLook.Band"/>): 0 keeps its own look in team
+    /// play, 1 goes graphite, 2, 3 and 4 take a dark, a middle and the full tone of the team's colour.</summary>
+    public byte Band;
     public bool Coat,
         Cloth;
 
@@ -295,6 +300,7 @@ public static class ForgeLook
     public static ForgeInk[] Inks(ForgeKitInfo kit, ForgeDesign d, string slot)
     {
         var inks = new ForgeInk[Materials.Length];
+        string coverage = d.Team.Contains("Panels") ? Coverage(d) : "";
         // Own colour of this slot first, then the outfit's.
         Vector3? Chosen(string key) =>
             d.Colors.TryGetValue(slot + " " + key, out var own) ? Linear(own)
@@ -379,11 +385,93 @@ public static class ForgeLook
                 ink.Team = 1;
             if (m is "coat" or "mark" && (d.Team.Contains("Whole outfit") || d.Team.Contains(slot)))
                 ink.Team = 2;
-            else if (d.Team.Contains("Panels"))
+            else if (coverage == Classic)
                 ink.Team = (byte)(m == "mark" ? 3 : m is "coat" or "coat3" ? 4 : ink.Team);
+            ink.Band = Band(coverage, m, slot);
+            // A blue face plate on a red player would speak for the other side. Gold and smoke favour nobody.
+            if (m == "visor" && coverage is not ("" or Classic) && !(ink.Color.X >= ink.Color.Y && ink.Color.Y >= ink.Color.Z))
+                ink.Band = 1;
         }
         return inks;
     }
+
+    public const string Classic = "Classic";
+
+    /// <summary>How much of an outfit shows its team, and in how many tones. The names are what designs store; the
+    /// shares are measured from pictures of the finished characters.</summary>
+    public static readonly (string Name, string Says)[] Coverages =
+    [
+        (Classic, "Stencilled panels; the rest only leans to the team's hue"),
+        ("Plates", "About half: armor in the team's color, everything else graphite"),
+        ("Three-tone", "Bright head and chest, middle limbs, dark suit and straps, graphite joints"),
+        ("Bold", "About three quarters: bright armor over a darker team suit"),
+        ("Full", "Nearly everything, for the highest visibility"),
+    ];
+
+    public static string Coverage(ForgeDesign d) => d.Pick("Team coverage") is { Length: > 0 } own ? own : "Bold";
+
+    /// <summary>The place of one material in a team scheme (see <see cref="ForgeInk.Band"/>). Whole pieces take one
+    /// tone, never single panels, so that a figure reads as one colour from far away.</summary>
+    public static byte Band(string coverage, string material, string slot)
+    {
+        const byte graphite = 1, dark = 2, middle = 3, bright = 4;
+        bool plate = material is "coat" or "mark", strap = material is "nylon" or "leather",
+            gear = strap || material is "metal" or "steel" or "rubber";
+        bool end = slot is "Gauntlets" or "Boots";
+        plate |= material == "coat3" && slot == "Helmet"; // a hood is the head, and the head is what people look for
+        if (!plate && !gear && material is not ("coat2" or "coat3" or "accent" or "suit"))
+            return 0; // glass, lamps, prints and whatever is alive
+        return coverage switch
+        {
+            "Plates" => plate || material is "coat2" or "accent" ? bright : graphite,
+            "Three-tone" => material switch
+            {
+                _ when strap => dark,
+                _ when gear => graphite,
+                "accent" => bright,
+                _ when plate && slot == "Helmet" => bright,
+                "suit" or "coat3" => dark,
+                _ when end => dark,
+                "coat2" => middle,
+                _ => slot is "Arms" or "Waist" or "Thighs" or "Knees" or "Shins" ? middle : bright,
+            },
+            "Bold" => material switch
+            {
+                _ when strap => dark,
+                _ when gear => graphite,
+                _ when plate => bright,
+                "suit" or "coat3" => middle,
+                _ => bright,
+            },
+            "Full" => material switch
+            {
+                _ when strap => middle,
+                _ when gear => graphite,
+                _ => bright,
+            },
+            _ => 0,
+        };
+    }
+
+    /// <summary>The same for everyday clothes, which have no materials, only places on the body.</summary>
+    public static byte Worn(string coverage, string slot)
+    {
+        bool top = slot is "Top" or "Suit" or "Hat", bottom = slot == "Bottom";
+        bool under = slot is "Under top" or "Under bottom" or "Socks", end = slot is "Shoes" or "Gloves" or "Knee pads";
+        if (!top && !bottom && !under && !end)
+            return 0;
+        return coverage switch
+        {
+            "Plates" => (byte)(top ? 4 : 1),
+            "Three-tone" => (byte)(top ? 4 : bottom ? 3 : slot == "Knee pads" ? 1 : 2),
+            "Bold" => (byte)(top ? 4 : end ? 1 : 3),
+            "Full" => (byte)(end ? 3 : 4),
+            _ => 0,
+        };
+    }
+
+    /// <summary>How light each tone is, as a share of the team's colour in linear light.</summary>
+    public static float Level(byte band) => band switch { 4 => .88f, 3 => .36f, 2 => .12f, _ => .3f };
 
     /// <summary>The palettes of one sheet (<see cref="ForgeMesh.Armor"/>, <see cref="ForgeMesh.Garment"/> or
     /// <see cref="ForgeMesh.Gear"/>), one for each of its slots.</summary>
@@ -416,16 +504,18 @@ public static class ForgeLook
         : outfit.SuitId;
 
     /// <summary>The two masks of a picture as one: red always takes the player's colour, green only when it is a
-    /// team's (see ForgeSkinShader). Null when the picture has neither.</summary>
+    /// team's, and blue is how light the team's colour is there (see ForgeSkinShader). Null when the picture has neither.</summary>
     public static byte[]? PantsAndMarks(ForgePicture p)
     {
         if (p.Pants == null && p.Marks == null)
             return null;
         var both = new byte[p.Size * p.Size * 3];
         for (int i = 0; i < p.Size * p.Size; i++)
-            (both[3 * i], both[3 * i + 1]) = (p.Pants?[i] ?? 0, p.Marks?[i] ?? 0);
+            (both[3 * i], both[3 * i + 1], both[3 * i + 2]) = (p.Pants?[i] ?? 0, p.Marks?[i] ?? 0, p.Levels?[i] ?? 0);
         return both;
     }
+
+    private static readonly Vector3 Luma = new(.3f, .55f, .15f);
 
     private static Vector3 Darker(Vector3 chosen, Vector3 dark, Vector3 main)
     {
@@ -647,6 +737,7 @@ public static class ForgeLook
             Shirt,
             Pants,
             Mark,
+            Level,
             Shade,
             Depth;
         public byte Detail;
@@ -662,6 +753,7 @@ public static class ForgeLook
             both.Shirt += (over.Shirt - Shirt) * cover;
             both.Pants += (over.Pants - Pants) * cover;
             both.Mark += (over.Mark - Mark) * cover;
+            both.Level += (over.Level - Level) * cover;
             both.Shade += (over.Shade - Shade) * cover;
             both.Depth += (over.Depth - Depth) * cover;
             if (cover > .5f)
@@ -718,7 +810,8 @@ public static class ForgeLook
             glow = large ? [] : new byte[size * size * 3],
             shirt = new byte[size * size],
             pants = new byte[size * size],
-            marks = new byte[size * size];
+            marks = new byte[size * size],
+            levels = new byte[size * size];
         // How far paint is worn away at each texel, for the relief of chips and scratches.
         var depth = new float[size * size];
         var glass = new bool[size * size];
@@ -727,7 +820,8 @@ public static class ForgeLook
         bool anyGlow = false,
             anyShirt = false,
             anyPants = false,
-            anyMarks = false;
+            anyMarks = false,
+            anyLevels = false;
         Parallel.For(
             0,
             size,
@@ -814,6 +908,7 @@ public static class ForgeLook
                         dab.Shirt += one.Shirt * f;
                         dab.Pants += one.Pants * f;
                         dab.Mark += one.Mark * f;
+                        dab.Level += one.Level * f;
                         dab.Shade += one.Shade * f;
                         dab.Depth += one.Depth * f;
                         if (share[i] > most)
@@ -840,6 +935,12 @@ public static class ForgeLook
                         marks[at] = (byte)(Math.Min(dab.Mark, 1) * 255);
                         anyMarks = true;
                     }
+                    if (dab.Level > 0)
+                    {
+                        // By square root, for the dark tones; zero would say that the picture has no levels.
+                        levels[at] = (byte)Math.Clamp(MathF.Sqrt(Math.Min(dab.Level, 1)) * 255, 8, 255);
+                        anyLevels = true;
+                    }
                     orm[4 * at] = (byte)(Math.Clamp(dab.Shade, 0, 1) * 255);
                     orm[4 * at + 1] = (byte)(Math.Clamp(dab.Rough, .04f, 1) * 255);
                     orm[4 * at + 2] = (byte)(Math.Clamp(dab.Metal, 0, 1) * 255);
@@ -865,7 +966,8 @@ public static class ForgeLook
             anyGlow ? glow : null,
             anyShirt ? shirt : null,
             anyPants ? pants : null,
-            anyMarks ? marks : null
+            anyMarks ? marks : null,
+            anyLevels ? levels : null
         );
     }
 
@@ -1211,6 +1313,8 @@ public static class ForgeLook
                 dab.Shade = MathF.Pow(shade, .3f);
                 // Glass is seated in its frame: a dark line runs round it.
                 dab.Color *= .35f + .65f * Step(lamp, 0, .22f);
+                if (ink.Band == 1)
+                    (dab.Mark, dab.Level) = (.5f, Level(1));
                 return dab;
             }
             if (ink.Hollow)
@@ -1272,6 +1376,13 @@ public static class ForgeLook
             color = Vector3.Lerp(color, new(.070f, .071f, .073f), dust);
             rough += (.88f - rough) * dust;
             metal *= 1 - .6f * dust;
+            if (ink.Band != 0)
+            {
+                // Team paint wears like the paint it stands for: folds, dirt, patterns and rubbed edges show in it.
+                float own = Vector3.Dot(color, Luma) / Math.Max(Vector3.Dot(ink.Color, Luma), .004f);
+                dab.Mark = ink.Band == 1 ? .5f : 1 - .5f * bare;
+                dab.Level = Level(ink.Band) * (ink.Band == 1 ? 1 : Math.Clamp(MathF.Pow(own, .8f), .12f, 1.2f));
+            }
             if (ink.Team != 0)
             {
                 // The game adds the player's colour times this mask, so the paint itself goes black here.
@@ -1282,7 +1393,7 @@ public static class ForgeLook
                 {
                     dab.Pants = tone * .8f;
                     // What is left of the paint keeps no hue: orange under a blue team would show as purple.
-                    color = Vector3.Lerp(new(Vector3.Dot(color, new(.3f, .55f, .15f))), color, bare) * (1 - tone);
+                    color = Vector3.Lerp(new(Vector3.Dot(color, Luma)), color, bare) * (1 - tone);
                 }
             }
             dab.Color = color;

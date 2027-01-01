@@ -44,7 +44,7 @@ public sealed class ForgeBuiltins : IGeneratedFiles
 {
     /// <summary>Part of the texture names. Raise it when the same recipe starts to give other pictures (new kit art, or
     /// other painting), or players keep the compressed copies of the old ones.</summary>
-    private const int Art = 1;
+    private const int Art = 3;
 
     private const int KeptModels = 10,
         KeptSheets = 12;

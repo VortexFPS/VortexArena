@@ -182,7 +182,7 @@ public sealed class ForgeCatalog
             "Markings",
         ],
         ["Armor"] = ["Undersuit", .. ForgeKit.Slots],
-        ["Team"] = [.. Signals, "Badge place"],
+        ["Team"] = ["Team coverage", .. Signals, "Badge place"],
     };
 
     public ForgeCatalog(VirtualFileSystem vfs)
@@ -514,6 +514,7 @@ public sealed class ForgeCatalog
             "Splinter",
             "Racing stripe"
         );
+        Items["Team coverage"] = ForgeLook.Coverages.Select(x => new[] { x.Name, x.Name }).ToList();
         Add("Finish", "Matte", "Satin", "Lacquer", "Brushed metal");
         Add("Under top", "Training", "Long sleeve", "High collar");
         Add("Under bottom", "Sprint", "Cycling", "Leggings");
@@ -673,6 +674,7 @@ public sealed class ForgeCatalog
         };
         foreach (string slot in Signals.Where(civilian.Team.Contains))
             civilian.Parts[slot] = "On";
+        civilian.Parts["Stance"] = "Easy"; // somebody in a T-shirt does not wait for a fight with empty hands
         Presets.Add(Civilian, civilian);
         _him = civilian.Copy();
         _him.Shape["Build"] = 90;

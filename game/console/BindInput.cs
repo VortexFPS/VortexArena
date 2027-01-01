@@ -302,12 +302,12 @@ public static class BindInput
     // ---- key encoding (canonical strings shared with KeyBindings; edge-independent) ----------------------
 
     // The display backend is fixed for the process, but the desktop keyboard layout can change.
-    private static readonly bool Headless = DisplayServer.GetName() == "headless";
+    private static readonly bool NoLayout = DisplayServer.GetName() == "headless" || System.OperatingSystem.IsBrowser();
 
     internal static Key ResolveKeycode(InputEventKey key)
     {
-        // Headless events supply a logical keycode. Godot has no keyboard layout to query there.
-        if (Headless || key.PhysicalKeycode == Key.None)
+        // Headless and browser events supply a logical keycode. Godot has no keyboard layout to query there.
+        if (NoLayout || key.PhysicalKeycode == Key.None)
             return key.Keycode;
         Key code = DisplayServer.KeyboardGetKeycodeFromPhysical(key.PhysicalKeycode);
         return code == Key.None ? key.Keycode : code;

@@ -288,6 +288,7 @@ public sealed partial class DpAudio : Node
         if (_playback is null || OfflineFrames > 0) return;
         _capacity = _playback.GetFramesAvailable();
         _running = true;
+        if (VortexArena.Common.HostThreads.Single) return; // _Process fills the queue
         _thread = new System.Threading.Thread(MixLoop) { IsBackground = true, Name = "DpMixer", Priority = ThreadPriority.AboveNormal };
         _thread.Start();
     }
@@ -375,6 +376,26 @@ public sealed partial class DpAudio : Node
         if (!OperatingSystem.IsWindows()) return IntPtr.Zero;
         try { return CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, 0x1F0003 /* TIMER_ALL_ACCESS */); }
         catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return IntPtr.Zero; }
+    }
+
+    private float[]? _frameMixed;
+    private Vector2[]? _frameFrames;
+
+    /// <summary>One thread: keep about 90 ms queued from the frame, since a frame may be late.</summary>
+    private void FillQueueFromFrame()
+    {
+        if (!_running || _playback is not { } playback) return;
+        float[] mixed = _frameMixed ??= new float[Block * 2];
+        Vector2[] frames = _frameFrames ??= new Vector2[Block];
+        int free = playback.GetFramesAvailable();
+        if (free > _capacity) _capacity = free;
+        int target = Math.Min(MixRate * 9 / 100, _capacity - Block), queued;
+        for (int guard = 64; guard > 0 && (queued = _capacity - playback.GetFramesAvailable()) < target && playback.CanPushBuffer(Block); guard--)
+        {
+            MixInto(mixed, Block, queued);
+            for (int i = 0; i < Block; i++) frames[i] = new Vector2(mixed[i * 2], mixed[i * 2 + 1]);
+            playback.PushBuffer(frames);
+        }
     }
 
     private void MixLoop()
@@ -607,6 +628,7 @@ public sealed partial class DpAudio : Node
     private double _sinceSave;
     public override void _Process(double delta)
     {
+        if (VortexArena.Common.HostThreads.Single) FillQueueFromFrame();
         long now = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: mixer latency measurement / the output path fallback timer; never what is mixed
         if (s_silent && !AudioServer.IsBusMute(0)) AudioServer.SetBusMute(0, true);
         if (Direct && !_directConfirmed)

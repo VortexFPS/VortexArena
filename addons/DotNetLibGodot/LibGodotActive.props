@@ -1,0 +1,43 @@
+<Project>
+  <PropertyGroup>
+    <LibGodotTemplateName>editor</LibGodotTemplateName>
+    <LibGodotTemplateName Condition="'$(Configuration)' == 'ExportDebug'">template_debug</LibGodotTemplateName>
+    <LibGodotTemplateName Condition="'$(Configuration)' == 'ExportRelease'">template_release</LibGodotTemplateName>
+
+    <LibGodotStaticExt>a</LibGodotStaticExt>
+    <LibGodotStaticExt Condition="'$(GodotTargetPlatform)' == 'windows'">lib</LibGodotStaticExt>
+
+    <LibGodotSharedExt>so</LibGodotSharedExt>
+    <LibGodotSharedExt Condition="'$(GodotTargetPlatform)' == 'windows'">dll</LibGodotSharedExt>
+    <LibGodotSharedExt Condition="'$(GodotTargetPlatform)' == 'macos'">dylib</LibGodotSharedExt>
+    <LibGodotSharedExt Condition="'$(GodotTargetPlatform)' == 'ios'">dylib</LibGodotSharedExt>
+
+    <LibGodotExt Condition="'$(LibGodotLibraryType)' == 'static'">$(LibGodotStaticExt)</LibGodotExt>
+    <LibGodotExt Condition="'$(LibGodotLibraryType)' == 'shared'">$(LibGodotSharedExt)</LibGodotExt>
+    
+    <LibGodotArch>x86_64</LibGodotArch>
+    <LibGodotArch Condition="'$(GodotTargetPlatform)' == 'macos'">arm64</LibGodotArch>
+    <LibGodotArch Condition="'$(GodotTargetPlatform)' == 'android'">arm64</LibGodotArch>
+    <LibGodotArch Condition="'$(GodotTargetPlatform)' == 'ios'">arm64</LibGodotArch>
+    <LibGodotArch Condition="'$(GodotTargetPlatform)' == 'web'">wasm32</LibGodotArch>
+
+    <LibGodotPlatformDir>$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), 'platform', $(GodotTargetPlatform)))</LibGodotPlatformDir>
+    <LibGodotDefaultPlatformDir>$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), 'platform', 'default'))</LibGodotDefaultPlatformDir>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <LibGodotSetOutputType>true</LibGodotSetOutputType> <!-- For CLI and ProjectReference use. -->
+    <LibGodotSetPublishDir>true</LibGodotSetPublishDir>
+    <LibGodotSetDebugSymbols>true</LibGodotSetDebugSymbols>
+
+    <LibGodotDisableMain>false</LibGodotDisableMain>
+    <LibGodotDirPath></LibGodotDirPath>
+    <LibGodotCopyEditorAssemblies>false</LibGodotCopyEditorAssemblies>
+
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks> <!-- required -->
+    <DefineConstants>$(DefineConstants);LIBGODOT_ENABLED</DefineConstants>
+  </PropertyGroup>
+
+  <Import Project="$(LibGodotPlatformDir)LibGodotPlatform.props" Condition="Exists('$(LibGodotPlatformDir)LibGodotPlatform.props')" />
+  <Import Project="$(LibGodotDefaultPlatformDir)LibGodotPlatform.props" Condition="!Exists('$(LibGodotPlatformDir)LibGodotPlatform.props')" />
+</Project>

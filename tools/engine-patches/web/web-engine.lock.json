@@ -3,7 +3,7 @@
     "version": "4.7.2",
     "upstream_tag": "4.7.2-stable",
     "revision": "ed1daf0bf001b61586d9930840f2f1394092c079",
-    "patched_tree": "dff6e3a40afcab595f3788b483ebfd8392a51d3c"
+    "patched_tree": "47a7ae408a8316518cad9afed02489091284b6f9"
   },
   "libgodot": {
     "pr": 123930,
@@ -34,6 +34,10 @@
     {
       "file": "dotnet10-web-template.patch",
       "sha256": "34cc95e1ed46f6b546d5b4bb8535754045aa1c97550f7d96660d107b4f097bcd"
+    },
+    {
+      "file": "browser-fixes-4.7.2.patch",
+      "sha256": "fad86ff33cd407ab53dccd1880f7b1eeeb08569dec3669b840207438389c8f60"
     }
   ]
 }

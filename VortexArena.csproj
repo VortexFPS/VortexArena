@@ -1,4 +1,19 @@
-<Project Sdk="Godot.NET.Sdk/4.6.3">
+<Project Sdk="Godot.NET.Sdk/4.7.2">
+  <!-- The browser build (docs/WEB.md): with LibGodotLibraryType=static the engine is linked into the .NET
+       module. Without that property these imports do nothing. -->
+  <Import Project="addons/DotNetLibGodot/LibGodot.props" />
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'browser-wasm'">
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <WasmEnableThreads>false</WasmEnableThreads>
+    <!-- VortexAot=false links the interpreter only: slow in play, quick to build. -->
+    <RunAOTCompilation Condition="'$(VortexAot)' != 'false'">true</RunAOTCompilation>
+    <DebugType>portable</DebugType>
+    <PublishReadyToRun>false</PublishReadyToRun>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <WasmEmitSymbolMap>true</WasmEmitSymbolMap>
+    <!-- A trimmed build turns this off; the menu stage, the characters and the wardrobe are read by reflection. -->
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
   <!-- The Godot host is the client and dedicated server entry point.
        Keep this SDK aligned with the pinned desktop templates. The candidate editor updates the
        SDK version in a separate source tree for qualification. -->
@@ -25,7 +40,7 @@
        ExportRelease, a RID-targeted `dotnet publish` — R2R needs a RID), so the editor/Debug build and the
        tests are unaffected. Tiered compilation stays ON: R2R images are tier-0 quality and tiering re-JITs hot
        methods to tier-1 in the background, so DON'T disable it globally (planning/PERFORMANCE_REPORT.md A5/A1.4). -->
-  <PropertyGroup Condition="'$(Configuration)' == 'ExportRelease'">
+  <PropertyGroup Condition="'$(Configuration)' == 'ExportRelease' and '$(RuntimeIdentifier)' != 'browser-wasm'">
     <PublishReadyToRun>true</PublishReadyToRun>
   </PropertyGroup>
   <!-- ...with ONE documented exception. ReadyToRun compiles IL to native at publish time, which needs a
@@ -76,6 +91,7 @@
          artifacts directory there holds obj/**/*.AssemblyInfo.cs for every library, and compiled into the host
          those are duplicate assembly attributes: the host build then fails on files nobody wrote. -->
     <Compile Remove="_scratch/**/*.cs" />
+    <Compile Remove="addons/**/*.cs" Condition="'$(LibGodotLibraryType)' == ''" />
     <Compile Remove=".godot/**/*.cs" />
     <Compile Remove="obj/**/*.cs" />
     <Compile Remove="bin/**/*.cs" />
@@ -104,4 +120,5 @@
   <ItemGroup>
     <ProjectReference Include="src\VortexArena.SourceGen\VortexArena.SourceGen.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
+  <Import Project="addons/DotNetLibGodot/LibGodot.targets" />
 </Project>

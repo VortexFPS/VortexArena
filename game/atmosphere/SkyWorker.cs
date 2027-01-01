@@ -101,13 +101,14 @@ internal sealed class SkyWorker : IDisposable
             _next = _current = new Request(values.Clone(), size, settle);
             _done?.Drop();
             _done = null;
-            if (_thread is null)
+            if (_thread is null && !VortexArena.Common.HostThreads.Single)
             {
                 _thread = new Thread(Work) { IsBackground = true, Name = "sky", Priority = ThreadPriority.BelowNormal };
                 _thread.Start();
             }
         }
-        _wake.Set();
+        if (VortexArena.Common.HostThreads.Single) Work();
+        else _wake.Set();
     }
 
     /// <summary>The newest finished picture, once.</summary>
@@ -161,6 +162,7 @@ internal sealed class SkyWorker : IDisposable
                 }
                 if (job is null)
                 {
+                    if (VortexArena.Common.HostThreads.Single) return;
                     if (!_wake.WaitOne(baker is null ? Timeout.Infinite : IdleMs) && baker is not null)
                     {
                         baker.Dispose();   // give the memory back while nobody edits a sky
@@ -196,7 +198,7 @@ internal sealed class SkyWorker : IDisposable
                             continue;
                     }
                     job.Stage = "Preparing detailed sky";
-                    if (job.Settle && cancel.WaitHandle.WaitOne(SettleMs))
+                    if (!VortexArena.Common.HostThreads.Single && job.Settle && cancel.WaitHandle.WaitOne(SettleMs))
                         continue;
                     if (refused || (baker ??= SkyBaker.TryCreate()) is null)
                     {
@@ -208,7 +210,7 @@ internal sealed class SkyWorker : IDisposable
                     if (!job.Settle)
                         baker!.ReleaseScope(); // free 150-272 MB terrain intermediates immediately after one-shot bake
                     Publish(job, fine, cancel);
-                    if (!job.Settle || !cancel.WaitHandle.WaitOne(SettleMs * 4))
+                    if (!VortexArena.Common.HostThreads.Single && (!job.Settle || !cancel.WaitHandle.WaitOne(SettleMs * 4)))
                         SkyStore.Keep(job.Values, job.Size, fine, cancel);
                 }
                 catch (OperationCanceledException)

@@ -42,6 +42,13 @@ public sealed class SerialDecodeQueue
     public bool Post(Action job, bool urgent)
     {
         ArgumentNullException.ThrowIfNull(job);
+        if (VortexArena.Common.HostThreads.Single)
+        {
+            if (_stopping) return false;
+            try { job(); }
+            catch (Exception ex) { _failed?.Invoke(ex); }
+            return true;
+        }
         lock (_gate)
         {
             if (_stopping) return false;

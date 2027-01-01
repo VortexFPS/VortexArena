@@ -1185,6 +1185,7 @@ public static class ClientSettings
         // the [external?] rest-stall class (the compositor half is vid_fullscreen 2). Deliberately NOT High:
         // High can starve audio/driver threads and feels worse, not better. sys_priority_boost 0 opts out.
         // Idempotent per apply; silently ignored where the OS denies it.
+        if (!VortexArena.Common.HostThreads.Browser)
         try
         {
             var proc = System.Diagnostics.Process.GetCurrentProcess();

@@ -123,7 +123,7 @@ public sealed class AssetSystem
     // here so map-loading workers never have to query the display or render server.
     internal bool UsesDummyTextureStorage { get; } =
         DisplayServer.GetName() == "headless" && RenderingServer.GetRenderingDevice() is null;
-    internal bool SupportsParallelTextureUploads => !UsesDummyTextureStorage;
+    internal bool SupportsParallelTextureUploads => !VortexArena.Common.HostThreads.Single && !UsesDummyTextureStorage;
 
     /// <summary>The virtual filesystem this facade reads assets from.</summary>
     public VirtualFileSystem Vfs => _vfs;
@@ -2086,7 +2086,7 @@ public sealed class AssetSystem
             {
                 Texture2D? tex;
                 bool published;
-                _loadUploadGate.Wait();
+                Enter(_loadUploadGate);
                 try
                 {
                     lock (_textureCacheGate)
@@ -2112,7 +2112,7 @@ public sealed class AssetSystem
                     lock (_textureCacheGate)
                         published = PublishTextureLocked(vpath, tex, contentKey, generation, onlyIfAbsent: true);
                 }
-                finally { _loadUploadGate.Release(); }
+                finally { Leave(_loadUploadGate); }
 
                 // Defer image.GetData() + disk write onto the BelowNormal DDS writer threads so high-priority
                 // load workers never spend ~1.2s copying 460 MB C++->C# during cold loads.
@@ -2392,6 +2392,17 @@ public sealed class AssetSystem
     private static readonly System.Threading.SemaphoreSlim _ddsWriteSlots = new(512, 512);
     private static int _ddsWriterStarted;
     private static readonly System.Threading.SemaphoreSlim _loadUploadGate = new(2, 2);
+
+    // A browser has one thread: nobody to keep out, and no way to wait.
+    private static void Enter(System.Threading.SemaphoreSlim gate)
+    {
+        if (!VortexArena.Common.HostThreads.Browser) gate.Wait();
+    }
+
+    private static void Leave(System.Threading.SemaphoreSlim gate)
+    {
+        if (!VortexArena.Common.HostThreads.Browser) gate.Release();
+    }
 
     private static void EnsureDdsWriterThread()
     {
@@ -3094,7 +3105,7 @@ public sealed class AssetSystem
         {
             gate = _compressGate ??= new System.Threading.SemaphoreSlim(BudgetWidth, BudgetWidth);
         }
-        gate.Wait();
+        Enter(gate);
         bool shouldSaveDds = false;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: BC7 texture compression telemetry counter // capture-audit: texture-encode timing for the load report
         try { shouldSaveDds = MaybeCompressCore(vpath, image, cacheRoot); }
@@ -3112,7 +3123,7 @@ public sealed class AssetSystem
                 if (_compressWallFirst == 0 || t0 < _compressWallFirst) _compressWallFirst = t0;
                 if (t1 > _compressWallLast) _compressWallLast = t1;
             }
-            gate.Release();
+            Leave(gate);
         }
         if (deferDdsSave)
             return shouldSaveDds;
@@ -3285,7 +3296,12 @@ public sealed class AssetSystem
                 return;
             }
 
-            if (_ddsWriteSlots.Wait(0))
+            if (VortexArena.Common.HostThreads.Browser)
+            {
+                onComplete?.TrySetResult(false); // no cache directory worth filling
+                return;
+            }
+            if (!VortexArena.Common.HostThreads.Single && _ddsWriteSlots.Wait(0))
             {
                 EnsureDdsWriterThread();
                 System.Threading.Interlocked.Increment(ref _pendingDdsSaves);
@@ -3311,7 +3327,7 @@ public sealed class AssetSystem
     {
         try
         {
-            if (_ddsWriteSlots.Wait(0))
+            if (!VortexArena.Common.HostThreads.Single && _ddsWriteSlots.Wait(0))
             {
                 EnsureDdsWriterThread();
                 if (!alreadyCounted)
@@ -4392,7 +4408,7 @@ public sealed class AssetSystem
     private static Image? DecodeTga(byte[] bytes, int length, string vpath)
     {
         // Primary: our own decoder (handles the full Xonotic TGA spread, RLE included).
-        Image? img = TgaDecoder.Decode(bytes, length);
+        Image? img = length > 4 && bytes[0] == 'R' && bytes[1] == 'I' ? null : TgaDecoder.Decode(bytes, length);
         if (img != null)
             return img;
 
@@ -4400,6 +4416,8 @@ public sealed class AssetSystem
         // marshals the whole array, so the (rare) fallback needs an exact-length copy of the pooled buffer.
         var exact = new byte[length];
         Array.Copy(bytes, exact, length);
+        if (length > 12 && exact[0] == 'R' && exact[1] == 'I' && exact[2] == 'F' && exact[3] == 'F')
+            return LoadViaGodot(exact, isPng: false, vpath); // WebP under the picture's own name
         var godot = new Image();
         if (godot.LoadTgaFromBuffer(exact) == Error.Ok)
             return godot;
@@ -4411,7 +4429,9 @@ public sealed class AssetSystem
     private static Image? LoadViaGodot(byte[] bytes, bool isPng, string vpath)
     {
         var img = new Image();
-        Error err = isPng ? img.LoadPngFromBuffer(bytes) : img.LoadJpgFromBuffer(bytes);
+        Error err = bytes.Length > 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+            ? img.LoadWebpFromBuffer(bytes) // the browser's pack stores WebP under the picture's own name
+            : isPng ? img.LoadPngFromBuffer(bytes) : img.LoadJpgFromBuffer(bytes);
         if (err == Error.Ok)
             return img;
         GD.PrintErr($"[AssetSystem] failed to decode image '{vpath}' ({err}).");

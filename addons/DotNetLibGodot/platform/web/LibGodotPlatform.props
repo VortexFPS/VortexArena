@@ -1,0 +1,29 @@
+<Project>
+  <PropertyGroup>
+    <WasmBundlerFriendlyBootConfig>false</WasmBundlerFriendlyBootConfig>
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+
+    <WasmBuildNative>true</WasmBuildNative> <!-- required -->
+    <UseMonoRuntime>true</UseMonoRuntime> <!-- required -->
+    <SelfContained>true</SelfContained> <!-- required -->
+    <WasmEnableExceptionHandling>true</WasmEnableExceptionHandling> <!-- required -->
+
+    <WasmEnableSIMD>true</WasmEnableSIMD> <!-- -msimd128 -->
+    <WasmInitialHeapSize>48MB</WasmInitialHeapSize> <!-- -sINITIAL_MEMORY= -->
+    <EmccStackSize>5120KB</EmccStackSize> <!-- -sSTACK_SIZE= -->
+    <EmccEnvironment>web,worker</EmccEnvironment>  <!-- -sENVIRONMENT= -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <LibGodotEmccExtraLDFlag Include="-sMAX_WEBGL_VERSION=2" />
+    <LibGodotEmccExtraLDFlag Include="-sSUPPORT_LONGJMP=wasm" />
+    <LibGodotEmccExtraLDFlag Include="-sOFFSCREEN_FRAMEBUFFER=1" />
+    <LibGodotEmccExtraLDFlag Include="-sGL_ENABLE_GET_PROC_ADDRESS=0" />
+    <LibGodotEmccExtraLDFlag Include="-sALLOW_MEMORY_GROWTH=1" />
+    <LibGodotEmccExtraLDFlag Include="-Wl,-u,_emscripten_run_callback_on_thread" />
+    <LibGodotEmccExtraLDFlag Include="-sGL_WORKAROUND_SAFARI_GETCONTEXT_BUG=0" />
+    <LibGodotEmccExtraLDFlag Include="-lidbfs.js" />
+  </ItemGroup>
+</Project>

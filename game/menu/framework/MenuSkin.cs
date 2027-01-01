@@ -878,6 +878,7 @@ public static class MenuSkin
                 img = new Godot.Image();
                 Error err = ext switch
                 {
+                    _ when bytes.Length > 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' => img.LoadWebpFromBuffer(bytes),
                     "png" => img.LoadPngFromBuffer(bytes),
                     "jpg" or "jpeg" => img.LoadJpgFromBuffer(bytes),
                     _ => img.LoadTgaFromBuffer(bytes),

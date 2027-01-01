@@ -1223,6 +1223,7 @@ public sealed partial class ServerNet : IDisposable
     {
         if (_master is not null)
             return; // already discoverable (EnableMasterServer bound a link)
+        if (VortexArena.Common.HostThreads.Browser) return; // no UDP sockets
         for (int candidate = gamePort + 1; candidate <= gamePort + 8; candidate++)
         {
             try
@@ -1245,6 +1246,7 @@ public sealed partial class ServerNet : IDisposable
 
     public void EnableMasterServer(IEnumerable<string> masters, int port)
     {
+        if (VortexArena.Common.HostThreads.Browser) return; // no UDP sockets
         bool freshLink = _master is null;
         _master ??= new MasterServerLink();
         if (freshLink)
@@ -1276,7 +1278,7 @@ public sealed partial class ServerNet : IDisposable
     /// </summary>
     public void EnableMasterAnnounce(int gamePort)
     {
-        if (_announce is not null)
+        if (_announce is not null || VortexArena.Common.HostThreads.Browser)
             return;
 
         _announce = new MasterAnnounce(() => BuildAnnounceSnapshot(gamePort), msg => GD.Print($"[announce] {msg}"));

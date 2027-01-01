@@ -80,7 +80,7 @@ public static class GameTicket
             if (known is null)
                 return null;
 
-            using var key = ECDsa.Create();
+            using var key = VortexArena.Net.P256.Create();
             key.ImportSubjectPublicKeyInfo(Convert.FromBase64String(known.PublicKey), out _);
             if (!key.VerifyData(Encoding.ASCII.GetBytes(Context + parts[0] + "." + parts[1]), Decode(parts[2]),
                     HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))

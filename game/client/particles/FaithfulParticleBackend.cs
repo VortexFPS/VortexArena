@@ -99,7 +99,7 @@ public sealed partial class FaithfulParticleBackend : Node3D
     /// <c>ParticleSimRunnerTests</c> holds it to that). False - the environment variable
     /// VORTEX_PARTICLES_WORKER=0 - runs everything in place as before.
     /// </summary>
-    public static bool UseWorker = System.Environment.GetEnvironmentVariable("VORTEX_PARTICLES_WORKER") != "0";
+    public static bool UseWorker = !VortexArena.Common.HostThreads.Single && System.Environment.GetEnvironmentVariable("VORTEX_PARTICLES_WORKER") != "0";
 
     public FaithfulParticleBackend()
     {

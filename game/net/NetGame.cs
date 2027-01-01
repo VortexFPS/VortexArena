@@ -516,6 +516,8 @@ public sealed partial class NetGame : Node3D
     // teardown frees this node, so clearing it would let a second OnConnectionFailed reach a Shell that has
     // already torn the match down and moved on.
     private ulong _connectDeadlineMsec;
+    private ulong _linkCheckedMsec;         // when the link was last looked at, to notice a hang-up read after a long frame
+    private ulong _linkStalledMsec;         // when a frame last held the link up for more than half a second
     private ulong _connectCheckedMsec;      // when the deadline was last looked at, to notice a frame that blocked
     private bool _connectFailed;
 
@@ -896,7 +898,7 @@ public sealed partial class NetGame : Node3D
                 bool willLoadPrivateCfg = _isListenServer
                     && _vfs is not null
                     && _sharedCvars is not null
-                    && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
+                    && !VortexArena.Common.HostThreads.Single && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
                     && DisplayServer.GetName() != "headless";
                 _loadPrewarmer = new VortexArena.Game.Client.LoadPrewarmer(_assets);
                 _loadPrewarmer.StartEarlyAssets(
@@ -1204,7 +1206,7 @@ public sealed partial class NetGame : Node3D
 
         // Engage SustainedLowLatency GC mode for live client gameplay so blocking Gen-2 stop-the-world sweeps
         // never hitch a combat frame (restored cleanly in Shutdown).
-        if (!_dedicatedNoClient && !_savedGcLatencyMode.HasValue)
+        if (!_dedicatedNoClient && !_savedGcLatencyMode.HasValue && !VortexArena.Common.HostThreads.Browser)
         {
             _savedGcLatencyMode = System.Runtime.GCSettings.LatencyMode;
             System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
@@ -1259,6 +1261,11 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null) return;
 
+        ulong linkNow = Time.GetTicksMsec(); // capture-audit: live-link frame gap, only read when a server hangs up
+        ulong sinceLast = _linkCheckedMsec == 0UL ? 0UL : linkNow - _linkCheckedMsec;
+        _linkCheckedMsec = linkNow;
+        if (sinceLast > 500UL) _linkStalledMsec = linkNow;
+
         // Immediate, specific failures — no reason to burn the whole timeout on these.
         if (TryHandleRedirect()) return; // [T80] sent to the match's relay (NetGame.Relay.cs)
         if (_client.RejectReason is { } reject)
@@ -1273,6 +1280,19 @@ public sealed partial class NetGame : Node3D
             // fresh game instance so the new map starts with clean collision, prediction and entity state.
             _connectFailed = true; // stop polling this instance until Shell takes it down
             Callable.From(reconnect).CallDeferred();
+            return;
+        }
+        // ENet drops what it received but did not hand out yet when it reads the hang-up. The server hangs up 750 ms
+        // after its map-change notice, so a frame longer than that reads both at once and only the hang-up is left.
+        // The loss itself is told a frame or more after it is read, so the long frame is remembered for a moment.
+        // A link that drops unexplained right after such a frame is taken for a map change: one rejoin, and if the
+        // server is really gone, that attempt says so.
+        if (OnMapReconnect is { } rejoin && _client.ConnectionLost && _client.Accepted
+            && _linkStalledMsec != 0UL && linkNow - _linkStalledMsec < 3000UL)
+        {
+            GD.Print($"[NetGame] the link closed during a frame of {sinceLast} ms: joining again, in case of a map change.");
+            _connectFailed = true;
+            Callable.From(rejoin).CallDeferred();
             return;
         }
         // The link came up and then dropped (server quit, kicked us, or the peer timed out).
@@ -1362,6 +1382,11 @@ public sealed partial class NetGame : Node3D
     private async System.Threading.Tasks.Task<bool> DrainFinalizersAsync()
     {
         long began = System.Diagnostics.Stopwatch.GetTimestamp(); // capture-audit: level-trim finalizer drain timeout before capture starts
+        if (VortexArena.Common.HostThreads.Single)
+        {
+            await YieldForLoadingFrame();
+            return IsMatchAlive();
+        }
         var drain = System.Threading.Tasks.Task.Run(GC.WaitForPendingFinalizers);
         while (!drain.IsCompleted)
         {
@@ -1796,7 +1821,7 @@ public sealed partial class NetGame : Node3D
         //     host) we stay single-threaded + private.
         bool wantThreaded =
             _sharedCvars is not null
-            && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
+            && !VortexArena.Common.HostThreads.Single && (!_sharedCvars.Has("sv_threaded") || _sharedCvars.GetFloat("sv_threaded") != 0f)
             && DisplayServer.GetName() != "headless"
             && !IsReplay // [T76] replay = one thread: playhead advance, entity copy and event drain stay ordered (NetGame.Replay.cs)
             && !VideoCaptureHook.Active; // [T65] a capture is sv_threaded 0 whatever it plays: frames must be bit-identical
@@ -7088,7 +7113,12 @@ public sealed partial class NetGame : Node3D
                 if (LoadingScreen is { } screen) screen.Connected = true;
                 LoadingScreen?.Found(_client.ServerMapName, _client.ServerGametype, _isListenServer ? "" : _client.ServerName);
                 if (!_isListenServer)
-                    LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
+                {
+                    if (BrowserMaps.Missing(_client.ServerMapName))
+                        FetchThenLoadClientMap(_client.ServerMapName, _client.ServerGametype);
+                    else
+                        LoadClientMapFromServer(_client.ServerMapName, _client.ServerGametype);
+                }
             }
 
             MaybeStartClientAutoDemo();
@@ -19770,6 +19800,14 @@ public sealed partial class NetGame : Node3D
         const string name = MapClientVisualSettings.AclCvar;
         ICvarService? cvars = _serverWorld?.Services.Cvars ?? _sharedCvars;
         return cvars?.Has(name) == true ? cvars.GetString(name) : "+*";
+    }
+
+    /// <summary>In a page: gets the server's map first, then loads it like any other.</summary>
+    private async void FetchThenLoadClientMap(string mapName, string gametype)
+    {
+        await BrowserMaps.Fetch(GetTree(), mapName);
+        if (IsInstanceValid(this) && IsInsideTree() && !_shutDown)
+            LoadClientMapFromServer(mapName, gametype);
     }
 
     /// <summary>

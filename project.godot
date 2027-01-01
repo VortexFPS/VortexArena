@@ -37,6 +37,8 @@ config/features=PackedStringArray("4.6", "C#", "Forward Plus")
 ; interpolation. The audio server runs at the same rate so that the DarkPlaces mixer (game/audio/DpAudio.cs)
 ; resamples by the same ratios and its output reaches the device without a second resampling.
 driver/mix_rate=48000
+; A browser plays sounds as samples by default, and the mixer's live stream cannot be one.
+general/default_playback_type.web=0
 
 [debug]
 
@@ -112,6 +114,8 @@ common/physics_jitter_fix=0.0
 ; lacks both that fix and the font atlas upload patch. On Linux this can abort during teardown.
 ; Use safe submission only for the Linux tools binary. Patched exports keep the separate thread.
 driver/threads/thread_model=2
+driver/threads/thread_model.web=1
+renderer/rendering_method.web="gl_compatibility"
 driver/threads/thread_model.linux.editor=1
 ; (perf 2026-08-03) DEPTH PREPASS OFF. It re-records the ENTIRE opaque render list a second time
 ; (render_forward_clustered.cpp runs _render_list_with_draw_list over RENDER_LIST_OPAQUE for PASS_MODE_DEPTH,
@@ -123,6 +127,7 @@ driver/threads/thread_model.linux.editor=1
 driver/depth_prepass/enable=false
 textures/default_filters/anisotropic_filtering_level=3
 anti_aliasing/quality/msaa_3d=2
+anti_aliasing/quality/msaa_3d.web=0
 ; Glow is blurred over many pixels before it is enlarged, so a bilinear enlargement gives the same picture as the
 ; bicubic one (no pixel of a 4K frame of Solarium differed) for a quarter of the cost of the whole effect.
 environment/glow/upscale_mode=0

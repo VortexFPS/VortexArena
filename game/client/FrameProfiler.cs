@@ -720,9 +720,9 @@ public partial class FrameProfiler : CanvasLayer
 
         // Start/stop recording + watchdog with the active state. The banner records whether rcpu/gpu are live,
         // so a capture file can never be read as "the GPU was idle" when it really means "nobody looked".
-        if (mode >= 1 && !_sessionLog.Active)
+        if (mode >= 1 && !_sessionLog.Active && !VortexArena.Common.HostThreads.Single)
             _sessionLog.Start(_launchWall, $"{_envBanner} rendertime={(wantRenderTime ? 1 : 0)}", ColumnsLegend);
-        if (mode >= 1 && _watchdog is null && WatchdogEnabled())
+        if (mode >= 1 && _watchdog is null && !VortexArena.Common.HostThreads.Single && WatchdogEnabled())
             _watchdog = new PhaseWatchdog();
 
         if (mode < 1)

@@ -41,9 +41,6 @@ namespace VortexArena.Net;
 /// </summary>
 public sealed class PlayerIdentity : IDisposable
 {
-    /// <summary>The signing curve: NIST P-256 (a.k.a. secp256r1 / prime256v1).</summary>
-    private static readonly ECCurve Curve = ECCurve.NamedCurves.nistP256;
-
     /// <summary>The signing/verification hash paired with the curve (ECDSA-with-SHA-256).</summary>
     private static readonly HashAlgorithmName Hash = HashAlgorithmName.SHA256;
 
@@ -56,7 +53,7 @@ public sealed class PlayerIdentity : IDisposable
     /// <summary>Generate a brand-new random P-256 identity (a fresh keypair). The caller typically
     /// persists it once via <see cref="ExportPrivateKey"/> and reloads it on subsequent launches so the
     /// player keeps one stable identity.</summary>
-    public static PlayerIdentity Generate() => new PlayerIdentity(ECDsa.Create(Curve));
+    public static PlayerIdentity Generate() => new PlayerIdentity(P256.Generate());
 
     /// <summary>Reload an identity from a previously stored PKCS#8 private key (the inverse of
     /// <see cref="ExportPrivateKey"/>). Throws <see cref="CryptographicException"/> if the bytes are not
@@ -66,7 +63,7 @@ public sealed class PlayerIdentity : IDisposable
     public static PlayerIdentity FromPrivateKey(byte[] pkcs8)
     {
         ArgumentNullException.ThrowIfNull(pkcs8);
-        var key = ECDsa.Create();
+        var key = P256.Create();
         try
         {
             key.ImportPkcs8PrivateKey(pkcs8, out _);
@@ -163,7 +160,7 @@ public static class ServerChallenge
         ECDsa? key = null;
         try
         {
-            key = ECDsa.Create();
+            key = P256.Create();
             key.ImportSubjectPublicKeyInfo(publicKeySpki, out _);
             return key.VerifyData(
                 challenge,

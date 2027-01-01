@@ -599,6 +599,7 @@ public sealed class ServerBrowser : IDisposable
 
     private ServerBrowserLink? TryCreateLink(System.Net.Sockets.AddressFamily family)
     {
+        if (VortexArena.Common.HostThreads.Single) return null; // the link receives on a thread of its own
         ServerBrowserLink link;
         try
         {

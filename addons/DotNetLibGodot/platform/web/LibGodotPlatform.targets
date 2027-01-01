@@ -1,0 +1,79 @@
+<Project>
+  <PropertyGroup>
+    <WasmNativeDebugSymbols Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' != 'ExportRelease'">true</WasmNativeDebugSymbols>
+    <WasmNativeDebugSymbols Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' == 'ExportRelease'">false</WasmNativeDebugSymbols>
+    <WasmNativeStrip Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' != 'ExportRelease'">false</WasmNativeStrip>
+    <WasmNativeStrip Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' == 'ExportRelease'">true</WasmNativeStrip>
+
+    <PublishDir Condition="'$(LibGodotSetPublishDir)' == 'true' And '$(WasmEnableThreads)' != 'true'">$(PublishDir)_nothreads</PublishDir>
+    <PublishDir Condition="'$(LibGodotSetPublishDir)' == 'true'">$([MSBuild]::NormalizePath($(PublishDir), 'dotnet'))</PublishDir>
+
+    <LibGodotWebTemplateName>$(LibGodotTemplateName)</LibGodotWebTemplateName>
+    <LibGodotWebTemplateName Condition="$(WasmEnableThreads) != 'true'">$(LibGodotWebTemplateName)_nothreads</LibGodotWebTemplateName>
+
+    <LibGodotDirPath Condition="'$(LibGodotDirPath)' == ''" >$([MSBuild]::NormalizeDirectory($(LibGodotPlatformDir)$(LibGodotWebTemplateName)))</LibGodotDirPath>
+  
+    <_LibGodotJsLibsPath>$([MSBuild]::NormalizeDirectory($(LibGodotPlatformDir), 'default', 'libs'))</_LibGodotJsLibsPath>
+    <_LibGodotPrePath>$([MSBuild]::NormalizeDirectory($(LibGodotPlatformDir), 'default', 'pre'))</_LibGodotPrePath>
+    <_LibGodotPostPath>$([MSBuild]::NormalizeDirectory($(LibGodotPlatformDir), 'default', 'post'))</_LibGodotPostPath>
+    <_LibGodotJsLibsPath Condition="Exists('$(LibGodotDirPath)libs')">$([MSBuild]::NormalizeDirectory($(LibGodotDirPath), 'libs'))</_LibGodotJsLibsPath>
+    <_LibGodotPrePath Condition="Exists('$(LibGodotDirPath)pre')">$([MSBuild]::NormalizeDirectory($(LibGodotDirPath), 'pre'))</_LibGodotPrePath>
+    <_LibGodotPostPath Condition="Exists('$(LibGodotDirPath)post')">$([MSBuild]::NormalizeDirectory($(LibGodotDirPath), 'post'))</_LibGodotPostPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <_MonoComponent Include="marshal-ilgen" />
+
+    <TrimmerRootAssembly Include="GodotSharp" />
+    <TrimmerRootAssembly Include="$(TargetName)" />
+
+    <EmccExportedFunction Include="_malloc;_free" />
+    <EmccExportedRuntimeMethod Include="cwrap;HEAP8;HEAPU8;HEAP16;HEAPU16;HEAP32;HEAPU32;HEAP64;HEAPU64;HEAPF32;HEAPF64" />
+
+    <_LibGodotJsLibraries Include="$(_LibGodotJsLibsPath)**\*.js" />
+    <_LibGodotPreJs Include="$(_LibGodotPrePath)**\*.js" />
+    <_LibGodotPostJs Include="$(_LibGodotPostPath)**\*.js" />
+  </ItemGroup>
+
+  <Choose>
+    <When Condition="'$([MSBuild]::IsOsPlatform(Windows))'">
+      <ItemGroup>
+        <LibGodotEmccExtraLDFlag Include="@(_LibGodotJsLibraries->'--js-library &quot;%(FullPath)&quot;'->Replace('\', '/'))" />
+        <LibGodotEmccExtraLDFlag Include="@(_LibGodotPreJs->'--pre-js &quot;%(FullPath)&quot;'->Replace('\', '/'))" />
+        <LibGodotEmccExtraLDFlag Include="@(_LibGodotPostJs->'--post-js &quot;%(FullPath)&quot;'->Replace('\', '/'))" />
+      </ItemGroup>
+    </When>
+    <Otherwise>
+      <ItemGroup>
+        <LibGodotEmccExtraLDFlag Include="@(_LibGodotJsLibraries->'--js-library &quot;%(FullPath)&quot;')" />
+        <LibGodotEmccExtraLDFlag Include="@(_LibGodotPreJs->'--pre-js &quot;%(FullPath)&quot;')" />
+        <LibGodotEmccExtraLDFlag Include="@(_LibGodotPostJs->'--post-js &quot;%(FullPath)&quot;')" />
+      </ItemGroup>
+    </Otherwise>
+  </Choose>
+
+  <ItemGroup>
+    <LibGodotEmccExtraLDFlag Include="$(EmccExtraLDFlags)" /> <!-- Include originals. -->
+  </ItemGroup>
+
+  <PropertyGroup>
+    <EmccExtraLDFlags>@(LibGodotEmccExtraLDFlag->'%(Identity)', ' ')</EmccExtraLDFlags>
+  </PropertyGroup>
+  
+  <Import Project="$(LibGodotDefaultPlatformDir)LibGodotPlatform.targets" />
+
+  <ItemGroup>
+    <None Include="$(LibGodotDirPath)godot.web.zip">
+      <Link>godot.web.zip</Link>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Include="$([MSBuild]::NormalizePath($(LibGodotDirPath), 'GodotBrigde.js'))"  Condition="Exists('$(LibGodotDirPath)GodotBrigde.js')">
+      <Link>GodotBrigde.js</Link>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Include="$([MSBuild]::NormalizePath($(LibGodotPlatformDir), 'default', 'GodotBrigde.js'))"  Condition="!Exists('$(LibGodotDirPath)GodotBrigde.js')">
+      <Link>GodotBrigde.js</Link>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+</Project>

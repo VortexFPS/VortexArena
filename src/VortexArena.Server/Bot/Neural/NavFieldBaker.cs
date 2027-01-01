@@ -136,7 +136,7 @@ public static class NavFieldBaker
             }
         }
 
-        if (maxDegreeOfParallelism <= 1)
+        if (maxDegreeOfParallelism <= 1 || VortexArena.Common.HostThreads.Single)
         {
             BakeRange(0, height, new TraceService(canonical));
         }

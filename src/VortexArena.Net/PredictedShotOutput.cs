@@ -85,6 +85,12 @@ public sealed class PredictedShotOutput : IEffectSink, ISoundService
     void ISoundService.PlayAt(Vector3 point, SoundChannel channel, string sample, float volume, float attenuation)
         => Add(new Sound(sample, point, volume, attenuation, channel, false, 1f));
 
+    void ISoundService.PlayFor(Entity recipient, SoundChannel channel, string sample, float volume, float attenuation)
+    {
+        if (ReferenceEquals(recipient, _player))
+            Add(new Sound(sample, _player.Origin, volume, attenuation, channel, true, 1f));
+    }
+
     void ISoundService.Stop(Entity e, SoundChannel channel) { }
 
     private void Add(in Sound sound)

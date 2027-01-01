@@ -876,4 +876,51 @@ public class ServerClientCommandsTests
         Assert.Contains("You can't spawn monsters while driving a vehicle", ctx.Output);
         Assert.Equal(before, after); // gated → nothing spawned
     }
+
+    [Fact]
+    public void Exec_RunsConfigCvarsAndServerCommands_AndSupportsMissingCfgExtension()
+    {
+        var world = NewWorld();
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["physicsSamual.cfg"] = "sv_gravity 800\nsv_maxspeed 420\nsv_jumpvelocity 300\n",
+            ["custom.cfg"] = "exec physicsSamual\nset sv_gravity 730\ngametype ctf\n",
+        };
+        world.Commands.ExecConfigReader = p => files.TryGetValue(p, out string? txt) ? txt : null;
+
+        CommandContext ctx = world.Commands.Execute("exec custom", isServerConsole: true);
+        Assert.Contains("exec: ran custom.cfg", ctx.Output);
+        Assert.Equal(730f, world.Services.Cvars.GetFloat("sv_gravity"));
+        Assert.Equal(420f, world.Services.Cvars.GetFloat("sv_maxspeed"));
+        Assert.Equal(300f, world.Services.Cvars.GetFloat("sv_jumpvelocity"));
+        Assert.Equal("ctf", world.Services.Cvars.GetString("gametype"));
+    }
+
+    [Fact]
+    public void Exec_RejectsPlayersAndUnsafePaths()
+    {
+        var world = NewWorld();
+        world.Commands.ExecConfigReader = _ => "sv_gravity 100\n";
+
+        float beforeGravity = world.Services.Cvars.GetFloat("sv_gravity");
+        CommandContext playerCtx = world.Commands.Execute("exec physicsSamual.cfg", isServerConsole: false, caller: NewCaller());
+        Assert.Contains("Unknown command", playerCtx.Output);
+        Assert.Equal(beforeGravity, world.Services.Cvars.GetFloat("sv_gravity"));
+
+        foreach (string bad in new[] { "../secret.cfg", "/etc/passwd", @"C:\secret.cfg", "sub/../a.cfg" })
+        {
+            CommandContext badCtx = world.Commands.Execute($"exec {bad}", isServerConsole: true);
+            Assert.Contains("invalid config path", badCtx.Output);
+        }
+    }
+
+    [Fact]
+    public void ScoreboardBlock_EffectivePingMs_ReflectsMeasuredRttWhenHigherThanTransport()
+    {
+        Assert.Equal(-1, VortexArena.Net.ScoreboardBlock.EffectivePingMs(-1, hasMeasuredRtt: false, 0f));
+        Assert.Equal(32, VortexArena.Net.ScoreboardBlock.EffectivePingMs(32, hasMeasuredRtt: true, 0.025f));
+        Assert.Equal(135, VortexArena.Net.ScoreboardBlock.EffectivePingMs(32, hasMeasuredRtt: true, 0.135f));
+        Assert.Equal(80, VortexArena.Net.ScoreboardBlock.EffectivePingMs(-1, hasMeasuredRtt: true, 0.080f));
+        Assert.Equal(40, VortexArena.Net.ScoreboardBlock.EffectivePingMs(40, hasMeasuredRtt: true, float.NaN));
+    }
 }

@@ -3161,8 +3161,7 @@ public sealed partial class GameWorld
             if (timeLeft <= countdownTime && p.WantsJoin == 0)
             {
                 if (timeLeft != st.IdleKickLastTimeLeft && (st.IdleKickLastTimeLeft == 0f || timeLeft <= 5f))
-                    Api.Sound.PlayAtFor(p, Vector3.Zero, SoundChannel.Auto, "misc/talk",
-                        SoundLevels.VolBase * 0.5f, SoundLevels.AttenNone);
+                    SoundSystem.Play2Raw(p, "misc/talk", SoundLevels.VolBase * 0.5f);
                 st.IdleKickLastTimeLeft = timeLeft;
             }
         }

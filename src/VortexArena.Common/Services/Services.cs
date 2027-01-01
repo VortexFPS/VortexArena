@@ -249,6 +249,15 @@ public interface ISoundService
     void PlayAtFor(Entity recipient, Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f) { }
 
     /// <summary>
+    /// QC <c>play2(recipient, …)</c>: play a 2D non-positional sound for a single client (<paramref name="recipient"/>)
+    /// only. The real <c>SoundService</c> tags <c>SoundEvent.Recipient</c> so <c>ServerNet.FlushSounds</c> unicasts it
+    /// to that client (and their spectators). Default falls back to <see cref="Play"/> so recording test doubles keep
+    /// observing single-client cues without needing a separate override.
+    /// </summary>
+    void PlayFor(Entity recipient, SoundChannel channel, string sample, float volume = 1f, float attenuation = 0f)
+        => Play(recipient, channel, sample, volume, attenuation);
+
+    /// <summary>
     /// Stop the sound on <c>(e, channel)</c> — DP <c>sound(e, channel, SND_Null)</c>. Ends a looping sound
     /// started with <c>Play(..., loop: true)</c> (e.g. the Arc beam loop when the trigger is released). A no-op
     /// if nothing is playing on that entity+channel.

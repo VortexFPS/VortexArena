@@ -241,14 +241,10 @@ public static class SoundSystem
     // ---- play2 / play2team — per-client / per-team 2D sends (QC play2, all.qc:116-140) ----
 
     /// <summary>
-    /// Play a 2D sound for <paramref name="recipient"/> (QC <c>play2(e, filename)</c>, all.qc:116-120).
-    /// Uses CH_INFO (Auto) channel, VOL_BASE (0.7) volume, ATTEN_NONE attenuation (matching QC); ATTEN_NONE
-    /// plays it centered on the listener (2D, no spatialization).
-    /// <para>DIVERGENCE: QC <c>play2</c> sends to <c>MSG_ONE</c> (<c>msg_entity = e</c>) so the cue is heard by
-    /// EXACTLY that one client. The port's sound layer (<see cref="ISoundService.Play"/> / SoundWire) has no
-    /// per-recipient targeting — it broadcasts to every connected client — so this is exact only on a single-human
-    /// listen server. A true per-client send needs a per-recipient sound channel the snapshot protocol does not
-    /// yet carry; until then this is the closest faithful approximation.</para>
+    /// Play a 2D sound for <paramref name="recipient"/> only (QC <c>play2(e, filename)</c>, all.qc:116-120).
+    /// Uses CH_INFO (Auto) channel, VOL_BASE (0.7) volume, ATTEN_NONE attenuation (matching QC), routed through
+    /// <see cref="ISoundService.PlayFor"/> so <c>SoundEvent.Recipient</c> unicasts the cue strictly to
+    /// <paramref name="recipient"/> (and their spectators) on multiplayer servers.
     /// QC <c>play2</c> does NOT apply the bot_sound_monopoly gate (sound_allowed(MSG_ONE, NULL) returns true for
     /// the NULL emitter); the gate lives only at play2team level.
     /// </summary>
@@ -258,7 +254,7 @@ public static class SoundSystem
         // QC: play2 -> soundtoat(MSG_ONE, NULL, '0 0 0', CH_INFO, filename, VOL_BASE, ATTEN_NONE, 0)
         // soundtoat calls sound_allowed(MSG_ONE, NULL) which always returns true for NULL.
         // CH_INFO = 0 (SoundChannel.Auto); VOL_BASE = 0.7 (not the sound's registered volume)
-        Api.Sound.Play(recipient, SoundChannel.Auto, sound.Sample, SoundLevels.VolBase, SoundLevels.AttenNone);
+        Api.Sound.PlayFor(recipient, SoundChannel.Auto, sound.Sample, SoundLevels.VolBase, SoundLevels.AttenNone);
     }
 
     /// <summary>Play a 2D sound to one specific client by sound name (QC <c>play2(e, SND_name)</c>).</summary>
@@ -267,7 +263,7 @@ public static class SoundSystem
 
     /// <summary>Play a raw 2D sample to one specific client (QC <c>play2(e, sample_path)</c>).</summary>
     public static void Play2Raw(Entity recipient, string sample, float volume = SoundLevels.VolBase)
-        => Api.Sound.Play(recipient, SoundChannel.Auto, sample, volume, SoundLevels.AttenNone);
+        => Api.Sound.PlayFor(recipient, SoundChannel.Auto, sample, volume, SoundLevels.AttenNone);
 
     /// <summary>
     /// Play a 2D sound to all real clients on a specific team (QC <c>play2team(t, filename)</c>,

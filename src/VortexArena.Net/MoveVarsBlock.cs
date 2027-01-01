@@ -58,6 +58,7 @@ public static class MoveVarsBlock
         //      pass-through vs stock solid) as the authority. Unset default is ON (see AbsentDefaults). ----
         "sv_player_softcollision",         // players pass through each other; server pushes overlaps apart — default 1
         "sv_uphill_recovery",              // fraction recovered along the ramp on landing, default 0
+        "sv_ramp_boost_max",               // upward ramp carry at takeoff, default 0 (off)
         // Deliberately NOT replicated: MOVEVARS_TICRATE/TIMESCALE (the port advertises the tick rate at
         // handshake and ships dt per InputCommand), MOVEVARS_ENTGRAVITY (per-entity, not a cvar),
         // MOVEVARS_CL_TRACK_CANJUMP (a client→server cvar loopback — rides the sentcvar channel instead).
@@ -206,9 +207,14 @@ public static class MoveVarsBlock
         int n = System.Math.Min(values.Length, MovementCvars.Length);
         for (int i = 0; i < n; i++)
             cvars.Set(MovementCvars[i], values[i].ToString(System.Globalization.CultureInfo.InvariantCulture));
-        // A previous server or local config may have enabled it. Older servers always use stock impacts.
-        if (n < MovementCvars.Length && n <= System.Array.IndexOf(MovementCvars, "sv_uphill_recovery"))
-            cvars.Set("sv_uphill_recovery", "0");
+        // Clear optional ramp settings left over from a local game or a newer server.
+        if (n < MovementCvars.Length)
+        {
+            if (n <= System.Array.IndexOf(MovementCvars, "sv_uphill_recovery"))
+                cvars.Set("sv_uphill_recovery", "0");
+            if (n <= System.Array.IndexOf(MovementCvars, "sv_ramp_boost_max"))
+                cvars.Set("sv_ramp_boost_max", "0");
+        }
     }
 
     /// <summary>Write the positional float block.</summary>

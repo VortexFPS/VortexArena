@@ -60,6 +60,7 @@ public class VortexConfigLayerTests
         Assert.Equal(730f, cvars.GetFloat("sv_gravity"));
         Assert.Equal(248f, cvars.GetFloat("sv_jumpvelocity"));
         Assert.Equal("0", cvars.GetString("sv_uphill_recovery"));
+        Assert.Equal("500", cvars.GetString("sv_ramp_boost_max"));
         Assert.Equal(-1f, cvars.GetFloat("sv_step_upspeed_max"));
         Assert.Equal(-1f, cvars.GetFloat("g_physics_bryan_step_upspeed_max"));
 

@@ -457,15 +457,14 @@ public static class Cvars
 
         // ---- idle kick (QC server/client.qc PlayerFrame sv_maxidle block) ----
         // sv_maxidle: seconds before an idle PLAYER or join-queue client is kicked (0 = disabled, the default).
-        // sv_maxidle_playertospectator: if > 0 and a player is idle, move-to-spec instead of kick (Base 60).
+        // sv_maxidle_playertospectator: if > 0 and a player is idle, move-to-spec instead of kick (Vortex default 120; Base 60).
         // sv_maxidle_minplayers: minimum human clients before the idle kick is active (Base 2; 0 = always active).
         // sv_maxidle_alsokickspectators: also apply the idle kick to observers/spectators (source default 0).
         // sv_maxidle_slots: free-slot threshold — if > 0 AND sv_dedicated, only kick when free slots <= this.
         // sv_maxidle_slots_countbots: count bots when computing the free-slot occupancy.
         new("sv_maxidle", "0", "seconds of player inactivity before kick (0 = off)"),
-        // Source autocvar defaults (server/client.qh:38-39): playertospectator 60, minplayers 2 — the port had
-        // shipped both at 0, which silently disabled move-to-spec and let the idle kick arm with no humans present.
-        new("sv_maxidle_playertospectator", "60", "move-to-spec instead of kick when >0 (seconds)"),
+        // Vortex default: 120s (Base server/client.qh:39 used 60s); minplayers stays 2.
+        new("sv_maxidle_playertospectator", "120", "move-to-spec instead of kick when >0 (seconds)"),
         new("sv_maxidle_minplayers", "2", "minimum players before the idle kick activates"),
         // Source autocvar default is 0 (the shipped xonotic-server.cfg:452 overrides it to 1); we keep the source
         // default like the rest of this table so a loaded cfg still wins — registry marks this row match:true.
@@ -474,6 +473,11 @@ public static class Cvars
         new("sv_maxidle_slots_countbots", "0", "count bots toward sv_maxidle_slots occupancy"),
         // g_maxplayers_spectator_blocktime: spectator grace before the sv_spectate=0 kick fires (xonotic-server.cfg:33 ships 10).
         new("g_maxplayers_spectator_blocktime", "10", "grace period (s) before kicking spectators when sv_spectate=0"),
+
+        // ---- soft player collision (Vortex port extension) ----
+        // Players slip through each other's movement hulls while the server gently slides overlapping hulls apart.
+        new("sv_player_softcollision", "1", "soft player-vs-player collision (1 = pass-through with gentle push-apart, 0 = hard blocking)"),
+        new("sv_player_softcollision_pushspeed", "250", "total horizontal separation speed in qu/s when overlapping players are pushed apart (0 = pure pass-through)"),
 
         // ---- server identity / admin (xonotic-server.cfg) ----
         new("sv_dedicated", "0", CvarFlags.ReadOnly),

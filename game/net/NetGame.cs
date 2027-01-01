@@ -1972,10 +1972,10 @@ public sealed partial class NetGame : Node3D
         // cl_bench_spectate (demo/benchmark captures) rides this cleanly: the host must stay an OBSERVER camera,
         // so BenchSpectateActive gates the [#44] host-join off and BenchSpectateThink glues the observer to a bot.
         //
-        // [#47] Port-default divergence: no idle auto-spectate by default. This now lives in the shipped cfg tree
-        // (xonotic-server.cfg sets sv_maxidle_playertospectator 0, was 60) instead of a post-load code Set — so an
-        // operator's config.cfg/console value actually wins and survives map changes, rather than being clobbered
-        // on every StartListenServer. The Base-faithful machinery in PlayerFrameIdleAll is intact either way.
+        // [#47] sv_maxidle_playertospectator lives in Cvars.cs / xonotic-server.cfg (Vortex default 120, Base 60)
+        // instead of a post-load code Set — so an operator's config.cfg/console value actually wins and survives
+        // map changes, rather than being clobbered on every StartListenServer. The PlayerFrameIdleAll machinery
+        // runs from that live cvar either way.
 
         // A single-player campaign is "host AND play" too: g_campaign arms its own spectator-hold, so opt the
         // local host out (CampaignHostAutojoin) AND let the [#44] host-join block above spawn it — at the shipped

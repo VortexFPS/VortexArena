@@ -100,7 +100,7 @@ def everything():
             shots[f"{slot}_{key}"] = base | (HER_KITS if kit["Frames"] == ["female"] else VIEW).get(slot, VIEW[slot])
         if kit["Class"] != "Head":
             shots[f"Undersuit_{key}"] = base | {"part." + s: "-" for s in PLATES if s not in ("Helmet", "Gauntlets", "Boots")} | VIEW["Undersuit"]
-    for kind, view in (("Bodies", dict(y=6.5, span=66, yaw=20)), ("Faces", dict(y=32.3, x=.6, span=14.5, yaw=22)), ("Outfits", dict(y=6.5, span=69, yaw=20))):
+    for kind, view in (("Bodies", dict(y=7.5, span=72, yaw=20)), ("Faces", dict(y=32.3, x=.6, span=14.5, yaw=22)), ("Outfits", dict(y=6.5, span=69, yaw=20))):
         for p in people[kind]:
             d = figure(p["Man"])
             if kind != "Faces":

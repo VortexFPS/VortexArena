@@ -79,7 +79,7 @@ internal sealed partial class ForgePage
                 break;
             case ForgePeople.Outfit:
                 col.AddChild(Title("SETS"));
-                col.AddChild(ReadyCards(step, 4, 176));
+                col.AddChild(ReadyCards(step, 4, Tall(4)));
                 col.AddChild(Title("PIECE BY PIECE"));
                 OneSlot(col, step, 4);
                 break;

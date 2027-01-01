@@ -60,7 +60,7 @@ internal sealed partial class ForgePage
 
     /// <summary>Every item of a slot as a card with its picture, or as plain words where there is nothing to see. Pressing one
     /// wears it. Costumes and cruder pieces stay folded; what the body cannot wear is counted, not shown.</summary>
-    private Control Choices(string slot, int across = 4)
+    private Control Choices(string slot, int across = 5)
     {
         var box = Vx.Col(8);
         var all = _catalog.Items.GetValueOrDefault(slot, []);
@@ -121,8 +121,13 @@ internal sealed partial class ForgePage
         return box;
     }
 
-    // The panel is about 500 units wide inside; a picture is square and has one line of text below it.
-    private static float Tall(int across) => (500f - 8 * (across - 1)) / across + 26;
+    /// <summary>How tall a card is, this many across, for its picture to be square (a lower one loses the top of the head) with
+    /// a line of text below it. Before the first layout the panel has no width yet, and its usual one is taken.</summary>
+    private float Tall(int across)
+    {
+        float wide = _scroll.Size.X > Vx.F(200) ? _scroll.Size.X / Vx.S - 20 : 690;
+        return (wide - 8 * (across - 1)) / across + 26;
+    }
 
     private static GridContainer Grid(int across)
     {

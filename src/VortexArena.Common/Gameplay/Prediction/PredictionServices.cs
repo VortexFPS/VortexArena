@@ -86,6 +86,9 @@ public sealed class PredictionServices : IEngineServices, IGameClock, ISoundServ
     void ISoundService.PlayAt(Vector3 point, SoundChannel channel, string sample, float volume, float attenuation)
         => Audible?.PlayAt(point, channel, sample, volume, attenuation);
 
+    void ISoundService.PlayFor(Entity recipient, SoundChannel channel, string sample, float volume, float attenuation)
+        => Audible?.PlayFor(recipient, channel, sample, volume, attenuation);
+
     void ISoundService.Stop(Entity e, SoundChannel channel) => Audible?.Stop(e, channel);
 
     /// <summary>

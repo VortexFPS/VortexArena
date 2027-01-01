@@ -1975,7 +1975,7 @@ public sealed partial class NetGame : Node3D
         // cl_bench_spectate (demo/benchmark captures) rides this cleanly: the host must stay an OBSERVER camera,
         // so BenchSpectateActive gates the [#44] host-join off and BenchSpectateThink glues the observer to a bot.
         //
-        // [#47] sv_maxidle_playertospectator lives in Cvars.cs / xonotic-server.cfg (Vortex default 120, Base 60)
+        // [#47] sv_maxidle_playertospectator lives in Cvars.cs / vortex-server.cfg (Vortex default 120, Base 60)
         // instead of a post-load code Set — so an operator's config.cfg/console value actually wins and survives
         // map changes, rather than being clobbered on every StartListenServer. The PlayerFrameIdleAll machinery
         // runs from that live cvar either way.
@@ -2269,6 +2269,16 @@ public sealed partial class NetGame : Node3D
             string report = Menu.MenuState.RescanContent();
             _serverWorld?.VoteMenu.Reload();   // it lists the maps
             return report;
+        };
+        cmd.ExecConfigReader = path =>
+        {
+            if (!VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(path))
+                return null;
+            string local = System.IO.Path.Combine(VortexArena.Game.UserPaths.BaseDir,
+                VortexArena.Game.UserPaths.GameDirFolderName, path);
+            if (System.IO.File.Exists(local))
+                return System.IO.File.ReadAllText(local);
+            return _vfs?.ReadBaseText(path);
         };
 
         // Resolve map commands and rotation against the host's mounted content and cvars.

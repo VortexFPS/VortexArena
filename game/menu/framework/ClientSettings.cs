@@ -637,6 +637,8 @@ public static class ClientSettings
         PlayerAccount.RegisterDefaults(c); // menu_account_server
         c.Register("cl_menu_stage_quality", "2", save,
             "the battle scene behind the menu: 0 still pictures (loads no map), 1 low, 2 medium, 3 high");
+        c.Register("cl_menu_full_resolution", "0", save,
+            "1 draws the battle scene behind the menu at the screen's full resolution at every quality; 0 lets low quality draw 77% of it and enlarge the picture");
         c.Register("menu_stage_keep_warm", "1", save,
             "keep the menu's battle scene in memory during a match, so that it is there at once afterwards (about 500 MB of video memory); 0 frees it and loads it again");
         // Paint weapon PICKUPS with their weapon's registry color (a two-tone base/icon duotone) and dropped

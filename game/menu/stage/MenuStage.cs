@@ -689,6 +689,7 @@ public sealed partial class MenuStage : Node3D
         if (_quality < 0)
             return;
         using var _ = Prof.Sample("menustage");
+        FollowResolution();
         if (StartShot != "measure" && WantedQuality is var q && q != _wanted && !_building)
         {
             _wanted = q;

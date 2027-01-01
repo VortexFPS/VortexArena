@@ -30,8 +30,8 @@ internal static class BrowserMaps
         if (!PlainName.IsMatch(map))
             return false;
         JavaScriptBridge.Eval($"globalThis.vortexMaps && globalThis.vortexMaps.want('{map}')", true);
-        ulong until = Time.GetTicksMsec() + (ulong)(GiveUpSeconds * 1000.0);
-        while (Time.GetTicksMsec() < until)
+        ulong until = Time.GetTicksMsec() + (ulong)(GiveUpSeconds * 1000.0); // capture-audit: map download limit in a page; captures do not run there
+        while (Time.GetTicksMsec() < until) // capture-audit: map download limit in a page
         {
             string state = JavaScriptBridge.Eval($"globalThis.vortexMaps ? globalThis.vortexMaps.state('{map}') : 'failed'", true).AsString();
             if (state == "ready")

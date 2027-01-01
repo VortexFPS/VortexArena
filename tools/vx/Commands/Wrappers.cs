@@ -572,6 +572,7 @@ internal static class Wrappers
     [
         ("linux-client-ppc64le",    "dist/linux-client-ppc64le/VortexArena.ppc64le"),
         ("linux-dedicated-ppc64le", "dist/linux-dedicated-ppc64le/vortexarena-dedicated.ppc64le"),
+        ("web",                     "dist/web/vortex.html"),
     ];
 
     /// <summary>Every preset that can be exported by name, shipping or source-only.</summary>
@@ -602,7 +603,8 @@ internal static class Wrappers
         if (Directory.Exists(artifact)) return true;
         if (!File.Exists(artifact)) return false;
 
-        if (!PresetEmbedsPck(preset))
+        // A web export is a page with its .pck beside it, and its options have no embed_pck key to say so.
+        if (artifact.EndsWith(".html", StringComparison.Ordinal) || !PresetEmbedsPck(preset))
             return File.Exists(Path.ChangeExtension(artifact, ".pck"));
 
         try

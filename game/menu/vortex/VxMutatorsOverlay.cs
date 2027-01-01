@@ -139,9 +139,10 @@ public static partial class VxMutatorsOverlay
         leftCol.AddChild(bloodCheck);
         leftCol.AddChild(Vx.Pad(bloodSlider, 28f, 0f, 8f, 4f));
 
-        // Low gravity checkbox + slider (80..400 step 8, shown as % of 800)
+        // Low gravity checkbox + slider (80..400 step 8, shown as % of normal gravity)
         const string gravityHelp = "Make players and projectiles fall slower (percentage of normal gravity).";
-        var gravSlider = new MutatorSlider("Gravity", 80f, 400f, 8f, v => $"{Mathf.RoundToInt(v * 0.125f)}%", gravityHelp, ShowHelp, v =>
+        float normalGravity = DefaultGravity();
+        var gravSlider = new MutatorSlider("Gravity", 80f, 400f, 8f, v => $"{Mathf.RoundToInt(v / normalGravity * 100f)}%", gravityHelp, ShowHelp, v =>
         {
             savedGravity = v;
             VxServers.Save("sv_gravity", v.ToString("0", CultureInfo.InvariantCulture));
@@ -149,13 +150,13 @@ public static partial class VxMutatorsOverlay
         });
         var gravCheck = new MutatorCheck("Low gravity", gravityHelp, ShowHelp, pressed =>
         {
-            VxServers.Save("sv_gravity", pressed ? savedGravity.ToString("0", CultureInfo.InvariantCulture) : "800");
+            VxServers.Save("sv_gravity", pressed ? savedGravity.ToString("0", CultureInfo.InvariantCulture) : DefaultGravityString());
             SyncAll();
         });
         refreshers.Add(() =>
         {
             float cur = Cvar("sv_gravity");
-            bool on = cur > 0f && cur < 800f;
+            bool on = cur > 0f && cur < DefaultGravity();
             if (on) savedGravity = Mathf.Clamp(cur, 80f, 400f);
             gravCheck.SetState(on, true);
             gravSlider.SetState(savedGravity, on);
@@ -409,7 +410,7 @@ public static partial class VxMutatorsOverlay
         Def("g_midair", "0");
         Def("g_vampire", "0");
         Def("g_bloodloss", "0");
-        Def("sv_gravity", "800");
+        Def("sv_gravity", "730");
         Def("g_grappling_hook", "0");
         Def("g_jetpack", "0");
         Def("g_overkill", "0");
@@ -438,7 +439,7 @@ public static partial class VxMutatorsOverlay
         if (Cvar("g_buffs") > 0f) active.Add("Buffs");
         if (Cvar("g_vampire") != 0f && Cvar("g_instagib") == 0f) active.Add("Vampire");
         if (Cvar("g_bloodloss") > 0f && Cvar("g_instagib") == 0f) active.Add("Blood loss");
-        if (Cvar("sv_gravity") is > 0f and < 800f) active.Add("Low gravity");
+        if (Cvar("sv_gravity") is float grav && grav > 0f && grav < DefaultGravity()) active.Add("Low gravity");
         if (Cvar("g_midair") != 0f) active.Add("Midair");
         if (Cvar("g_touchexplode") != 0f) active.Add("Touch explode");
         if (Cvar("g_cloaked") != 0f) active.Add("Cloaked");
@@ -451,6 +452,13 @@ public static partial class VxMutatorsOverlay
             ? Localization.Tr("Usual rules")
             : string.Join(" · ", active.Take(4)) + (active.Count > 4 ? $" +{active.Count - 4}" : "");
     }
+
+    private static float DefaultGravity()
+        => float.TryParse(MenuState.Cvars.GetDefault("sv_gravity"), NumberStyles.Float,
+               CultureInfo.InvariantCulture, out float g) && g > 0f ? g : 730f;
+
+    private static string DefaultGravityString()
+        => MenuState.Cvars.GetDefault("sv_gravity") is { Length: > 0 } def ? def : "730";
 
     private static string BuildNewToysWeaponList()
     {

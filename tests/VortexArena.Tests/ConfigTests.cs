@@ -306,7 +306,8 @@ public class ConfigRealDataTests
         Assert.Equal(60f, cvars.GetFloat("g_monster_zombie_attack_leap_damage")); // monsters.cfg
         Assert.Equal("dm", cvars.GetString("gamecfg"));                            // gametypes-server.cfg
         Assert.Equal(1f, cvars.GetFloat("sv_minigames"));                         // minigames.cfg
-        Assert.Equal(800f, cvars.GetFloat("sv_gravity"));                          // physicsX.cfg (bare)
+        Assert.Equal(730f, cvars.GetFloat("sv_gravity"));                          // vortex-physics.cfg over physicsX.cfg
+        Assert.Equal(248f, cvars.GetFloat("sv_jumpvelocity"));                     // vortex-physics.cfg over physicsX.cfg
         Assert.Equal(20f, cvars.GetFloat("g_balance_blaster_primary_damage"));     // balance chain
 
         Assert.True(interp.CvarsAssigned > 3000, $"expected thousands of cvars, got {interp.CvarsAssigned}");

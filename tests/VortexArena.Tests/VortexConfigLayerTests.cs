@@ -57,6 +57,8 @@ public class VortexConfigLayerTests
         // it capped the upward velocity carried through a step-up to 1 qu/s, which Xonotic never does (and it
         // was the port's only shipped physics value that differed from Xonotic). It now matches the
         // compiled-in default, so it can no longer prove the layer LOADED: -1 is what you get either way.
+        Assert.Equal(730f, cvars.GetFloat("sv_gravity"));
+        Assert.Equal(248f, cvars.GetFloat("sv_jumpvelocity"));
         Assert.Equal(-1f, cvars.GetFloat("sv_step_upspeed_max"));
         Assert.Equal(-1f, cvars.GetFloat("g_physics_bryan_step_upspeed_max"));
 

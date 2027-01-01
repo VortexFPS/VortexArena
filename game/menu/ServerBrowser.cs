@@ -93,6 +93,13 @@ public sealed class ServerEntry
     /// <summary>The build-parity hash the server reported, or 0 when it isn't a VortexArena server.</summary>
     public uint BuildParity;
 
+    /// <summary>Stable Conductor server identifier when listed by Conductor, or empty when unknown.</summary>
+    public string ServerId = "";
+
+    /// <summary>Secondary address for a row merged across LAN + WAN (e.g. the public WAN address when
+    /// <see cref="Address"/> holds the direct LAN endpoint), so bookmarks and last-server lookups match either.</summary>
+    public string AlternateAddress = "";
+
     /// <summary>Normalized game slug reported by Conductor or inferred from UDP getinfo
     /// (<c>"vortex"</c>, <c>"xonotic"</c>, <c>"rexuiz"</c>, <c>"nexuiz"</c>, or <c>""</c> when unknown).</summary>
     public string Game = "";
@@ -284,7 +291,10 @@ public sealed class ServerBrowser : IDisposable
         if (string.IsNullOrEmpty(address))
             return null;
         string norm = NormalizeAddress(address);
-        return _servers.Find(s => s.Address == norm) ?? _servers.Find(s => s.Address == address);
+        return _servers.Find(s => s.Address == norm)
+               ?? _servers.Find(s => s.Address == address)
+               ?? _servers.Find(s => s.AlternateAddress == norm)
+               ?? _servers.Find(s => s.AlternateAddress == address);
     }
 
     /// <summary>
@@ -467,13 +477,10 @@ public sealed class ServerBrowser : IDisposable
         foreach (ServerListEntry entry in result.Servers)
         {
             string gameAddress = FormatAddressPort(entry.Address, entry.Port);
-            ServerEntry? row = _servers.Find(s => s.Address == gameAddress);
-            if (row is null)
-            {
-                row = new ServerEntry { Address = gameAddress };
-                _servers.Add(row);
-            }
+            ServerEntry? existing = _servers.Find(s => s.Address == gameAddress);
+            ServerEntry row = existing ?? new ServerEntry { Address = gameAddress };
 
+            row.ServerId = entry.ServerId ?? "";
             row.Favorite |= _favoriteAddresses.Contains(gameAddress);
 
             string game = string.IsNullOrEmpty(entry.Game) ? "vortex" : entry.Game;
@@ -531,10 +538,13 @@ public sealed class ServerBrowser : IDisposable
                     row.Gametype = entry.Gametype;
             }
 
-            row.Category = CategoryForEntry(row);
-            _conductorPopulated.Add(gameAddress);
+            ServerEntry effective = MergeDuplicateIntoList(row, alreadyInList: existing is not null);
+            _conductorPopulated.Add(effective.Address);
 
-            ProbeConductorServer(entry, gameAddress);
+            // When merged with a LAN row that already measured direct LAN ping, keep that local ping
+            // instead of issuing a redundant WAN probe over hairpin NAT.
+            if (!(effective.IsLan && effective.Ping >= 0))
+                ProbeConductorServer(entry, effective.Address);
         }
 
         Revision++;
@@ -625,8 +635,11 @@ public sealed class ServerBrowser : IDisposable
                 : FormatAddressPort(from.Address.ToString(), from.Port);
             ServerEntry entry = _servers.Find(s => s.Address == address)
                                 ?? AddAndReturn(new ServerEntry { Address = address });
-            entry.Ping = ping;
+            entry.Ping = entry.IsLan && entry.Ping >= 0
+                ? ServerBrowserLogic.SelectPreferredPing(entry.Ping, ping)
+                : ping;
             PopulateFromInfo(entry, info, fromConductor: _conductorPopulated.Contains(address));
+            MergeDuplicateIntoList(entry, alreadyInList: true);
         };
 
         return link;
@@ -672,6 +685,8 @@ public sealed class ServerBrowser : IDisposable
         existing.Queried = entry.Queried;
         existing.IsVortexArena = entry.IsVortexArena;
         existing.BuildParity = entry.BuildParity;
+        existing.ServerId = entry.ServerId;
+        existing.AlternateAddress = entry.AlternateAddress;
         existing.Game = entry.Game;
         existing.QueryPort = entry.QueryPort;
         existing.Region = entry.Region;
@@ -684,6 +699,120 @@ public sealed class ServerBrowser : IDisposable
         if (isLan) existing.IsLan = true;
         existing.Category = CategoryForEntry(existing);
         Revision++;
+    }
+
+    /// <summary>
+    /// Deduplicate <paramref name="candidate"/> against existing rows in <see cref="_servers"/> using
+    /// <see cref="ServerBrowserLogic.AreLanWanDuplicates"/>. When a LAN + WAN match is found, folds both
+    /// into the existing row (keeping direct LAN address/ping and rich Conductor metadata) and removes any
+    /// redundant row. Returns the surviving row.
+    /// </summary>
+    private ServerEntry MergeDuplicateIntoList(ServerEntry candidate, bool alreadyInList)
+    {
+        ServerDedupeEntry candSnap = ToDedupeEntry(candidate);
+        ServerEntry? match = null;
+        for (int i = 0; i < _servers.Count; i++)
+        {
+            ServerEntry other = _servers[i];
+            if (ReferenceEquals(other, candidate))
+                continue;
+            if (ServerBrowserLogic.AreLanWanDuplicates(ToDedupeEntry(other), candSnap))
+            {
+                match = other;
+                break;
+            }
+        }
+
+        if (match is not null)
+        {
+            string oldMatchAddress = match.Address;
+            ServerDedupeEntry merged = ServerBrowserLogic.MergeEntries(ToDedupeEntry(match), candSnap);
+            ApplyDedupeEntry(match, merged);
+            match.Category = CategoryForEntry(match);
+            if (alreadyInList)
+                _servers.Remove(candidate);
+            if (_conductorPopulated.Contains(candidate.Address) || _conductorPopulated.Contains(oldMatchAddress))
+                _conductorPopulated.Add(match.Address);
+            Revision++;
+            return match;
+        }
+
+        if (!alreadyInList)
+            _servers.Add(candidate);
+        candidate.Category = CategoryForEntry(candidate);
+        return candidate;
+    }
+
+    private static ServerDedupeEntry ToDedupeEntry(ServerEntry e) => new(
+        Address: e.Address,
+        AlternateAddress: e.AlternateAddress,
+        ServerId: e.ServerId,
+        IsLan: e.IsLan,
+        Favorite: e.Favorite,
+        Queried: e.Queried,
+        Game: e.Game,
+        IsVortexArena: e.IsVortexArena,
+        BuildParity: e.BuildParity,
+        Name: e.Name,
+        Map: e.Map,
+        Gametype: e.Gametype,
+        Players: e.Players,
+        Bots: e.Bots,
+        MaxPlayers: e.MaxPlayers,
+        Ping: e.Ping,
+        QueryPort: e.QueryPort,
+        Region: e.Region,
+        Orchestrated: e.Orchestrated,
+        PasswordProtected: e.PasswordProtected,
+        ModName: e.ModName,
+        Pure: e.Pure,
+        PureAvailable: e.PureAvailable,
+        QcFreeSlots: e.QcFreeSlots,
+        ServerFlags: e.ServerFlags,
+        QcStatus: e.QcStatus,
+        Version: e.Version,
+        TermsOfServiceUrl: e.TermsOfServiceUrl,
+        PlayerNames: e.PlayerNames,
+        Roster: e.Roster,
+        RelayAddress: e.RelayAddress,
+        RelayOf: e.RelayOf,
+        RelayDelaySeconds: e.RelayDelaySeconds);
+
+    private static void ApplyDedupeEntry(ServerEntry target, in ServerDedupeEntry merged)
+    {
+        target.Address = merged.Address;
+        target.AlternateAddress = merged.AlternateAddress;
+        target.ServerId = merged.ServerId;
+        target.IsLan = merged.IsLan;
+        target.Favorite = merged.Favorite;
+        target.Queried = merged.Queried;
+        target.Game = merged.Game;
+        target.IsVortexArena = merged.IsVortexArena;
+        target.BuildParity = merged.BuildParity;
+        target.Name = merged.Name;
+        target.Map = merged.Map;
+        target.Gametype = merged.Gametype;
+        target.Players = merged.Players;
+        target.Bots = merged.Bots;
+        target.MaxPlayers = merged.MaxPlayers;
+        target.Ping = merged.Ping;
+        target.QueryPort = merged.QueryPort;
+        target.Region = merged.Region;
+        target.Orchestrated = merged.Orchestrated;
+        target.PasswordProtected = merged.PasswordProtected;
+        target.ModName = merged.ModName;
+        target.Pure = merged.Pure;
+        target.PureAvailable = merged.PureAvailable;
+        target.QcFreeSlots = merged.QcFreeSlots;
+        target.ServerFlags = merged.ServerFlags;
+        target.QcStatus = merged.QcStatus;
+        target.Version = merged.Version;
+        target.TermsOfServiceUrl = merged.TermsOfServiceUrl;
+        target.PlayerNames = merged.PlayerNames;
+        target.Roster = merged.Roster;
+        target.RelayAddress = merged.RelayAddress;
+        target.RelayOf = merged.RelayOf;
+        target.RelayDelaySeconds = merged.RelayDelaySeconds;
     }
 
     /// <summary>
@@ -885,6 +1014,11 @@ public sealed class ServerBrowser : IDisposable
             {
                 var entry = new ServerEntry { Address = from.ToString(), IsLan = true, Ping = ping };
                 PopulateFromInfo(entry, info);
+                if (entry.QueryPort == 0 && ServerBrowserLogic.TrySplitAddressPort(entry.Address, out _, out int gamePort)
+                    && gamePort > 0 && from.Port != gamePort)
+                {
+                    entry.QueryPort = from.Port;
+                }
                 found.Add(entry);
             };
             for (int port = LanDiscoveryPort; port < LanDiscoveryPort + LanSweepRange; port++)
@@ -973,16 +1107,28 @@ public sealed class ServerBrowser : IDisposable
     /// </summary>
     public void ToggleFavorite(string address)
     {
-        if (IsFavorite(address)) RemoveFavorite(address);
-        else AddFavorite(address);
+        string norm = NormalizeAddress(address);
+        ServerEntry? row = FindByAddress(norm);
+        string alt = row is not null && row.AlternateAddress.Length > 0 ? NormalizeAddress(row.AlternateAddress) : "";
+        bool wasFav = IsFavorite(norm) || (alt.Length > 0 && IsFavorite(alt));
+
+        if (wasFav)
+        {
+            RemoveFavorite(norm);
+            if (alt.Length > 0) RemoveFavorite(alt);
+        }
+        else
+        {
+            AddFavorite(norm);
+        }
 
         // Recategorise in place rather than re-querying: the star changed, not the server.
-        string norm = NormalizeAddress(address);
         foreach (ServerEntry s in _servers)
         {
-            if (s.Address != norm)
+            if (s.Address != norm && s.AlternateAddress != norm && (alt.Length == 0 || (s.Address != alt && s.AlternateAddress != alt)))
                 continue;
-            s.Favorite = _favoriteAddresses.Contains(norm);
+            s.Favorite = _favoriteAddresses.Contains(s.Address)
+                         || (s.AlternateAddress.Length > 0 && _favoriteAddresses.Contains(s.AlternateAddress));
             s.Category = CategoryForEntry(s);
         }
         Revision++;

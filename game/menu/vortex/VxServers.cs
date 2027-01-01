@@ -4,6 +4,7 @@ using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
 using VortexArena.Engine.Simulation;
+using VortexArena.Net;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -93,6 +94,46 @@ public static class VxServers
     // ---------------------------------------------------------------------------------------------- describing
 
     public enum Code { Stock, Changed, Mod, Xonotic, Unknown }
+
+    /// <summary>True when <paramref name="s"/> is a Vortex Arena server.</summary>
+    public static bool IsVortex(ServerEntry s) => ServerBrowserLogic.IsVortexGame(s.Game, s.IsVortexArena);
+
+    /// <summary>True when <paramref name="s"/> matches the selected game filter pill.</summary>
+    public static bool MatchesGameFilter(ServerEntry s, ServerGameFilter filter)
+        => ServerBrowserLogic.MatchesGameFilter(s.Game, s.IsVortexArena, s.Queried, filter);
+
+    /// <summary>Display label for a game filter pill.</summary>
+    public static string GameFilterLabel(ServerGameFilter filter) => filter switch
+    {
+        ServerGameFilter.VortexArena => "Vortex Arena",
+        ServerGameFilter.Xonotic => "Xonotic",
+        ServerGameFilter.Rexuiz => "Rexuiz",
+        _ => "All",
+    };
+
+    /// <summary>Game icon slug for a filter pill, or empty for <see cref="ServerGameFilter.All"/>.</summary>
+    public static string GameFilterIconSlug(ServerGameFilter filter) => filter switch
+    {
+        ServerGameFilter.VortexArena => "vortex",
+        ServerGameFilter.Xonotic => "xonotic",
+        ServerGameFilter.Rexuiz => "rexuiz",
+        _ => "",
+    };
+
+    /// <summary>Primary rule-chip label used when sorting by the Rules column.</summary>
+    public static string RulesLabel(ServerEntry s)
+    {
+        foreach ((string t, _) in Chips(s)) return t;
+        return "";
+    }
+
+    /// <summary>Compare two server rows via <see cref="ServerBrowserLogic.CompareServers"/>.</summary>
+    public static int CompareServers(ServerEntry a, ServerEntry b, ServerSortColumn column, bool descending, bool vortexFirst)
+    {
+        var ka = new ServerSortKey(a.Game, a.IsVortexArena, Name(a), RulesLabel(a), MapTitle(a.Map), a.Humans, a.Ping, a.Address);
+        var kb = new ServerSortKey(b.Game, b.IsVortexArena, Name(b), RulesLabel(b), MapTitle(b.Map), b.Humans, b.Ping, b.Address);
+        return ServerBrowserLogic.CompareServers(ka, kb, column, descending, vortexFirst);
+    }
 
     /// <summary>What a player will run into there, judged from the server's own status line.</summary>
     public static Code CodeOf(ServerEntry s) =>

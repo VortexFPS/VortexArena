@@ -189,6 +189,8 @@ public sealed partial class ServerNet : IDisposable
     private long _lastRosterSig = long.MinValue;
     private int _lastBuiltScoreVersion = int.MinValue;
     private int _lastBuiltPeerStatsSeq = int.MinValue;
+    private long _lastMeasuredPingSig;
+    private float _nextMeasuredPingSampleTime;
     private readonly List<(int team, int score)> _scoreTeams = new();
     // QC Scoreboard_Rankings_Draw records for this map, in best-first order.
     private readonly List<(int timeEncoded, string holder)> _scoreRankings = new();
@@ -1395,9 +1397,9 @@ public sealed partial class ServerNet : IDisposable
                 break;
             Player p = kv.Key;
             PeerState st = kv.Value;
-            int? pingMs = _peerNetStats.TryGetValue(st.PeerId, out var ns) && ns.PingMs >= 0
-                ? ns.PingMs
-                : (st.HasRtt ? System.Math.Max(0, (int)System.MathF.Round(st.MeasuredRtt * 1000f)) : null);
+            int transportPing = _peerNetStats.TryGetValue(st.PeerId, out var ns) ? ns.PingMs : -1;
+            int effectivePing = VortexArena.Net.ScoreboardBlock.EffectivePingMs(transportPing, st.HasRtt, st.MeasuredRtt);
+            int? pingMs = effectivePing >= 0 ? effectivePing : null;
             list.Add(new Conductor.Protocol.ServerPlayer
             {
                 Name = SanitizeAnnouncePlayerName(p.NetName, isBot: false),
@@ -5114,8 +5116,25 @@ public sealed partial class ServerNet : IDisposable
 
         int scoreVer = VortexArena.Common.Gameplay.Scoring.GameScores.Version;
         int peerStatsSeq = System.Threading.Volatile.Read(ref _peerNetStatsSeq);
+        bool measuredPingChanged = false;
+        if (_world.Time >= _nextMeasuredPingSampleTime || _world.Time < _nextMeasuredPingSampleTime - 1f)
+        {
+            _nextMeasuredPingSampleTime = _world.Time + PeerStatsIntervalSeconds;
+            long measuredSig = 17;
+            foreach (PeerState st in _byPlayer.Values)
+            {
+                int ms = st.HasRtt ? System.Math.Max(0, (int)System.MathF.Round(st.MeasuredRtt * 1000f)) : -1;
+                measuredSig = unchecked(measuredSig * 31 + st.PeerId);
+                measuredSig = unchecked(measuredSig * 31 + ms);
+            }
+            if (measuredSig != _lastMeasuredPingSig)
+            {
+                _lastMeasuredPingSig = measuredSig;
+                measuredPingChanged = true;
+            }
+        }
         bool hasLiveRankingsOrAward = _world.GameType is Race or Cts or Ctf { LeaderboardEnabled: true };
-        if (!hasLiveRankingsOrAward && scoreVer == _lastBuiltScoreVersion && peerStatsSeq == _lastBuiltPeerStatsSeq && _scoreRows.Count == players.Count)
+        if (!hasLiveRankingsOrAward && !measuredPingChanged && scoreVer == _lastBuiltScoreVersion && peerStatsSeq == _lastBuiltPeerStatsSeq && _scoreRows.Count == players.Count)
             return;
         _lastBuiltScoreVersion = scoreVer;
         _lastBuiltPeerStatsSeq = peerStatsSeq;
@@ -5127,18 +5146,19 @@ public sealed partial class ServerNet : IDisposable
             // QC ping_packetloss (server/world.qc:74): a connected human's measured ENet packet loss, quantized
             // to a 0..255 byte (min(ceil(loss*255),255)); bots and unmapped players send 0.
             int plByte = 0;
-            // QC SP_PING (scoreboard.qc:1041): a connected human's measured ENet round-trip time (ms); bots and
-            // unmapped players send -1 (unknown → the client renders the neutral '-' rather than a fake number).
+            // QC SP_PING (scoreboard.qc:1041): a connected human's effective round-trip time (ms), combining
+            // ENet's transport RTT and the server's gameplay-measured RTT (so client net_fakelag shows on remote
+            // scoreboards too). Bots and unmapped players send -1.
             int pingMs = -1;
-            // Read the main-thread sample (SamplePeerStats), NOT the live ENet peer: this encode runs on the sim
-            // worker when threaded and ENetMultiplayerPeer is main-thread-affine. A peer that connected inside the
-            // current 0.25s sample window simply reads as unmapped for one window (ping -1 → the neutral '-'),
-            // which is what it already rendered before its first RTT estimate existed.
-            if (_byPlayer.TryGetValue(p, out PeerState? plSt)
-                && _peerNetStats.TryGetValue(plSt.PeerId, out (int PingMs, float Loss) ns))
+            if (_byPlayer.TryGetValue(p, out PeerState? plSt))
             {
-                plByte = System.Math.Min((int)System.MathF.Ceiling(ns.Loss * 255f), 255);
-                pingMs = ns.PingMs;
+                int transportPing = -1;
+                if (_peerNetStats.TryGetValue(plSt.PeerId, out (int PingMs, float Loss) ns))
+                {
+                    plByte = System.Math.Min((int)System.MathF.Ceiling(ns.Loss * 255f), 255);
+                    transportPing = ns.PingMs;
+                }
+                pingMs = VortexArena.Net.ScoreboardBlock.EffectivePingMs(transportPing, plSt.HasRtt, plSt.MeasuredRtt);
             }
             // carry the entcs name/team slice so the client can label/group the row without an entcs stream
             // (the port has no entcs name source; the scoreboard would otherwise have an opaque net id).

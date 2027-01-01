@@ -241,6 +241,7 @@ public class VortexConfigLayerTests
         Assert.Equal(0f, cvars.GetFloat("g_shootfromeye"));
         Assert.Equal(0f, cvars.GetFloat("g_shootfromcenter"));
         Assert.Equal("", cvars.GetString("g_shootfromfixedorigin"));
+        Assert.Equal(120f, cvars.GetFloat("sv_maxidle_playertospectator"));
     }
 
     /// <summary>

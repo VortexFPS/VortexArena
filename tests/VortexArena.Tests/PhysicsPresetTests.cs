@@ -136,12 +136,13 @@ public class PhysicsPresetTests
         Assert.Null(PhysicsPreset.OptionFor("sv_gameplayfix_stepdown_maxspeed"));
         Assert.Null(PhysicsPreset.OptionFor("g_movement_highspeed"));
         Assert.Null(PhysicsPreset.OptionFor("sv_gameplayfix_nudgeoutofsolid"));
-        // The stock 36-option QC block plus two port extensions. The other
+        // The stock 36-option QC block plus three port extensions. The other
         // step-up cvar (sv_step_upspeed_scale) stays GLOBAL — no preset varies it — so it is NOT resolvable.
         Assert.Equal("step_upspeed_max", PhysicsPreset.OptionFor("sv_step_upspeed_max"));
         Assert.Null(PhysicsPreset.OptionFor("sv_step_upspeed_scale"));
         Assert.Equal("uphill_recovery", PhysicsPreset.OptionFor("sv_uphill_recovery"));
-        Assert.Equal(38, PhysicsPreset.Options.Length);
+        Assert.Equal("ramp_boost_max", PhysicsPreset.OptionFor("sv_ramp_boost_max"));
+        Assert.Equal(39, PhysicsPreset.Options.Length);
     }
 
     [Fact]

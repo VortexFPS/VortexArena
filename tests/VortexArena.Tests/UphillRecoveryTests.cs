@@ -16,6 +16,7 @@ namespace VortexArena.Tests;
 public sealed class UphillRecoveryTests : IDisposable
 {
     private const string Name = "sv_uphill_recovery";
+    private const string RampMax = "sv_ramp_boost_max";
     private readonly IEngineServices? _services = Api.Services;
     private readonly MovementParameters? _prediction = MovementParameters.PredictionOverride;
     private readonly Func<Entity, float[]?>? _preset = MovementParameters.PresetProvider;
@@ -236,9 +237,206 @@ public sealed class UphillRecoveryTests : IDisposable
         float[] values = MoveVarsBlock.Capture(_cvars);
         Assert.Equal(expected, MovementParameters.FromCvars().UphillRecovery);
         Assert.Equal(expected, MovementParameters.FromValues(values).UphillRecovery);
-        Assert.Equal(0f, MovementParameters.FromValues(values[..^1]).UphillRecovery);
-        MoveVarsBlock.Apply(_cvars, values[..^1]);
+        Assert.Equal(0f, MovementParameters.FromValues(values[..50]).UphillRecovery);
+        MoveVarsBlock.Apply(_cvars, values[..50]);
         Assert.Equal(0f, MovementParameters.FromCvars().UphillRecovery);
+    }
+
+    [Theory]
+    [InlineData(800, 300)]       // below the 375 units/s threshold
+    [InlineData(1500, 452.6515)] // 580 units/s of ramp lift before limiting
+    public void ShippedRampLimitPreservesOrdinaryLiftAndSoftensFastJumps(float approach, float lift)
+    {
+        _cvars.Set(RampMax, "500");
+        Player p = Land("0", x: approach, z: -100);
+        float horizontal = p.Velocity.X;
+        _physics.Move(p, new MovementInput { FrameTime = 1f / 64, ButtonJump = true });
+        Assert.False(p.OnGround);
+        Assert.Equal(horizontal, p.Velocity.X, 3);
+        Assert.Equal(lift + 260f - 800f / 64, p.Velocity.Z, 2);
+    }
+
+    [Theory]
+    [InlineData("0", 32)]
+    [InlineData("0.5", 64)]
+    [InlineData("1", 128)]
+    public void BoostLimitOnlyChangesFastTakeoffAndPredictsWithoutCachedNormal(string recovery, int hz)
+    {
+        Player stock = Land(recovery, x: 800, y: 90, z: -100, hz: hz);
+        _cvars.Set(RampMax, "200");
+        Player limited = Land(recovery, x: 800, y: 90, z: -100, hz: hz);
+        Player client = Land(recovery, x: 800, y: 90, z: -100, hz: hz, predicted: true);
+        Assert.True(limited.OnGround);
+        Assert.Equal(stock.Velocity, limited.Velocity);
+        Assert.Equal(stock.Origin, limited.Origin);
+        client.GroundNormal = Vector3.UnitZ; // a replay can start with stale carrier fields
+        Vector3 v = limited.Velocity;
+        var input = new MovementInput { FrameTime = 1f / hz, ButtonJump = true };
+        _cvars.Set(RampMax, "0");
+        _physics.Move(stock, input);
+        _cvars.Set(RampMax, "200");
+        _physics.Move(limited, input);
+        Assert.False(limited.OnGround);
+        Assert.Equal(stock.Velocity.X, limited.Velocity.X);
+        Assert.Equal(stock.Velocity.Y, limited.Velocity.Y);
+        Assert.Equal(v.Z + 260f - 800f / hz, stock.Velocity.Z, 2);
+        Assert.InRange(limited.Velocity.Z + 800f / hz - 260f, 185f, 200f);
+        Assert.True(limited.Origin.Z < stock.Origin.Z);
+
+        _cvars.Set("g_physics_clientselect", "1");
+        _cvars.Set("g_physics_clientselect_options", "bryan");
+        _cvars.Set("g_physics_bryan_ramp_boost_max", "200");
+        _cvars.Set(RampMax, "0");
+        float[] values = MoveVarsBlock.CaptureResolved(_cvars, "bryan", MoveVarsBlock.Capture(_cvars), _cvars.Has);
+        MovementParameters.PredictionOverride = MovementParameters.FromValues(values);
+        input.Predicted = true;
+        _physics.Move(client, input);
+        Assert.Equal(limited.Origin, client.Origin);
+        Assert.Equal(limited.Velocity, client.Velocity);
+    }
+
+    [Theory]
+    [InlineData(0.5f, 360, -200, 0)] // modest ramp jump
+    [InlineData(-0.5f, 360, -400, 0)] // downhill
+    [InlineData(0, 800, -200, 400)] // flat ground and external upward impulse
+    [InlineData(0.5f, 800, -100, 300)] // external lift on top of ramp movement
+    public void OrdinaryAndNonRampLaunchesStayIdentical(float grade, float x, float z, float extra)
+    {
+        (Vector3, Vector3) Jump(string limit)
+        {
+            _cvars.Set(RampMax, limit);
+            Player p = Land("0.5", grade, x, z: z);
+            p.Velocity.Z += extra;
+            _physics.Move(p, new MovementInput { FrameTime = 1f / 64, ButtonJump = true });
+            return (p.Origin, p.Velocity);
+        }
+        Assert.Equal(Jump("0"), Jump("200"));
+    }
+
+    [Fact]
+    public void ExistingStricterJumpCapStillWins()
+    {
+        _cvars.Set("sv_jumpspeedcap_max", "0.25");
+        _cvars.Set("sv_jumpspeedcap_max_disable_on_ramps", "0");
+        _cvars.Set(RampMax, "200");
+        Player p = Land("0", x: 800, z: -100);
+        _physics.Move(p, new MovementInput { FrameTime = 1f / 64, ButtonJump = true });
+        Assert.Equal(325f - 800f / 64, p.Velocity.Z, 3);
+    }
+
+    [Fact]
+    public void ExtremeSpeedCannotForceTheJumpBackIntoTheRamp()
+    {
+        _cvars.Set(RampMax, "200");
+        Player p = Land("1", grade: 1, x: 1500, z: -800);
+        float speed = p.Velocity.X;
+        Assert.True(speed > 1000);
+        _physics.Move(p, new MovementInput { FrameTime = 1f / 64, ButtonJump = true });
+        Assert.Equal(speed, p.Velocity.X, 2);
+        Assert.True(p.Velocity.Z <= speed);
+        Assert.False(Api.Trace.Trace(p.Origin, p.Mins, p.Maxs, p.Origin, MoveFilter.Normal, p).StartSolid);
+    }
+
+    [Theory]
+    [InlineData(32)]
+    [InlineData(64)]
+    [InlineData(128)]
+    public void FastJumpThatClearsTheLipInOneCommandStillLimitsFreeFlight(int hz)
+    {
+        var world = new StairCourse().Ramp(-256, -256, 16, 16).Block(16, 1024, 16).World;
+        Api.Services = new MovementTestServices(world, new MutableClock(), _cvars);
+        _cvars.Set(RampMax, "200");
+        var p = new Player
+        {
+            Origin = new(-2, 0, 38.05f), Velocity = new(900, 0, 900),
+            Flags = EntFlags.JumpReleased | EntFlags.OnGround, MoveType = MoveType.Walk, Gravity = 1,
+        };
+        _physics.Move(p, new MovementInput { FrameTime = 1f / hz, ButtonJump = true });
+        Assert.False(p.OnGround);
+        Assert.Equal(900f, p.Velocity.X, 2);
+        Assert.InRange(p.Velocity.Z + 800f / hz, 450f, 460f);
+        Assert.True(p.Origin.Z > 40);
+    }
+
+    [Theory]
+    [InlineData(false, -2f)]
+    [InlineData(true, -2f)]
+    [InlineData(false, -7.5f)] // the flat lip is still within the one-unit ground probe
+    public void CrestWithoutJumpLimitsLiftOnlyOnceEvenOnLandingTick(bool airborne, float startX)
+    {
+        // The ramp ends when the leading hull corner reaches x = 16.
+        var world = new StairCourse().Ramp(-256, -128, 16, 8).Block(16, 1024, 8).World;
+        Api.Services = new MovementTestServices(world, new MutableClock(), _cvars);
+        Player Cross(string limit)
+        {
+            _cvars.Set(RampMax, limit);
+            var p = new Player
+            {
+                Origin = new(startX, 0, 32 + startX / 2 + (airborne ? 0.25f : 0.04f)),
+                Velocity = airborne ? new(800, 0, -100) : new(600, 0, 300),
+                Flags = EntFlags.JumpReleased | (airborne ? 0 : EntFlags.OnGround),
+                MoveType = MoveType.Walk, Gravity = 1,
+            };
+            _physics.Move(p, new MovementInput { FrameTime = 1f / 64 });
+            return p;
+        }
+        Player stock = Cross("0");
+        Player limited = Cross("200");
+        Assert.True(stock.Velocity.Z > 240f);
+        Assert.Equal(stock.Origin, limited.Origin);
+        Assert.Equal(stock.Velocity.X, limited.Velocity.X);
+        Assert.InRange(limited.Velocity.Z, 180f, 200f);
+        float vz = limited.Velocity.Z;
+        bool canJump = limited.OnGround;
+        Assert.Equal(airborne || startX == -7.5f, canJump);
+        _physics.Move(limited, new MovementInput { FrameTime = 1f / 64, ButtonJump = canJump });
+        Assert.Equal(vz + (canJump ? 260 : 0) - 800f / 64, limited.Velocity.Z, 2);
+    }
+
+    [Theory]
+    [InlineData(8, 32, 360)]
+    [InlineData(16, 24, 720)]
+    [InlineData(24, 24, 1100)]
+    public void FastStairsAreIdenticalFrameByFrame(int rise, int tread, int speed)
+    {
+        Api.Services = new MovementTestServices(StairCourse.Flight(rise, tread, 18).World, new MutableClock(), _cvars);
+        Player Runner() => new() { Origin = new(-48, 0, 24.04f), Velocity = new(speed, 0, 0),
+            MoveType = MoveType.Walk, Flags = EntFlags.JumpReleased | EntFlags.OnGround, Gravity = 1 };
+        Player stock = Runner(), limited = Runner();
+        _cvars.Set(Name, "0.5");
+        for (int i = 0; i < 128; i++)
+        {
+            var input = new MovementInput { FrameTime = 1f / 64, ButtonJump = true, MoveValues = new(360, 0, 0) };
+            _cvars.Set(RampMax, "0");
+            _physics.Move(stock, input);
+            _cvars.Set(RampMax, "100"); // even below normal jump speed
+            _physics.Move(limited, input);
+            Assert.Equal(stock.Origin, limited.Origin);
+            Assert.Equal(stock.Velocity, limited.Velocity);
+            Assert.Equal(stock.Flags, limited.Flags);
+        }
+        Assert.True(limited.Origin.X > 17 * tread);
+    }
+
+    [Fact]
+    public void RampLimitDisabledByDefaultAndClearedForOlderServers()
+    {
+        Cvars.RegisterDefaultsInto(_cvars);
+        Assert.Equal("0", _cvars.GetString(RampMax));
+        foreach (string invalid in new[] { "-1", "NaN", "Infinity" })
+        {
+            _cvars.Set(RampMax, invalid);
+            Assert.Equal(0f, MovementParameters.FromCvars().RampBoostMax);
+            Assert.Equal(0f, MovementParameters.FromValues(MoveVarsBlock.Capture(_cvars)).RampBoostMax);
+        }
+        _cvars.Set(RampMax, "200");
+        _cvars.Set(Name, "0.5");
+        float[] values = MoveVarsBlock.Capture(_cvars);
+        Assert.Equal(200f, MovementParameters.FromValues(values).RampBoostMax);
+        Assert.Equal(0f, MovementParameters.FromValues(values[..51]).RampBoostMax);
+        MoveVarsBlock.Apply(_cvars, values[..51]);
+        Assert.Equal(0f, MovementParameters.FromCvars().RampBoostMax);
+        Assert.Equal(0.5f, MovementParameters.FromCvars().UphillRecovery);
     }
 
     private sealed class DamageLog : IDamageSystem

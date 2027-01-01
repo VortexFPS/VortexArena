@@ -87,6 +87,10 @@ internal static class Program
               doctor      Diagnose the toolchain and content. Changes nothing.
               setup       Bring this clone to a runnable state.
                             --profile <p>   play | dev | server | ci | launcher
+                                            (launcher installs only the pinned Godot editor)
+                            --editor-only   install only the pinned Godot editor into
+                                            .godot-bin/ (skips maps, templates, and system
+                                            dependency checks regardless of profile)
                             --yes           proceed without confirming
                             --dry-run       print the plan, change nothing
                             --install-deps  let vx run the detected system package

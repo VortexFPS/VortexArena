@@ -35,27 +35,69 @@ namespace Vx.Commands;
 /// </summary>
 internal static class Setup
 {
+    /// <param name="CheckSystemDeps">
+    /// Whether host toolchain dependencies (<c>dotnet</c>, <c>python3</c>, <c>git</c>, <c>curl</c>,
+    /// <c>unzip</c>) are audited as manual prerequisites. False for editor-only setups (<c>launcher</c>
+    /// profile or <c>--editor-only</c>) so an unattended editor install succeeds whenever the pinned Godot
+    /// editor is installed or already available without failing on unrelated host tools that <c>vx</c> does
+    /// not need.
+    /// </param>
     /// <param name="MaySystemInstall">
     /// Whether <c>--install-deps</c> is honoured at all. False for the two unattended profiles: reshaping a
     /// host you were merely invoked on is not the same permission as setting up the clone you were pointed at.
     /// </param>
-    private sealed record Profile(string Name, string Blurb, bool Godot, bool Maps, bool Templates,
-                                  bool MayPrompt, bool MaySystemInstall);
+    internal sealed record Profile(
+        string Name,
+        string Blurb,
+        bool Godot,
+        bool Maps,
+        bool Templates,
+        bool CheckSystemDeps,
+        bool MayPrompt,
+        bool MaySystemInstall);
 
-    private static readonly Profile[] Profiles =
+    internal static readonly Profile[] Profiles =
     [
-        new("play",     "run the game: engine + maps",                    true,  true,  true,  true,  true),
-        new("dev",      "develop: engine + maps + export templates",      true,  true,  true,  true,  true),
-        new("server",   "dedicated server: maps only, no editor",         false, true,  true,  true,  true),
-        new("ci",       "non-interactive; installs nothing it is not told to", true,  true,  true,  false, false),
-        // Godot went true 2026-08-06. This profile was "content only" because the launcher resolved its
-        // own engine and refused when it found none — which meant an operator's first build failed with
-        // instructions to go and install by hand, while the tool that installs the RIGHT one by
-        // construction sat in the clone it had just cloned. VortexLauncher now calls this profile when no
-        // editor is present, so the profile has to be able to supply one. MayPrompt/MaySystemInstall stay
-        // false: it still runs unattended and still has no business reshaping a host it was invoked on.
-        new("launcher", "invoked by VortexLauncher; engine + content",    true,  true,  true,  false, false),
+        new("play",     "run the game: engine + maps",                         true,  true,  true,  true,  true,  true),
+        new("dev",      "develop: engine + maps + export templates",           true,  true,  true,  true,  true,  true),
+        new("server",   "dedicated server: maps only, no editor",              false, true,  true,  true,  true,  true),
+        new("ci",       "non-interactive; installs nothing it is not told to", true,  true,  true,  true,  false, false),
+        // Editor-only: VortexLauncher's SourceProvider invokes `vx setup --profile launcher --yes` solely to
+        // auto-install a missing pinned Godot editor into .godot-bin/. SourceProvider already fetches only
+        // the host platform's export template (`vx engine --only <host-platform>`) and conditionally fetches
+        // compiled maps (`vx maps`, honouring the user's "Include compiled maps" / --skip-maps toggle).
+        // Downloading all 4 export templates and ~700 MB of maps here wasted bandwidth and bypassed
+        // --skip-maps. CheckSystemDeps is also false so unattended launcher runs succeed whenever the pinned
+        // Godot editor is installed or already available (e.g. godot-mono on PATH) without failing on
+        // unrelated manual items like curl/unzip. MayPrompt/MaySystemInstall stay false.
+        new("launcher", "invoked by VortexLauncher; pinned Godot editor only", true,  false, false, false, false, false),
     ];
+
+    internal enum PlanStepKind
+    {
+        InstallSystemDeps,
+        InstallGodot,
+        FetchMaps,
+        FetchTemplates,
+    }
+
+    internal sealed record PlanStep(PlanStepKind Kind, string What, Func<int> Act);
+
+    internal sealed record SetupPlan(
+        Profile EffectiveProfile,
+        IReadOnlyList<PlanStep> Steps,
+        IReadOnlyList<string> ManualItems)
+    {
+        internal int EmptyPlanExitCode => ManualItems.Count > 0 ? 1 : 0;
+    }
+
+    internal const string MacOsDittoPath = "/usr/bin/ditto";
+
+    internal readonly record struct ArchiveExtractResult(bool Ok, string? ErrorMessage)
+    {
+        internal static ArchiveExtractResult Success => new(true, null);
+        internal static ArchiveExtractResult Fail(string message) => new(false, message);
+    }
 
     /// <summary>System dependencies vx knows how to name, in the order a fresh clone needs them.</summary>
     private static readonly (string Dep, Func<bool> Missing, string Fallback)[] SystemDeps =
@@ -69,9 +111,16 @@ internal static class Setup
 
     internal static int Run(string[] args, bool json)
     {
+        if (args.Any(static a => a is "--help" or "-h"))
+        {
+            PrintUsage();
+            return 0;
+        }
+
         bool yes = args.Contains("--yes") || args.Contains("-y");
         bool dryRun = args.Contains("--dry-run");
         bool installDeps = args.Contains("--install-deps");
+        bool editorOnly = args.Contains("--editor-only");
         string? profileName = ValueOf(args, "--profile");
 
         // Interactive only when there is a human AND no profile was named. A profile is the non-interactive
@@ -81,7 +130,7 @@ internal static class Setup
         Profile profile;
         if (profileName is not null)
         {
-            Profile? p = Profiles.FirstOrDefault(x => x.Name == profileName);
+            Profile? p = FindProfile(profileName);
             if (p is null)
             {
                 Console.Error.WriteLine($"vx setup: unknown profile '{profileName}'");
@@ -90,85 +139,67 @@ internal static class Setup
             }
             profile = p;
         }
-        else if (interactive)
+        else if (interactive && !editorOnly)
         {
             profile = AskProfile();
         }
         else
         {
             profile = Profiles.First(x => x.Name == "dev");
-            Console.WriteLine("vx setup: no --profile and not a terminal — assuming 'dev'.");
+            if (!editorOnly)
+                Console.WriteLine("vx setup: no --profile and not a terminal — assuming 'dev'.");
         }
 
+        Profile effectiveProfile = editorOnly ? ApplyEditorOnly(profile) : profile;
+
         Console.WriteLine();
-        Console.WriteLine($"vx setup — profile '{profile.Name}' ({profile.Blurb})");
+        Console.WriteLine($"vx setup — profile '{effectiveProfile.Name}' ({effectiveProfile.Blurb})");
         Console.WriteLine();
 
         // ---- plan ------------------------------------------------------------------------------------
-        var plan = new List<(string What, Func<int> Act)>();
-        var manual = new List<string>();
+        bool dotnetPresent = !effectiveProfile.CheckSystemDeps || Env.Which("dotnet") is not null;
+        string[] missingDeps = effectiveProfile.CheckSystemDeps
+            ? SystemDeps.Where(d => d.Missing()).Select(d => d.Dep).ToArray()
+            : [];
+        string? existingGodot = effectiveProfile.Godot ? Env.FindGodot() : null;
+        bool mapsIncomplete = effectiveProfile.Maps && MapsIncomplete();
+        bool templatesPresent = !effectiveProfile.Templates || TemplatesPresent();
+        PackageManager? detectedPkg = effectiveProfile.CheckSystemDeps ? Packages.Detected : null;
 
-        if (Env.Which("dotnet") is null)
-            manual.Add("install the .NET SDK 10.0.100 or newer — https://dotnet.microsoft.com/download");
+        SetupPlan setupPlan = BuildPlan(
+            profile,
+            editorOnly,
+            installDeps,
+            dotnetPresent,
+            missingDeps,
+            godotPresent: existingGodot is not null,
+            mapsIncomplete,
+            templatesPresent,
+            GodotVersion(),
+            detectedPkg);
 
-        string[] missingDeps = SystemDeps.Where(d => d.Missing()).Select(d => d.Dep).ToArray();
-        if (missingDeps.Length > 0)
+        if (setupPlan.ManualItems.Count > 0)
         {
-            bool canInstall = installDeps && profile.MaySystemInstall && Packages.Detected is not null;
-            if (canInstall)
-            {
-                // Named in the plan line with the LITERAL command, because "install 2 packages" is not
-                // something anyone can meaningfully consent to and this is the one step that touches the
-                // machine rather than the clone.
-                string[] known = missingDeps.Where(d => Packages.NameFor(d) is not null).ToArray();
-                if (known.Length > 0)
-                    plan.Add(($"{Packages.Detected!.InstallCommand(known.Select(Packages.NameFor)!)}",
-                              () => Packages.Install(known)));
-                foreach (string d in missingDeps.Except(known))
-                    manual.Add(Packages.Advice(d, Fallback(d)));
-            }
-            else
-            {
-                foreach (string d in missingDeps)
-                    manual.Add(Packages.Advice(d, Fallback(d)));
-
-                if (installDeps && !profile.MaySystemInstall)
-                    manual.Add($"(--install-deps is ignored for the '{profile.Name}' profile — it runs unattended)");
-                else if (installDeps && Packages.Detected is null)
-                    manual.Add("(--install-deps found no supported package manager on PATH)");
-                else if (Packages.Detected is not null)
-                    manual.Add($"...or re-run with --install-deps to have vx run {Packages.Detected.Id} for you");
-            }
-        }
-
-        if (profile.Godot && Env.FindGodot() is null)
-            plan.Add(($"install Godot {GodotVersion()} (mono) into .godot-bin/", InstallGodot));
-
-        if (profile.Maps && MapsIncomplete())
-            plan.Add(("fetch the map packs pinned by data/maps.lock.json", () => Maps.Run([], json: false)));
-
-        if (profile.Templates && !TemplatesPresent())
-            plan.Add(("fetch the export templates pinned by engine.lock.json", () => Engine.Run([], json: false)));
-
-        if (manual.Count > 0)
-        {
-            Console.WriteLine(Packages.Detected is null
+            Console.WriteLine(detectedPkg is null
                 ? "These are yours to install — no package manager vx recognises is on PATH:"
-                : $"These are yours to install ({Packages.Detected.Id} detected):");
-            foreach (string m in manual) Console.WriteLine($"  • {m}");
+                : $"These are yours to install ({detectedPkg.Id} detected):");
+            foreach (string m in setupPlan.ManualItems) Console.WriteLine($"  • {m}");
             Console.WriteLine();
         }
 
-        if (plan.Count == 0)
+        if (setupPlan.Steps.Count == 0)
         {
-            Console.WriteLine(manual.Count > 0
-                ? "Nothing else for vx to do until the above are installed."
-                : "Nothing to do — this clone is already set up. (`./vx doctor` for detail.)");
-            return manual.Count > 0 ? 1 : 0;
+            if (setupPlan.ManualItems.Count > 0)
+                Console.WriteLine("Nothing else for vx to do until the above are installed.");
+            else if (!effectiveProfile.Maps && !effectiveProfile.Templates && existingGodot is not null)
+                Console.WriteLine($"Nothing to do — Godot editor already available at {existingGodot}.");
+            else
+                Console.WriteLine("Nothing to do — this clone is already set up. (`./vx doctor` for detail.)");
+            return setupPlan.EmptyPlanExitCode;
         }
 
         Console.WriteLine("Plan:");
-        for (int i = 0; i < plan.Count; i++) Console.WriteLine($"  {i + 1}. {plan[i].What}");
+        for (int i = 0; i < setupPlan.Steps.Count; i++) Console.WriteLine($"  {i + 1}. {setupPlan.Steps[i].What}");
         Console.WriteLine();
 
         if (dryRun)
@@ -179,7 +210,7 @@ internal static class Setup
 
         if (!yes)
         {
-            if (!profile.MayPrompt || !interactive)
+            if (!effectiveProfile.MayPrompt || !interactive)
             {
                 // Refusing is the right answer, not proceeding. A setup that installs without consent
                 // because it could not find a terminal is exactly the behaviour this policy exists to stop.
@@ -187,7 +218,7 @@ internal static class Setup
                 Console.Error.WriteLine("          or --dry-run to see the plan without doing anything.");
                 return 1;
             }
-            Console.Write($"Proceed with {plan.Count} action(s)? [y/N] ");
+            Console.Write($"Proceed with {setupPlan.Steps.Count} action(s)? [y/N] ");
             string? answer = Console.ReadLine();
             if (answer is null || !answer.Trim().StartsWith("y", StringComparison.OrdinalIgnoreCase))
             {
@@ -197,10 +228,10 @@ internal static class Setup
             Console.WriteLine();
         }
 
-        foreach ((string what, Func<int> act) in plan)
+        foreach (PlanStep step in setupPlan.Steps)
         {
-            Console.WriteLine($"→ {what}");
-            int rc = act();
+            Console.WriteLine($"→ {step.What}");
+            int rc = step.Act();
             if (rc != 0)
             {
                 Console.Error.WriteLine($"vx setup: step failed ({rc}) — stopping. Fix it and re-run; setup is resumable.");
@@ -211,6 +242,134 @@ internal static class Setup
 
         Console.WriteLine("Setup complete. `./vx doctor` to confirm.");
         return 0;
+    }
+
+    internal static Profile? FindProfile(string name)
+        => Profiles.FirstOrDefault(x => x.Name == name);
+
+    internal static Profile ApplyEditorOnly(Profile profile)
+        => profile with
+        {
+            Blurb = profile.Name == "launcher"
+                ? profile.Blurb
+                : "editor only: pinned Godot editor into .godot-bin/",
+            Godot = true,
+            Maps = false,
+            Templates = false,
+            CheckSystemDeps = false,
+        };
+
+    internal static SetupPlan BuildPlan(
+        Profile profile,
+        bool editorOnly,
+        bool installDeps,
+        bool dotnetPresent,
+        IReadOnlyList<string> missingSystemDeps,
+        bool godotPresent,
+        bool mapsIncomplete,
+        bool templatesPresent,
+        string godotVersion,
+        PackageManager? detectedPackageManager = null,
+        Func<string, string?>? packageNameFor = null,
+        Func<string, string>? depAdvice = null,
+        Func<IReadOnlyCollection<string>, int>? installSystemDepsAction = null,
+        Func<int>? installGodotAction = null,
+        Func<int>? fetchMapsAction = null,
+        Func<int>? fetchTemplatesAction = null)
+    {
+        Profile effective = editorOnly ? ApplyEditorOnly(profile) : profile;
+        var steps = new List<PlanStep>();
+        var manual = new List<string>();
+
+        if (effective.CheckSystemDeps)
+        {
+            if (!dotnetPresent)
+                manual.Add("install the .NET SDK 10.0.100 or newer — https://dotnet.microsoft.com/download");
+
+            if (missingSystemDeps.Count > 0)
+            {
+                bool canInstall = installDeps && effective.MaySystemInstall && detectedPackageManager is not null;
+                Func<string, string?> nameFor = packageNameFor ?? Packages.NameFor;
+                Func<string, string> adviceFor = depAdvice ?? (d => Packages.Advice(d, Fallback(d)));
+
+                if (canInstall)
+                {
+                    // Named in the plan line with the LITERAL command, because "install 2 packages" is not
+                    // something anyone can meaningfully consent to and this is the one step that touches the
+                    // machine rather than the clone.
+                    string[] known = missingSystemDeps.Where(d => nameFor(d) is not null).ToArray();
+                    if (known.Length > 0)
+                    {
+                        Func<IReadOnlyCollection<string>, int> doInstall = installSystemDepsAction ?? Packages.Install;
+                        steps.Add(new PlanStep(
+                            PlanStepKind.InstallSystemDeps,
+                            detectedPackageManager!.InstallCommand(known.Select(d => nameFor(d)!)),
+                            () => doInstall(known)));
+                    }
+                    foreach (string d in missingSystemDeps.Except(known))
+                        manual.Add(adviceFor(d));
+                }
+                else
+                {
+                    foreach (string d in missingSystemDeps)
+                        manual.Add(adviceFor(d));
+
+                    if (installDeps && !effective.MaySystemInstall)
+                        manual.Add($"(--install-deps is ignored for the '{effective.Name}' profile — it runs unattended)");
+                    else if (installDeps && detectedPackageManager is null)
+                        manual.Add("(--install-deps found no supported package manager on PATH)");
+                    else if (detectedPackageManager is not null)
+                        manual.Add($"...or re-run with --install-deps to have vx run {detectedPackageManager.Id} for you");
+                }
+            }
+        }
+
+        if (effective.Godot && !godotPresent)
+            steps.Add(new PlanStep(
+                PlanStepKind.InstallGodot,
+                $"install Godot {godotVersion} (mono) into .godot-bin/",
+                installGodotAction ?? InstallGodot));
+
+        if (effective.Maps && mapsIncomplete)
+            steps.Add(new PlanStep(
+                PlanStepKind.FetchMaps,
+                "fetch the map packs pinned by data/maps.lock.json",
+                fetchMapsAction ?? (() => Maps.Run([], json: false))));
+
+        if (effective.Templates && !templatesPresent)
+            steps.Add(new PlanStep(
+                PlanStepKind.FetchTemplates,
+                "fetch the export templates pinned by engine.lock.json",
+                fetchTemplatesAction ?? (() => Engine.Run([], json: false))));
+
+        return new SetupPlan(effective, steps, manual);
+    }
+
+    internal static void PrintUsage(TextWriter? w = null)
+    {
+        w ??= Console.Out;
+        w.WriteLine("""
+            vx setup — bring this clone to a runnable state
+
+            Usage:
+              ./vx setup [options]
+
+            Options:
+              --profile <name>  Select a setup profile (non-interactive):
+                                  play      run the game: engine + maps
+                                  dev       develop: engine + maps + export templates
+                                  server    dedicated server: maps only, no editor
+                                  ci        non-interactive; installs nothing it is not told to
+                                  launcher  invoked by VortexLauncher; pinned Godot editor only
+              --editor-only     Install only the pinned Godot editor into .godot-bin/
+                                (skips maps, export templates, and system dependency checks,
+                                regardless of profile).
+              -y, --yes         Proceed without interactive confirmation.
+              --dry-run         Print the plan and change nothing.
+              --install-deps    Let vx run the detected system package manager for missing
+                                dependencies (ignored for unattended profiles: ci, launcher).
+              -h, --help        Show this message.
+            """);
     }
 
     // ---------------------------------------------------------------------------------------------------
@@ -228,10 +387,15 @@ internal static class Setup
             : Profiles.First(x => x.Name == "dev");
     }
 
-    private static string? ValueOf(string[] args, string flag)
+    internal static string? ValueOf(string[] args, string flag)
     {
         int i = Array.IndexOf(args, flag);
-        return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        if (i >= 0 && i + 1 < args.Length) return args[i + 1];
+        string prefix = flag + "=";
+        foreach (string a in args)
+            if (a.StartsWith(prefix, StringComparison.Ordinal))
+                return a[prefix.Length..];
+        return null;
     }
 
     /// <summary>
@@ -396,7 +560,13 @@ internal static class Setup
 
         string staging = Path.Combine(binDir, ".unpack");
         if (Directory.Exists(staging)) Directory.Delete(staging, true);
-        ZipFile.ExtractToDirectory(zip, staging);
+        ArchiveExtractResult extracted = ExtractGodotArchive(zip, staging, OperatingSystem.IsMacOS());
+        if (!extracted.Ok)
+        {
+            try { if (Directory.Exists(staging)) Directory.Delete(staging, true); } catch { }
+            Console.Error.WriteLine(extracted.ErrorMessage);
+            return 1;
+        }
         Normalise(staging, binDir);
         Directory.Delete(staging, true);
         File.Delete(zip);
@@ -414,6 +584,59 @@ internal static class Setup
     }
 
     /// <summary>
+    /// Unpack a downloaded Godot editor archive into <paramref name="stagingDir"/>.
+    ///
+    /// <para>On macOS, <see cref="ZipFile.ExtractToDirectory(string, string)"/> strips <c>.app</c> bundle
+    /// symlinks and extended attributes, leaving a broken bundle. macOS therefore uses
+    /// <c>/usr/bin/ditto -x -k &lt;zip&gt; &lt;dest&gt;</c> and fails loudly if <c>ditto</c> is missing or
+    /// exits non-zero — never silently falling back to <see cref="ZipFile.ExtractToDirectory(string, string)"/>.</para>
+    /// </summary>
+    internal static ArchiveExtractResult ExtractGodotArchive(
+        string zipPath,
+        string stagingDir,
+        bool isMacOs,
+        Func<string, bool>? fileExists = null,
+        Func<string, string[], (int Code, string Out, string Err)>? runProcess = null,
+        Action<string, string>? extractZip = null)
+    {
+        if (isMacOs)
+        {
+            Func<string, bool> exists = fileExists ?? File.Exists;
+            if (!exists(MacOsDittoPath))
+            {
+                return ArchiveExtractResult.Fail(
+                    $"vx setup: {MacOsDittoPath} not found — cannot unpack macOS Godot .app archive '{Path.GetFileName(zipPath)}' "
+                    + "without ditto (refusing to fall back to ZipFile, which strips .app symlinks and extended attributes).");
+            }
+
+            if (runProcess is null)
+                Directory.CreateDirectory(stagingDir);
+
+            string[] dittoArgs = ["-x", "-k", zipPath, stagingDir];
+            (int code, string stdout, string stderr) = runProcess is not null
+                ? runProcess(MacOsDittoPath, dittoArgs)
+                : Env.Run(MacOsDittoPath, TimeSpan.FromMinutes(5), dittoArgs);
+
+            if (code != 0)
+            {
+                string detail = !string.IsNullOrWhiteSpace(stderr) ? stderr
+                    : !string.IsNullOrWhiteSpace(stdout) ? stdout
+                    : "(no stderr output)";
+                return ArchiveExtractResult.Fail(
+                    $"vx setup: {MacOsDittoPath} -x -k failed (exit {code}) unpacking '{Path.GetFileName(zipPath)}': {detail}");
+            }
+
+            return ArchiveExtractResult.Success;
+        }
+
+        if (extractZip is not null)
+            extractZip(zipPath, stagingDir);
+        else
+            ZipFile.ExtractToDirectory(zipPath, stagingDir);
+        return ArchiveExtractResult.Success;
+    }
+
+    /// <summary>
     /// Move the unpacked payload to the fixed names find-godot.sh probes. Upstream archive layouts carry the
     /// version in every path, so without this the probe would have to change on every engine bump — and the
     /// shell and C# resolvers would both have to be edited in step, which is exactly the drift risk that
@@ -423,13 +646,14 @@ internal static class Setup
     {
         if (Env.IsMacOS)
         {
-            string? app = Directory.GetDirectories(staging, "*.app", SearchOption.AllDirectories).FirstOrDefault()
+            string? app = Directory.GetDirectories(staging, "*.app", SearchOption.TopDirectoryOnly).FirstOrDefault()
+                          ?? Directory.GetDirectories(staging, "*.app", SearchOption.AllDirectories).FirstOrDefault()
                           ?? Directory.GetDirectories(staging).FirstOrDefault();
             if (app is null) return;
             string dest = Path.Combine(binDir, "Godot.app");
             if (Directory.Exists(dest)) Directory.Delete(dest, true);
             Directory.Move(app, dest);
-            // ZipFile does not preserve the Unix exec bit, so the extracted binary is not runnable.
+            // ditto preserves bundle symlinks, permissions, and extended attributes; ensure the main binary is executable.
             string exe = Path.Combine(dest, "Contents", "MacOS", "Godot");
             if (File.Exists(exe)) MakeExecutable(exe);
             return;

@@ -301,6 +301,9 @@ public sealed partial class NetGame : Node3D
     // matches stock Xonotic exactly. The port's adaptive stair offset + error-comp glide is the alternative
     // (faithful 0). Reset on respawn/teleport via the same path that clears the reconciler smoothing.
     private readonly VortexArena.Net.FaithfulViewSmoothing _faithfulSmoothing = new();
+    // One for the own view and body, one for all other players: they live on different clocks.
+    private readonly VortexArena.Net.StairSmoother _stairs = new();
+    private readonly VortexArena.Net.StairProbe _stairProbe = new(Client.PlayerGround.SweepHull);
 
     // The zoom scope reticle overlay (QC crosshair.qc DrawReticle), fed each frame in _Process from the networked
     // active weapon (ClientNet.ActiveWeaponId) + the zoom/button state — the net-path twin of PlayerController's.
@@ -9251,7 +9254,7 @@ public sealed partial class NetGame : Node3D
             else if (state.Kind != NetEntityKind.Generic || state.Health <= 0 || (state.TurFlags & 2) != 0
                 || !AimHulls.TryModelHull(state.Model, out mins, out maxs))
                 continue;
-            if (!_client.SampleRemote(id, time, out NVec3 origin, out _)) origin = state.Origin;
+            if (!_client.SampleRemoteHull(id, time, out NVec3 origin)) origin = state.Origin;
             _aimHulls.Add(new AimHull(origin + mins, origin + maxs));
         }
         return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_aimHulls);
@@ -17419,6 +17422,50 @@ public sealed partial class NetGame : Node3D
     // Ordinary teleporter smoothing pulse.
     private float _lastSmoothedTeleportTime = -1f;
 
+    private bool TeleportedSinceSmoothing()
+    {
+        if (_carrier is null) return false;
+        bool teleported = _carrier.FixAngle;
+        if (_carrier.LastTeleportTime != _lastSmoothedTeleportTime)
+        {
+            _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
+            teleported |= _carrier.LastTeleportTime > 0f;
+        }
+        return teleported;
+    }
+
+    private void ConfigureStairs(VortexArena.Common.Services.ICvarService cv)
+    {
+        float time = CvarOr(cv, "cl_stairsmoothspeed", 200f) > 0f ? CvarOr(cv, "cl_stairsmooth_time", 0.22f) : 0f;
+        _stairProbe.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
+        _stairs.Probe = _stairProbe;
+        _stairs.StepHeight = _stairProbe.StepHeight;
+        _stairs.EaseTime = time;
+        _client!.PlayerStairs = time > 0f && CvarOr(cv, "cl_stairsmooth_players", 1f) != 0f ? _stairProbe : null;
+        _client.PlayerStairTime = time;
+    }
+
+    /// <summary>What to add to the height of the own view and body, so that stairs are a slope to them.</summary>
+    private float OwnStairOffset(VortexArena.Common.Services.ICvarService cv, NVec3 origin, float eye, NVec3 velocity,
+        float dt, bool dead)
+    {
+        using var scope = VortexArena.Common.Diagnostics.Prof.Sample("ng.stairs");
+        bool snap = TeleportedSinceSmoothing() || IsLocalObserving || _fullHud?.Vehicle.InVehicle == true;
+        // A corpse follows the server's steps, and the view stands still at the end of a match. Only finish the glide.
+        if (dead || _client!.MatchIntermission) _stairs.CrossWarp();
+        // Without a command for every frame, the height is that of the last tick.
+        _stairs.ClockSlack = _perFrameInput ? 0.002f : SimulationLoop.TicRate + 0.002f;
+        bool carried = _client!.PredictedOnGroundMover;
+        float offset = _stairs.Advance(new(origin, velocity, dt, _carrier?.OnGround ?? true)
+        {
+            GroundNormal = _carrier?.GroundNormal ?? default,
+            OnMover = carried || _client.LocalGroundBrushNetId != 0 || _carrier is { OnGround: true, GroundEntity.Solid: Solid.Bsp },
+            MoverRise = carried ? _client.LocalGroundVelocity.Z : 0f,
+            Snap = snap,
+        });
+        return offset > 0f ? _stairProbe.UnderCeiling(origin + new NVec3(0f, 0f, eye), offset) : offset;
+    }
+
     private WarpFrame _viewFrame;
     private bool _levelPortalRoll;
 
@@ -17434,6 +17481,7 @@ public sealed partial class NetGame : Node3D
             && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
+        _stairs.CrossWarp();
         _view.NotifyTeleported();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
             _viewModel.NotifyTeleported();
@@ -18157,6 +18205,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null || _camera is null)
             return;
+        ConfigureStairs(Api.Cvars);
         float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
         if (_killerCam.Active && (_client.Health > 0 || _client.MatchIntermission || IsLocalObserving
@@ -18347,7 +18396,9 @@ public sealed partial class NetGame : Node3D
             forceWindow: faithfulSmoothing ? 0f : CvarOr(cv, "cl_movement_errorcompensation_force_time", 0.12f));
 
         float eyeOfsZ = _carrier?.ViewOfs.Z ?? EyeHeight;
-        if (faithfulSmoothing)
+        if (CvarOr(cv, "cl_stairsmooth_predict", 1f) != 0f)
+            predicted.Z += OwnStairOffset(cv, predicted, eyeOfsZ, viewVelocity, dtSim, localDead);
+        else if (faithfulSmoothing)
         {
             // Faithful stair smoothing on the predicted origin (driven by the real frame dt). The smoothed origin Z
             // feeds OriginQuake.Z. The PredictionErrorOffset above is 0 here (errorcomp forced off).
@@ -18357,13 +18408,7 @@ public sealed partial class NetGame : Node3D
             bool groundNetworkEntity = _client.LocalGroundBrushNetId != 0
                 || (onground && _carrier?.GroundEntity is { Solid: Solid.Bsp });
             // ApplyWarpFrame resets the smoother directly for map crossings.
-            bool teleported = _carrier?.FixAngle ?? false;
-            if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
-            {
-                _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
-                if (_carrier.LastTeleportTime > 0f)
-                    teleported = true;
-            }
+            bool teleported = TeleportedSinceSmoothing();
             VortexArena.Net.FaithfulViewSmoothing.Result r =
                 _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported, groundNetworkEntity);
             predicted.Z = r.StairZ;

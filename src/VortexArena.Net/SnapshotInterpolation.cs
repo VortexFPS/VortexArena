@@ -30,6 +30,11 @@ public struct Snapshot
     /// Zero = none). Blended between snapshots like <see cref="Angles"/> so the 8-bit-quantized lean
     /// eases instead of stepping.</summary>
     public Vector3 Lean;
+
+    /// <summary>What to add to the height of a drawn player so that stairs look smooth: see
+    /// <see cref="StairSmoother"/>. Worked out on the snapshots and blended like the origin; the origin itself
+    /// stays what the server said.</summary>
+    public float StairOffset;
 }
 
 /// <summary>
@@ -60,6 +65,10 @@ public sealed class InterpolationBuffer
 {
     /// <summary>Origin (or velocity) jump beyond this many units cancels interpolation. QC: <c>vdist(..., >, 1000)</c>.</summary>
     public const float TeleportDistance = 1000f;
+
+    // Units of height that may change between two updates without counting as a velocity jump: the highest step
+    // (sv_stepheight 31) and some vertical motion besides.
+    private const float StepAllowance = 48f;
 
     /// <summary>Gap (seconds) between updates beyond which we stop lerping. QC: <c>dt &gt;= 0.2</c>.</summary>
     public const float MaxInterval = 0.2f;
@@ -160,7 +169,11 @@ public sealed class InterpolationBuffer
         }
 
         float originJump = (_cur.Origin - prev.Origin).Length();
-        float velocityJump = (_cur.Velocity - prev.Velocity).Length();
+        // A step of a staircase is climbed within one tick, which makes a derived velocity of over 1000 u/s.
+        // That is no teleport: snapping there would stall and jerk the body, sideways too, twice on every step.
+        Vector3 change = _cur.Velocity - prev.Velocity;
+        if (dt > 0f) change.Z = MathF.Max(MathF.Abs(change.Z) - StepAllowance / dt, 0f);
+        float velocityJump = change.Length();
 
         if (teleported || respawned || originJump > TeleportDistance
             || (!crossing.Valid && AutoVelocity && velocityJump > TeleportDistance) || dt >= MaxInterval)
@@ -244,6 +257,7 @@ public sealed class InterpolationBuffer
         result.Time = now;
         result.Origin = f1 * seg.Prev.Origin + f * seg.Cur.Origin;
         result.Velocity = f1 * seg.Prev.Velocity + f * seg.Cur.Velocity;
+        result.StairOffset = f1 * seg.Prev.StairOffset + f * seg.Cur.StairOffset;
         // Body-local lean stays in the same frame through a warp.
         result.Lean = BlendAngles(seg.Prev.Lean, seg.Cur.Lean, f);
         result.Angles = BlendAngles(seg.Prev.Angles, seg.Cur.Angles, f);

@@ -28,11 +28,30 @@ When investigating rubberbanding, jitter, or unresponsive controls, **measure fi
 | `cl_movement_send_all` | `0` | `0` = rate-limited sends at `cl_netfps` with redundant tail. `1` = send every predicted frame (higher bandwidth, near-zero reconcile drift). |
 | `cl_netfps` | `72` | Maximum input datagrams sent per second (prediction still runs every render frame). |
 | `cl_netimmediatebuttons` | `1` | Immediately transmit commands carrying button or impulse changes, bypassing `cl_netfps`. |
-| `cl_movement_smoothing_faithful` | `1` | `1` = DarkPlaces-faithful stair glide and eye-height blend with snapping error correction. `0` = adaptive smoothing. |
+| `cl_stairsmooth_predict` | `1` | `1` = the view looks for the next step and climbs at the angle of the stairs (see [Stairs](#stairs-cl_stairsmooth_predict)). `0` = the older smoothing, chosen by `cl_movement_smoothing_faithful`. |
+| `cl_stairsmooth_time` | `0.22` | Seconds the view takes to glide over a single step of 16 units. |
+| `cl_stairsmooth_players` | `1` | Smooths the bodies of other players on stairs as well. `0` = at the height the server sends. |
+| `cl_stairsmoothspeed` | `200` | `0` turns all smoothing of stairs off. Otherwise the speed of DarkPlaces' stair glide, used with `cl_stairsmooth_predict 0`. |
+| `cl_movement_smoothing_faithful` | `1` | `1` = snapping error correction, and with `cl_stairsmooth_predict 0` DarkPlaces' stair glide. `0` = error compensation and the adaptive stair glide. |
 | `cl_movement_errorcompensation` | `0` | Error-compensation smoothing strength (only active when `cl_movement_smoothing_faithful 0`). |
 | `cl_smoothviewheight` | `0.05` | How softly the first-person eye glides between the standing and the crouched height: the time constant in seconds. At `0.05` a crouch takes about a quarter of a second; `0` moves the eye at once. |
 | `cl_movement_subtic_extrapolate` | `1` | Sub-tick eye extrapolation (used on the fixed-tick fallback path; inert under `cl_movement_perframe 1`). |
 | `net_input_trace` | `0` | Enables live pipeline diagnostics (`[nettrace]` every ~0.25 s; see [NET-DEBUGGING.md](NET-DEBUGGING.md)). |
+
+---
+
+## Stairs (`cl_stairsmooth_predict`)
+
+The movement code lifts a player onto a step within one frame. `StairSmoother` (`src/VortexArena.Net`) turns that into a slope for the own view, the own body in third person, and other players:
+
+- **A change in height that the player's speed, the slope of the floor or a lift explains is never delayed.** Ramps, jumps, falls and lifts look as they are. Only the rest counts as a step.
+- **On a flight of stairs** it looks for the next step with the player's own hull (`StairProbe`), and times the glide to end when the player gets there. The view climbs at the angle of the stairs at every speed, and is at most one step behind.
+- **A single step,** or the last one, eases out within `cl_stairsmooth_time`.
+- Teleports, spawns, vehicles and height changes of more than a step are taken at once. A warpzone lets the glide finish.
+
+Only what is drawn moves. Shots, hit tests and the prediction use the true position (`ClientNet.SampleRemoteHull`).
+
+If the view looks wrong on a map, compare with `cl_stairsmooth_predict 0`, and with `cl_stairsmoothspeed 0` for the raw movement. Tests: `StairSmoothingTests`, which run the real movement code over made-up stairs.
 
 ---
 

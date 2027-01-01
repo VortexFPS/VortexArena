@@ -7176,8 +7176,7 @@ public sealed partial class NetGame : Node3D
                 if (_movementStep is not null)
                     _movementStep.Frozen = _client.MatchIntermission
                         || _client.SpectatingNetId != 0
-                        || (_client.HasMatchState && !_client.MatchWarmup
-                            && _client.LatestServerTime < _client.MatchStartTime);
+                        || _client.IsHeldBeforeStart;
             }
 
             // NET-INPUT DIAGNOSTIC (dormant; `set net_input_trace 1`). Logs the full input→movement pipeline every
@@ -18005,8 +18004,7 @@ public sealed partial class NetGame : Node3D
         // no movement cvar helped). Match the server (and Base, whose CSQC prediction freezes the same way): predict
         // NO movement while frozen — zero the move axes + clear jump/crouch. WARMUP is freely playable, so it is NOT
         // frozen (MatchWarmup). View angles + fire are kept (look around; the weapon think is server-owned).
-        if (_client is not null && _client.HasMatchState && !_client.MatchWarmup
-            && _client.LatestServerTime < _client.MatchStartTime)
+        if (_client is { IsHeldBeforeStart: true })
         {
             forward = side = up = 0f;
             buttons &= ~(InputButtons.Jump | InputButtons.Crouch);

@@ -49,14 +49,14 @@ namespace VortexArena.Common.Gameplay
     public static class WeaponTime
     {
         /// <summary>
-        /// How far a player's weapon clock may run ahead of the server's time. A player whose computer counts
+        /// How far a player's weapon clock may run ahead of the server's time (<see cref="Advance"/>). A player whose computer counts
         /// time too fast, by accident or on purpose, gains this much once and nothing after it.
         /// </summary>
         public const double MaxLead = 0.25;
 
         /// <summary>
-        /// Where a clock that ran past <see cref="MaxLead"/> is put. A server that cannot keep up leaves time out,
-        /// and a clock left right at the limit would be cut, and the client corrected, with nearly every packet.
+        /// Where a clock that ran past <see cref="MaxLead"/> is put. A clock left right at the limit would be cut,
+        /// and the client corrected, with nearly every packet.
         /// </summary>
         public const double LeadAfterCut = 0.15;
 
@@ -79,6 +79,9 @@ namespace VortexArena.Common.Gameplay
         /// <summary>
         /// Add one command's length to <paramref name="actor"/>'s weapon clock. The server passes its own time,
         /// which bounds the result on both sides; the client passes null and takes corrections from the server.
+        /// That time must include what an overloaded server left out of its world
+        /// (<c>GameWorld.ClientTime</c>): the clients lived through it, so without it every one of them would seem
+        /// to count too fast and would be corrected again and again.
         /// What a weapon does over time (<see cref="Frame"/>: charging, a swing) is bounded with it, or a client
         /// could send any number of commands and have them all count.
         /// </summary>
@@ -87,7 +90,10 @@ namespace VortexArena.Common.Gameplay
             if (!actor.HasWeaponClock)
             {
                 actor.HasWeaponClock = true;
-                actor.WeaponClock = serverTime ?? (Api.Services is null ? 0.0 : Api.Clock.Time);
+                double world = Api.Services is null ? 0.0 : Api.Clock.Time;
+                actor.WeaponClock = serverTime ?? world;
+                if (Api.Services is not null)
+                    MoveTimers(actor, actor.WeaponClock - world);
             }
             double before = actor.WeaponClock, clock = before + dt;
             if (serverTime is { } now)
@@ -107,8 +113,41 @@ namespace VortexArena.Common.Gameplay
         /// <summary>Put <paramref name="actor"/>'s weapons back on the simulation clock.</summary>
         public static void Release(Entity actor)
         {
+            if (actor.HasWeaponClock && Api.Services is not null)
+                MoveTimers(actor, Api.Clock.Time - actor.WeaponClock);
             actor.HasWeaponClock = false;
             actor.WeaponFrameDt = 0f;
+        }
+
+        /// <summary>
+        /// Move the running timers to another clock. On a server that has left time out, the weapon clock can be far
+        /// ahead of the world's, and a refire left on the wrong one would block the weapon for that long.
+        /// </summary>
+        private static void MoveTimers(Entity actor, double by)
+        {
+            if (by == 0.0)
+                return;
+            float d = (float)by;
+            actor.ForEachWeaponSlot(st =>
+            {
+                Move(ref st.AttackFinished);
+                Move(ref st.WeaponNextThink);
+                Move(ref st.ElectroSecondaryTime);
+                Move(ref st.ShotgunPrimaryTime);
+                Move(ref st.HagarLoadStep);
+                Move(ref st.JumpInterval);
+                Move(ref st.JumpInterval2);
+                Move(ref st.VortexChargeRotTime);
+                Move(ref st.SpreadUpdateTime);
+                Move(ref st.PrevDryFire);
+            });
+            Move(ref actor.VortexChargepoolPauseRegenFinished);
+
+            void Move(ref float timer)
+            {
+                if (timer != 0f) // 0 is a timer that never ran
+                    timer += d;
+            }
         }
     }
 

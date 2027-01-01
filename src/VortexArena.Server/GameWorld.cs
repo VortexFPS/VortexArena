@@ -717,10 +717,23 @@ public sealed partial class GameWorld
     public float Time => Simulation.Time;
 
     /// <summary>
+    /// <see cref="Time"/> plus what an overloaded server left out of it: how much time the clients lived through,
+    /// and so the time to hold the lengths of their commands against.
+    /// </summary>
+    public double ClientTime => Time + Simulation.TimeLostSeconds;
+
+    /// <summary>
     /// Absolute sim time the match begins (QC <c>game_starttime</c>) — before this, the world runs but the
     /// match is in pre-game. Default 0 (start immediately). The host can set a countdown by raising this.
     /// </summary>
     public float GameStartTime { get; set; }
+
+    /// <summary>
+    /// The countdown to the match does not hold the players. Race qualifying goes on through the countdown to the
+    /// race when <c>sv_ready_restart_after_countdown</c> delays the reset to its end. Clients are told, because they
+    /// hold their own prediction through every other countdown.
+    /// </summary>
+    public bool PlayersMoveBeforeStart => GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
 
     /// <summary>
     /// How many map entities the spawn loop successfully handed to a registered spawnfunc (QC the count of
@@ -3450,8 +3463,7 @@ public sealed partial class GameWorld
         // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
-        bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
-        bool preMatchFreeze = Time < GameStartTime && !Warmup.WarmupStage && !qualifyingUntilDeferredReset;
+        bool preMatchFreeze = Time < GameStartTime && !Warmup.WarmupStage && !PlayersMoveBeforeStart;
         // QC: an un-joined observer/spectator never runs PM_Main — its hull isn't simulated (no gravity).
         // (The connect-as-observer lifecycle sets MOVETYPE_NONE too, but gate movement explicitly.)
         // [T44] spectator free-flight: a free-fly spectator (MOVETYPE_NOCLIP/FLY, as QC PutSpectatorInServer)
@@ -3642,7 +3654,8 @@ public sealed partial class GameWorld
                     Movement.Move(p, command, Warpzones);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
-                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
+                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale,
+                        Simulation.TimeLostSeconds);
 
                     if (weaponsPerCommand)
                     {
@@ -3651,7 +3664,7 @@ public sealed partial class GameWorld
                             p.ViewAngles = p.Angles = command.ViewAngles;
                         using (Prof.Sample("mp.weapon"))
                         {
-                            WeaponCommandStep.Begin(p, command.CommandSeq, ft, Time);
+                            WeaponCommandStep.Begin(p, command.CommandSeq, ft, ClientTime);
                             DispatchWeaponImpulse(p, command);
                             WeaponCommandStep.Run(p, command);
                             if (WeaponShot.Fired.Count != 0)
@@ -3682,7 +3695,8 @@ public sealed partial class GameWorld
                 // stay correct under slowmo.
                 Movement.Move(p, input, Warpzones);
                 if (!p.IsBot)
-                    AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
+                    AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale,
+                        Simulation.TimeLostSeconds);
             }
         }
 

@@ -1098,6 +1098,15 @@ public sealed partial class ClientNet : IDisposable
 
     /// <summary>QC warmup_stage — true during the pre-match warmup phase.</summary>
     public bool MatchWarmup { get; private set; }
+    private bool _movesBeforeStart;
+
+    /// <summary>The server holds the players in place at <paramref name="serverTime"/> until the match starts, so the
+    /// client must not predict movement.</summary>
+    private bool HeldBeforeStart(float serverTime) =>
+        HasMatchState && !MatchWarmup && !_movesBeforeStart && serverTime < MatchStartTime;
+
+    /// <inheritdoc cref="HeldBeforeStart"/>
+    public bool IsHeldBeforeStart => HeldBeforeStart(LatestServerTime);
 
     /// <summary>QC warmup_limit — warmup duration in seconds (≤ 0 = until ready / no limit).</summary>
     public float MatchWarmupLimit { get; private set; }
@@ -1146,6 +1155,7 @@ public sealed partial class ClientNet : IDisposable
         MatchStartTime = m.GameStart;
         MatchTimeLimit = m.TimeLimitSeconds;
         MatchWarmup = m.Warmup;
+        _movesBeforeStart = m.MovesBeforeStart;
         MatchWarmupLimit = m.WarmupLimit;
         MatchIntermission = m.Intermission;
         NextMap = m.NextMap ?? "";
@@ -2101,7 +2111,7 @@ public sealed partial class ClientNet : IDisposable
         // user saw lingering ~5s into live play. Clearing it every frozen snapshot makes go-live instant + clean.
         // The match-end hold is the same shape (#92): the server stops moving the player at intermission and the
         // predictor is frozen with it, so clear any residual instead of gliding it across the scoreboard.
-        if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
+        if (HeldBeforeStart(serverTime) || MatchIntermission)
             _reconciler.ResetError();
 
         if (entities is null)

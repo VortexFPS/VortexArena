@@ -36,6 +36,9 @@ public struct MatchStateWire
     /// <summary>Optional suffix: authoritative server slowmo / host_timescale factor.</summary>
     public bool HasTimeScale;
     public float TimeScale;
+    /// <summary>Optional suffix (an older server leaves it false): players move although <see cref="GameStart"/> is
+    /// still ahead, as in the countdown from Race qualifying to the race.</summary>
+    public bool MovesBeforeStart;
 
     /// <summary>Write the body (everything after the control byte). Game start first — see
     /// <see cref="GameStartPacketOffset"/>.</summary>
@@ -56,6 +59,7 @@ public struct MatchStateWire
         w.WriteULong((uint)MapWeaponBits);
         w.WriteULong((uint)(MapWeaponBits >> 32));
         w.WriteFloat(HasTimeScale ? TimeScale : (TimeScale > 0f ? TimeScale : 1f));
+        w.WriteBool(MovesBeforeStart);
     }
 
     /// <summary>Read a body (the reader positioned after the control byte). False when the mandatory part (through
@@ -95,6 +99,8 @@ public struct MatchStateWire
                 m.TimeScale = ts;
             }
         }
+        if (r.Remaining >= 1)
+            m.MovesBeforeStart = r.ReadBool();
         return true;
     }
 }

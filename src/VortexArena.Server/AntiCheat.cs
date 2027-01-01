@@ -214,7 +214,7 @@ public sealed class AntiCheat
     /// <summary>
     /// Deterministically sanitize an untrusted client's <c>InputCommand</c> fields before simulation or
     /// statistics consume them, and account for its <paramref name="deltaTime"/> against a sliding-window
-    /// server-clock budget. Eliminates <c>NaN</c>/<c>Infinity</c> passthrough bugs (e.g. a <c>NaN</c>
+    /// budget that <paramref name="clientTime"/> (<see cref="GameWorld.ClientTime"/>) refills. Eliminates <c>NaN</c>/<c>Infinity</c> passthrough bugs (e.g. a <c>NaN</c>
     /// <c>DeltaTime</c> bypassing comparison clamps or poisoning power-mean accumulators) and bounds sustained
     /// client clock-speed manipulation.
     /// </summary>
@@ -225,7 +225,7 @@ public sealed class AntiCheat
         ref float side,
         ref float up,
         ref float deltaTime,
-        float serverTime,
+        float clientTime,
         float minDt,
         float maxDt,
         bool enforceClockBudget = false)
@@ -279,12 +279,12 @@ public sealed class AntiCheat
         {
             st.ClockBudgetInitialized = true;
             st.ClockBudgetBank = MaxClockBurstSeconds;
-            st.LastClockUpdateTime = serverTime;
+            st.LastClockUpdateTime = clientTime;
         }
-        else if (serverTime > st.LastClockUpdateTime)
+        else if (clientTime > st.LastClockUpdateTime)
         {
-            float elapsed = serverTime - st.LastClockUpdateTime;
-            st.LastClockUpdateTime = serverTime;
+            float elapsed = clientTime - st.LastClockUpdateTime;
+            st.LastClockUpdateTime = clientTime;
             st.ClockBudgetBank = MathF.Min(
                 MaxClockBurstSeconds,
                 st.ClockBudgetBank + elapsed * (1f + ClockDriftAllowance));
@@ -362,7 +362,8 @@ public sealed class AntiCheat
     /// div0-evade, strafebot movement/aim, idle snap-aim + snap-back, and the two speedhack detectors from this
     /// frame's view angles + movement input. Call once per client per server tick (after movement).
     /// </summary>
-    public void Physics(Player p, IMovementInput input, float serverTime, float frametime, float sysFrametime, float slowmo)
+    public void Physics(Player p, IMovementInput input, float serverTime, float frametime, float sysFrametime, float slowmo,
+        double timeLost = 0.0)
     {
         PlayerAnticheatState st = Of(p);
         Vector3 vAngle = input.ViewAngles;
@@ -421,13 +422,17 @@ public sealed class AntiCheat
         }
         st.StrafebotForwardPrev = forward;
 
+        // Both measure command time against the time the client lived through, which goes on while an overloaded
+        // server drops time from its world.
+        float clientTime = (float)(serverTime + timeLost);
+
         // ---- generic speedhack (old reconstruction) ----
         st.SpeedhackMovetimeFrac += frametime;
         float whole = MathF.Floor(st.SpeedhackMovetimeFrac);
         st.SpeedhackMovetimeFrac -= whole;
         st.SpeedhackMovetimeCount += whole;
         float movetime = st.SpeedhackMovetimeFrac + st.SpeedhackMovetimeCount;
-        float delta = movetime - serverTime;
+        float delta = movetime - clientTime;
         if (st.SpeedhackOffset == 0f)
             st.SpeedhackOffset = delta;
         else
@@ -439,11 +444,11 @@ public sealed class AntiCheat
         // ---- generic speedhack (new decaying accumulator) ----
         if (st.SpeedhackLastTime > 0f)
         {
-            float dt2 = serverTime - st.SpeedhackLastTime;
+            float dt2 = clientTime - st.SpeedhackLastTime;
             const float falloff = 0.2f;
             st.SpeedhackAccu *= MathF.Exp(-dt2 * falloff);
             st.SpeedhackAccu += frametime * falloff;
-            st.SpeedhackLastTime = serverTime;
+            st.SpeedhackLastTime = clientTime;
             st.SpeedhackM1.Accumulate(st.SpeedhackAccu, frametime);
             st.SpeedhackM2.Accumulate(st.SpeedhackAccu, frametime);
             st.SpeedhackM3.Accumulate(st.SpeedhackAccu, frametime);
@@ -453,7 +458,7 @@ public sealed class AntiCheat
         else
         {
             st.SpeedhackAccu = 1f;
-            st.SpeedhackLastTime = serverTime;
+            st.SpeedhackLastTime = clientTime;
         }
     }
 

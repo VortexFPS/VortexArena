@@ -2227,7 +2227,8 @@ public sealed partial class ServerNet : IDisposable
         int SecretsTotal,
         int SecretsFound,
         ulong MapWeapons,
-        int TimeScaleBits);
+        int TimeScaleBits,
+        bool MovesBeforeStart);
 
     private readonly record struct ItemsTimeKey(bool Valid, int Tier, bool SendFull, int Count, ulong TableHash);
 
@@ -2274,6 +2275,7 @@ public sealed partial class ServerNet : IDisposable
         int secretsFound = MapObjectsState.SecretsFound;
         ulong mapWeapons = _world.MapWeaponBits;
         float timeScale = ResolveSlowmo(_world.Services.Cvars);
+        bool movesBeforeStart = _world.PlayersMoveBeforeStart;
 
         var key = new MatchStateKey(
             Valid: true,
@@ -2290,7 +2292,8 @@ public sealed partial class ServerNet : IDisposable
             SecretsTotal: secretsTotal,
             SecretsFound: secretsFound,
             MapWeapons: mapWeapons,
-            TimeScaleBits: BitConverter.SingleToInt32Bits(timeScale));
+            TimeScaleBits: BitConverter.SingleToInt32Bits(timeScale),
+            MovesBeforeStart: movesBeforeStart);
         if (key == _lastMatchStateKey && _world.Time < _nextMatchStateSend)
             return;
         _lastMatchStateKey = key;
@@ -2319,6 +2322,7 @@ public sealed partial class ServerNet : IDisposable
             MapWeaponBits = mapWeapons,
             HasTimeScale = true,
             TimeScale = timeScale,
+            MovesBeforeStart = movesBeforeStart,
         }.Write(_scratchWriter);
         RecordDemoMatchState(_scratchWriter.WrittenSpan); // [T78] the demo keeps the match clock (game start stays first)
 
@@ -3388,7 +3392,7 @@ public sealed partial class ServerNet : IDisposable
         if (st.Pending.Count > 0)
         {
             cmd = st.Pending.Dequeue();
-            var san = SanitizeClientCommand(p, ref cmd, now, _world.Simulation.FrameTime, _world.Simulation.FrameTime);
+            var san = SanitizeClientCommand(p, ref cmd, _world.Simulation.FrameTime, _world.Simulation.FrameTime);
             RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
             CaptureFollowStep(st, p, ref cmd);
             st.Last = cmd;
@@ -3491,7 +3495,7 @@ public sealed partial class ServerNet : IDisposable
             InputCommand cmd = st.Pending.Dequeue();
             // Deterministically sanitize untrusted client input (NaN/Inf/range/clock-budget guards) before
             // movement or statistics see it. Honest commands stay bit-for-bit unchanged → prediction lockstep.
-            var san = SanitizeClientCommand(p, ref cmd, now, PerFrameMinCommandDt, PerFrameMaxCommandDt);
+            var san = SanitizeClientCommand(p, ref cmd, PerFrameMinCommandDt, PerFrameMaxCommandDt);
             RecordVxacInput(st, p, in cmd, now, starvedRepeat: false, san);
             float dt = cmd.DeltaTime;
 
@@ -3676,7 +3680,7 @@ public sealed partial class ServerNet : IDisposable
     private bool _cachedSimpleItems = true;
 
     private AntiCheat.InputSanitizeResult SanitizeClientCommand(
-        Player p, ref InputCommand cmd, float now, float minDt, float maxDt)
+        Player p, ref InputCommand cmd, float minDt, float maxDt)
     {
         if (p.IsBot)
             return default;
@@ -3686,7 +3690,8 @@ public sealed partial class ServerNet : IDisposable
         float up = cmd.Up;
         float dt = cmd.DeltaTime;
         var res = _world.AntiCheat.SanitizeAndTrackInput(
-            p, ref angles, ref fwd, ref side, ref up, ref dt, now, minDt, maxDt, _cachedEnforceDeterministic);
+            p, ref angles, ref fwd, ref side, ref up, ref dt, (float)_world.ClientTime, minDt, maxDt,
+            _cachedEnforceDeterministic);
         cmd.ViewAngles = angles;
         cmd.Forward = fwd;
         cmd.Side = side;

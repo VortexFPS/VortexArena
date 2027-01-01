@@ -361,7 +361,7 @@ public sealed class Wave15ReplayAndPhaseBTests
     //      + strict JSON schema, canonical IEEE-754 hashing, & mismatch rejection
     // =============================================================================================
 
-    [Fact]
+    [NeedsMapsFact("stormkeep", "runningmanctf")]
     public void Wave15_T2_DeterministicReplayReconstruction_AndStrictJsonAndMismatchRejection()
     {
         string? dataRoot = ResolveRealMapDataRoot();
@@ -1509,7 +1509,7 @@ public sealed class Wave15ReplayAndPhaseBTests
         }
     }
 
-    [Fact]
+    [NeedsMapsFact("stormkeep", "runningmanctf", "dance")]
     public void Wave15_T12_FiveHundredAlternatingMapResets_AllReplayStages_ZeroRetiredWorldsAlive()
     {
         string? dataRoot = ResolveRealMapDataRoot();
@@ -2143,7 +2143,7 @@ public sealed class Wave15ReplayAndPhaseBTests
         }
     }
 
-    [Fact]
+    [NeedsMapsFact("stormkeep", "runningmanctf")]
     public void Wave15_D1_PairedBenchmark_TwoDistinct576Policies_ZeroOfThirtyOpeningMismatches()
     {
         string? dataRoot = ResolveRealMapDataRoot();

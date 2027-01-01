@@ -161,15 +161,39 @@ public partial class DemoFormatV3Tests
         Assert.Equal(0x1_0000_0003UL, m.MapWeaponBits);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Match_State_Wire_Tells_Whether_The_Countdown_Holds_The_Players(bool moves)
+    {
+        var w = new BitWriter();
+        new MatchStateWire { GameStart = 30f, TimeScale = 0.5f, HasTimeScale = true, MovesBeforeStart = moves }.Write(w);
+        byte[] body = w.WrittenSpan.ToArray();
+
+        var r = new BitReader(body);
+        Assert.True(MatchStateWire.TryRead(ref r, out MatchStateWire m));
+        Assert.Equal(moves, m.MovesBeforeStart);
+        Assert.Equal(0.5f, m.TimeScale);
+        Assert.Equal(0, r.Remaining);
+
+        // A server from before the flag existed holds the players in every countdown.
+        var older = new BitReader(body.AsSpan(0, body.Length - 1));
+        Assert.True(MatchStateWire.TryRead(ref older, out m));
+        Assert.False(m.MovesBeforeStart);
+        Assert.Equal(0.5f, m.TimeScale);
+    }
+
     [Fact]
     public void Match_State_Wire_Reads_An_Older_Packet_Without_The_Suffix_And_Refuses_A_Truncated_One()
     {
         byte[] full = MatchStatePacket(5f);
-        int suffix = 4 * 4 + 2 * 4;
+        int suffix = 4 * 4 + 2 * 4 + 4 + 1;
         var r = new BitReader(full.AsSpan(1, full.Length - 1 - suffix));
         Assert.True(MatchStateWire.TryRead(ref r, out MatchStateWire old));
         Assert.False(old.HasMapStats);
         Assert.False(old.HasMapWeapons);
+        Assert.False(old.HasTimeScale);
+        Assert.False(old.MovesBeforeStart);
 
         var cut = new BitReader(full.AsSpan(1, 10));
         Assert.False(MatchStateWire.TryRead(ref cut, out _));

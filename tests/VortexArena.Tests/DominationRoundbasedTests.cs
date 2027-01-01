@@ -31,26 +31,35 @@ public class DominationRoundbasedTests
     [Fact]
     public void RoundBased_TeamOwningAllPoints_WinsRound()
     {
+        var previous = Api.Services;
         Facade();
         var dom = new Domination();
         ControlPoint a = dom.AddControlPoint(new Vector3(100, 0, 0));
         ControlPoint b = dom.AddControlPoint(new Vector3(-100, 0, 0));
         dom.Activate();
-        Assert.True(dom.RoundBased);
+        try
+        {
+            Assert.True(dom.RoundBased);
 
-        var red = NewPlayer(Teams.Red);
-        dom.RoundStart(); // QC Domination_RoundStart: clear the per-round winner latch
+            var red = NewPlayer(Teams.Red);
+            dom.RoundStart(); // QC Domination_RoundStart: clear the per-round winner latch
 
-        // Red captures one point — not all yet → the round is NOT decided.
-        dom.CapturePoint(red, a);
-        Assert.False(dom.CheckRoundWinner());
-        Assert.Equal(0, dom.GetTeamCaps(Teams.Red));
+            // Red captures one point — not all yet → the round is NOT decided.
+            dom.CapturePoint(red, a);
+            Assert.False(dom.CheckRoundWinner());
+            Assert.Equal(0, dom.GetTeamCaps(Teams.Red));
 
-        // Red captures the second point — now owns ALL → round decided, ST_DOM_CAPS +1.
-        dom.CapturePoint(red, b);
-        Assert.True(dom.CheckRoundWinner());
-        Assert.Equal(1, dom.GetTeamCaps(Teams.Red));
-        _ = a; _ = b;
+            // Red captures the second point — now owns ALL → round decided, ST_DOM_CAPS +1.
+            dom.CapturePoint(red, b);
+            Assert.True(dom.CheckRoundWinner());
+            Assert.Equal(1, dom.GetTeamCaps(Teams.Red));
+            _ = a; _ = b;
+        }
+        finally
+        {
+            dom.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -59,21 +68,30 @@ public class DominationRoundbasedTests
     [Fact]
     public void RoundBased_SplitPoints_NoWinner()
     {
+        var previous = Api.Services;
         Facade();
         var dom = new Domination();
         ControlPoint a = dom.AddControlPoint(new Vector3(100, 0, 0));
         ControlPoint b = dom.AddControlPoint(new Vector3(-100, 0, 0));
         dom.Activate();
-        dom.RoundStart();
+        try
+        {
+            dom.RoundStart();
 
-        var red = NewPlayer(Teams.Red);
-        var blue = NewPlayer(Teams.Blue);
-        dom.CapturePoint(red, a);
-        dom.CapturePoint(blue, b);
+            var red = NewPlayer(Teams.Red);
+            var blue = NewPlayer(Teams.Blue);
+            dom.CapturePoint(red, a);
+            dom.CapturePoint(blue, b);
 
-        Assert.False(dom.CheckRoundWinner()); // split → contested
-        Assert.Equal(0, dom.GetTeamCaps(Teams.Red));
-        Assert.Equal(0, dom.GetTeamCaps(Teams.Blue));
+            Assert.False(dom.CheckRoundWinner()); // split → contested
+            Assert.Equal(0, dom.GetTeamCaps(Teams.Red));
+            Assert.Equal(0, dom.GetTeamCaps(Teams.Blue));
+        }
+        finally
+        {
+            dom.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -83,20 +101,29 @@ public class DominationRoundbasedTests
     [Fact]
     public void RoundBased_PerTickScoringSuppressed()
     {
+        var previous = Api.Services;
         Facade();
         var dom = new Domination();
         ControlPoint a = dom.AddControlPoint(new Vector3(100, 0, 0));
         dom.Activate();
-        dom.RoundStart();
+        try
+        {
+            dom.RoundStart();
 
-        var red = NewPlayer(Teams.Red);
-        dom.CapturePoint(red, a);
+            var red = NewPlayer(Teams.Red);
+            dom.CapturePoint(red, a);
 
-        // Drive the tick repeatedly — no per-tick points accrue in the round-based variant.
-        for (int i = 0; i < 10; i++)
-            dom.Tick();
-        Assert.Equal(0, dom.GetTeamScore(Teams.Red)); // ST_SCORE (ticks) untouched
-        Assert.Equal(0, red.ScoreFrags);
+            // Drive the tick repeatedly — no per-tick points accrue in the round-based variant.
+            for (int i = 0; i < 10; i++)
+                dom.Tick();
+            Assert.Equal(0, dom.GetTeamScore(Teams.Red)); // ST_SCORE (ticks) untouched
+            Assert.Equal(0, red.ScoreFrags);
+        }
+        finally
+        {
+            dom.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -107,27 +134,36 @@ public class DominationRoundbasedTests
     [Fact]
     public void RoundBased_CaptureBlockedWhileRoundNotStarted()
     {
+        var previous = Api.Services;
         Facade();
         var dom = new Domination();
         ControlPoint cp = dom.AddControlPoint(new Vector3(0, 0, 0));
         dom.Activate();
-        dom.RoundStart();
+        try
+        {
+            dom.RoundStart();
 
-        // Wire the round-not-started source (simulates EnableRounds wiring in GameWorld).
-        bool roundStarted = false;
-        dom.RoundStartedSource = () => roundStarted;
+            // Wire the round-not-started source (simulates EnableRounds wiring in GameWorld).
+            bool roundStarted = false;
+            dom.RoundStartedSource = () => roundStarted;
 
-        var red = NewPlayer(Teams.Red);
+            var red = NewPlayer(Teams.Red);
 
-        // While round is not started: capture attempt must be blocked.
-        dom.CapturePoint(red, cp);
-        Assert.Equal(Teams.None, cp.OwnerTeam); // still neutral
-        Assert.Equal(0, dom.GetTeamCaps(Teams.Red));
+            // While round is not started: capture attempt must be blocked.
+            dom.CapturePoint(red, cp);
+            Assert.Equal(Teams.None, cp.OwnerTeam); // still neutral
+            Assert.Equal(0, dom.GetTeamCaps(Teams.Red));
 
-        // Once the round starts: capture is allowed.
-        roundStarted = true;
-        dom.CapturePoint(red, cp);
-        Assert.Equal(Teams.Red, cp.OwnerTeam);
+            // Once the round starts: capture is allowed.
+            roundStarted = true;
+            dom.CapturePoint(red, cp);
+            Assert.Equal(Teams.Red, cp.OwnerTeam);
+        }
+        finally
+        {
+            dom.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -137,25 +173,34 @@ public class DominationRoundbasedTests
     [Fact]
     public void RoundBased_RoundStart_ClearsLastRoundWinner()
     {
+        var previous = Api.Services;
         Facade();
         var dom = new Domination();
         ControlPoint a = dom.AddControlPoint(new Vector3(100, 0, 0));
         dom.Activate();
-        dom.RoundStart();
+        try
+        {
+            dom.RoundStart();
 
-        // Red wins the first round.
-        var red = NewPlayer(Teams.Red);
-        dom.CapturePoint(red, a);
-        Assert.True(dom.CheckRoundWinner());
-        Assert.Equal(1, dom.GetTeamCaps(Teams.Red));
+            // Red wins the first round.
+            var red = NewPlayer(Teams.Red);
+            dom.CapturePoint(red, a);
+            Assert.True(dom.CheckRoundWinner());
+            Assert.Equal(1, dom.GetTeamCaps(Teams.Red));
 
-        // A new round begins: RoundStart resets the winner latch.
-        a.OwnerTeam = Teams.None;
-        dom.RoundStart();
+            // A new round begins: RoundStart resets the winner latch.
+            a.OwnerTeam = Teams.None;
+            dom.RoundStart();
 
-        // Red wins again — caps should now be 2, not stuck at 1.
-        dom.CapturePoint(red, a);
-        Assert.True(dom.CheckRoundWinner());
-        Assert.Equal(2, dom.GetTeamCaps(Teams.Red));
+            // Red wins again — caps should now be 2, not stuck at 1.
+            dom.CapturePoint(red, a);
+            Assert.True(dom.CheckRoundWinner());
+            Assert.Equal(2, dom.GetTeamCaps(Teams.Red));
+        }
+        finally
+        {
+            dom.Deactivate();
+            Api.Services = previous;
+        }
     }
 }

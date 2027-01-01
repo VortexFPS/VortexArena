@@ -70,4 +70,18 @@ public sealed record AnnounceRequest
     /// Sent on every announce and cheap because it is the only thing sent. The catalog itself moves
     /// only when the master answers with a <see cref="AnnounceResponse.CatalogRequest"/>.</summary>
     public string? MapCatalogHash { get; init; }
+
+    // Additive v1 server-browser metadata (all optional/nullable).
+    public string? Game { get; init; }
+    public string? ModName { get; init; }
+    public bool? Pure { get; init; }
+    public int? FreeSlots { get; init; }
+    public int? ServerFlags { get; init; }
+    public string? QcStatus { get; init; }
+    public string? TosUrl { get; init; }
+    public IReadOnlyList<string>? Tags { get; init; }
+    public IReadOnlyList<ServerPlayer>? PlayerList { get; init; }
+    public string? RelayAddress { get; init; }
+    public string? RelayOf { get; init; }
+    public int? RelayDelaySeconds { get; init; }
 }

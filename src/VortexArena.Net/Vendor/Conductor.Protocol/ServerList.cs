@@ -1,5 +1,15 @@
 namespace Conductor.Protocol;
 
+/// <summary>One player on a server, when reported by the server or queried via legacy status.</summary>
+public sealed record ServerPlayer
+{
+    public required string Name { get; init; }
+    public int? Score { get; init; }
+    public int? Team { get; init; }
+    public int? Ping { get; init; }
+    public bool? Bot { get; init; }
+}
+
 /// <summary>One server in GET /api/v1/servers (spec §5).
 ///
 /// There is no ping field and there will not be one. The master cannot measure a player's latency to a
@@ -50,6 +60,20 @@ public sealed record ServerListEntry
     /// reporting an empty one. The list itself is at
     /// <see cref="MapCatalogProtocol.ServerCatalogPath"/>.</summary>
     public string? MapCatalogHash { get; init; }
+
+    // Additive v1 server-browser metadata (all optional/nullable).
+    public string? Game { get; init; }
+    public string? ModName { get; init; }
+    public bool? Pure { get; init; }
+    public int? FreeSlots { get; init; }
+    public int? ServerFlags { get; init; }
+    public string? QcStatus { get; init; }
+    public string? TosUrl { get; init; }
+    public IReadOnlyList<string>? Tags { get; init; }
+    public IReadOnlyList<ServerPlayer>? PlayerList { get; init; }
+    public string? RelayAddress { get; init; }
+    public string? RelayOf { get; init; }
+    public int? RelayDelaySeconds { get; init; }
 }
 
 /// <summary>Body of GET /api/v1/servers (spec §5).</summary>
@@ -78,4 +102,6 @@ public static class ServerListQuery
     public const string Region = "region";       // repeatable, any-of
     public const string Limit = "limit";
     public const string Cursor = "cursor";
+    public const string Game = "game";
+    public const string IncludePlayers = "include_players";
 }

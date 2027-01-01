@@ -436,6 +436,8 @@ public static class ClientSettings
         c.Register("in_pitch_max", "90");
         // Server-browser auto-refresh pause toggle (DP default 0).
         c.Register("net_slist_pause", "0");
+        c.Register("cl_master_url", Conductor.Protocol.AnnounceProtocol.DefaultMasterUrl, save,
+            "base URL of the Conductor master server the server browser fetches from (empty = classic dpmaster UDP fallback)");
         // The bookmarked servers, as a space-separated list of addresses / public-key fingerprints. A cvar in
         // Base too (commands.cfg's addfav/delfav aliases append to and remove from exactly this one), which is
         // why the browser keeps its favourites here rather than in a file of its own. Archived, so a bookmark

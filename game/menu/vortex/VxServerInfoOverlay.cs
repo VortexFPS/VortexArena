@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using Conductor.Protocol;
 using Godot;
 using VortexArena.Common.Gameplay;
 
@@ -30,9 +31,12 @@ public static class VxServerInfoOverlay
         string Id,
         string Key,
         string Stats,
+        string Region,
+        bool PasswordProtected,
         string TosText,
         string? TosUrl,
-        string[] Roster);
+        string[] Roster,
+        IReadOnlyList<ServerPlayer> StructuredRoster);
 
     /// <summary>Open the native Vortex server details overlay for <paramref name="serverAddress"/>.</summary>
     public static void Open(VortexMenu host, string serverAddress, Action? onClose = null)
@@ -145,6 +149,8 @@ public static class VxServerInfoOverlay
 
         Fact("Hostname", d.Name);
         Fact("Address", d.Address, Vx.Cyan);
+        if (d.Region.Length > 0) Fact("Region", d.Region);
+        if (d.PasswordProtected) Fact("Password", Localization.Tr("Required"), Vx.Amber);
         Fact("Gametype", d.Type);
         Fact("Map", d.Map);
         Fact("Mod", d.Mod);
@@ -186,12 +192,36 @@ public static class VxServerInfoOverlay
                 Vx.Text(banner, Vx.F(14), r.End.Y - Vx.F(22), d.Map, Vx.Face.Display, 21f, Vx.Frost, r.Size.X - Vx.F(28));
         };
         rightInner.AddChild(banner);
-        rightInner.AddChild(VxPanel.Heading("Players", d.Roster.Length.ToString(CultureInfo.InvariantCulture), out _, 18f));
+        int rosterCount = d.StructuredRoster.Count > 0 ? d.StructuredRoster.Count : d.Roster.Length;
+        rightInner.AddChild(VxPanel.Heading("Players", rosterCount.ToString(CultureInfo.InvariantCulture), out _, 18f));
 
         VBoxContainer rosterCol = Vx.Col(0f);
-        if (d.Roster.Length == 0)
+        if (rosterCount == 0)
         {
             rosterCol.AddChild(Vx.Pad(Vx.T("No player roster reported by this server.", Vx.Face.Body, 18f, Vx.Muted, wrap: true), 0f, 12f, 0f, 0f));
+        }
+        else if (d.StructuredRoster.Count > 0)
+        {
+            foreach (ServerPlayer player in d.StructuredRoster)
+            {
+                string cleanName = MenuColorCodes.Strip(player.Name).Trim();
+                if (cleanName.Length == 0) cleanName = player.Name;
+                bool isBot = player.Bot == true;
+                string pName = isBot ? $"{cleanName} ({Localization.Tr("bot")})" : cleanName;
+                string pScore = player.Score.HasValue ? player.Score.Value.ToString(CultureInfo.InvariantCulture) : "";
+                Color nameCol = isBot ? Vx.Muted : Vx.Frost;
+                var row = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(34)), MouseFilter = Control.MouseFilterEnum.Ignore };
+                row.Draw += () =>
+                {
+                    float cy = row.Size.Y * 0.5f;
+                    float scoreW = pScore.Length > 0 ? Vx.Width(pScore, Vx.Face.Semi, 18f) + Vx.F(12f) : 0f;
+                    row.DrawRect(new Rect2(0f, row.Size.Y - 1f, row.Size.X, 1f), Vx.Light(0.10f));
+                    Vx.Text(row, Vx.F(6), cy, pName, Vx.Face.Semi, 18f, nameCol, Mathf.Max(0f, row.Size.X - Vx.F(12) - scoreW));
+                    if (pScore.Length > 0)
+                        Vx.Text(row, 0f, cy, pScore, Vx.Face.Semi, 18f, Vx.Muted, row.Size.X - Vx.F(6), 1);
+                };
+                rosterCol.AddChild(row);
+            }
         }
         else
         {
@@ -268,9 +298,11 @@ public static class VxServerInfoOverlay
                 Type: na, Map: na, MapRaw: "", Mod: na, Version: na, Pure: na, Ping: "",
                 Players: na, Bots: na, FreeSlots: na,
                 Encrypt: EncryptText(), Id: na, Key: na, Stats: Localization.Tr("stats disabled"),
+                Region: "", PasswordProtected: false,
                 TosText: Localization.Tr("No Terms of Service specified"),
                 TosUrl: null,
-                Roster: Array.Empty<string>());
+                Roster: Array.Empty<string>(),
+                StructuredRoster: Array.Empty<ServerPlayer>());
         }
 
         bool pureAvailable = false;
@@ -302,10 +334,27 @@ public static class VxServerInfoOverlay
             }
         }
 
+        if (!pureAvailable && e.PureAvailable)
+        {
+            pureAvailable = true;
+            pureViolations = e.Pure ? 0f : 1f;
+        }
+        if (freeslots < 0f && e.QcFreeSlots >= 0) freeslots = e.QcFreeSlots;
+        if (sflags < 0f && e.ServerFlags >= 0) sflags = e.ServerFlags;
+        if (modname.Length == 0 && e.ModName.Length > 0) modname = e.ModName;
+        if (!tosSpecified && e.TermsOfServiceUrl.Length > 0)
+        {
+            tosSpecified = true;
+            tosUrl = e.TermsOfServiceUrl;
+        }
+
         int numh = e.Humans, maxp = e.MaxPlayers, numb = e.Bots;
         if (freeslots < 0f) freeslots = maxp - numh - numb;
 
-        string mod = modname == "Xonotic" ? Localization.CtxTr("MOD^Default") : (modname.Length > 0 ? modname : na);
+        string mod = modname.Equals("Xonotic", StringComparison.OrdinalIgnoreCase)
+                     || modname.Equals("Vortex", StringComparison.OrdinalIgnoreCase)
+            ? Localization.CtxTr("MOD^Default")
+            : (modname.Length > 0 ? modname : na);
         string pure = !pureAvailable ? na
             : pureViolations == 0f ? Localization.Tr("Official")
             : Localization.Tr("%d modified").Replace("%d", ((int)pureViolations).ToString(CultureInfo.InvariantCulture));
@@ -347,9 +396,12 @@ public static class VxServerInfoOverlay
             Id: na,
             Key: na,
             Stats: stats,
+            Region: e.Region,
+            PasswordProtected: e.PasswordProtected,
             TosText: tosText,
             TosUrl: hasTos ? tosUrl : null,
-            Roster: roster);
+            Roster: roster,
+            StructuredRoster: e.Roster);
     }
 
     private static string EncryptText()

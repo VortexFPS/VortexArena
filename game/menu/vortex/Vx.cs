@@ -331,6 +331,33 @@ public static class Vx
 
     public static Texture2D? ModeIcon(string gametype) => Mask("gametype_" + (gametype == "freezetag" ? "ft" : gametype));
 
+    private static readonly Dictionary<string, Texture2D?> GameIcons = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Full-colour game icon (Vortex Arena, Xonotic, Rexuiz) for server browser rows, loaded via
+    /// <see cref="MenuState.Vfs"/> from <c>gfx/menu/luma/icon_game_&lt;game&gt;</c> with mipmaps.</summary>
+    public static Texture2D? GameIcon(string game)
+    {
+        string key = game.ToLowerInvariant() switch
+        {
+            "vortex" => "vortex",
+            "rexuiz" => "rexuiz",
+            "xonotic" or "nexuiz" => "xonotic",
+            _ => "",
+        };
+        if (key.Length == 0)
+            return null;
+        if (GameIcons.TryGetValue(key, out Texture2D? had))
+            return had;
+        Texture2D? made = null;
+        if (MenuSkin.SkinImage("icon_game_" + key)?.GetImage() is { } src && src.GetWidth() > 0)
+        {
+            var img = (Image)src.Duplicate();
+            if (img.IsCompressed()) img.Decompress();
+            made = ImageTexture.CreateFromImage(WithMipmaps(img));
+        }
+        return GameIcons[key] = made;
+    }
+
     /// <summary>A map's screenshot, or null when the map is not installed here.</summary>
     public static Texture2D? MapPicture(string map) => map.Length > 0 && map != "?" ? MenuSkin.Image(PicturePath(map)) : null;
 
@@ -633,6 +660,7 @@ public static class Vx
         _theme = null;
         Array.Clear(Fonts);
         Masks.Clear();
+        GameIcons.Clear();
         Svgs.Clear();
         Loaded.Clear();
         Wanted.Clear();

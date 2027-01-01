@@ -119,7 +119,8 @@ public static class VxServers
         if (mod.Length > 0) yield return (mod, VxPaint.Tone.Cyan);
         else if (s.PureAvailable && !s.Pure) yield return (Localization.Tr("Changed rules"), VxPaint.Tone.Plain);
         else if (s.PureAvailable) yield return (Localization.Tr("Stock rules"), VxPaint.Tone.Plain);
-        if (s.IsIncompatibleXonotic) yield return ("Xonotic", VxPaint.Tone.Plain);
+        if (s.IsRexuiz) yield return ("Rexuiz", VxPaint.Tone.Plain);
+        else if (s.IsIncompatibleXonotic) yield return ("Xonotic", VxPaint.Tone.Plain);
     }
 
     public static string ModeName(string gametype) =>

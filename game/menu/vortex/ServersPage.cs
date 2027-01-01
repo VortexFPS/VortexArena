@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using Conductor.Protocol;
 using Godot;
 using VortexArena.Common.Gameplay;
 
@@ -289,7 +291,7 @@ public sealed partial class ServersPage : VxPage
     private void ShowDetail()
     {
         ServerEntry? s = _list.Find(e => e.Address == _selected);
-        string now = s is null ? "-" : $"{s.Address}|{s.Name}|{s.Map}|{s.Gametype}|{s.Players}|{s.Bots}|{s.MaxPlayers}|{s.Ping / 5}|{s.Favorite}|{s.PlayerNames}|{s.Queried}";
+        string now = s is null ? "-" : $"{s.Address}|{s.Name}|{s.Map}|{s.Gametype}|{s.Players}|{s.Bots}|{s.MaxPlayers}|{s.Ping / 5}|{s.Favorite}|{s.PlayerNames}|{s.Roster.Count}|{s.Region}|{s.PasswordProtected}|{s.Game}|{s.Queried}";
         if (now == _shownDetail) return;
         _shownDetail = now;
         foreach (Node n in _detail.GetChildren()) { _detail.RemoveChild(n); n.QueueFree(); }
@@ -335,6 +337,8 @@ public sealed partial class ServersPage : VxPage
         if (s.Queried)
         {
             facts.Add(("Ping", s.Ping < 0 ? Localization.Tr("No answer") : $"{s.Ping} ms"));
+            if (s.Region.Length > 0) facts.Add(("Region", s.Region));
+            if (s.PasswordProtected) facts.Add(("Password", Localization.Tr("Required")));
             if (s.HasPlayerStats) facts.Add(("Player stats", Localization.Tr("Recorded")));
             if (s.IsVortexArena && s.Version.Length > 0) facts.Add(("Version", s.Version));
             if (s.Map.Length > 0)
@@ -357,7 +361,8 @@ public sealed partial class ServersPage : VxPage
             }));
         }
 
-        string rules = s.IsIncompatibleXonotic ? "This server runs Xonotic's own code. The game joins it through its Xonotic mode, which needs Xonotic's data files."
+        string rules = s.IsRexuiz ? "This server runs Rexuiz. The game joins it through legacy compatibility mode."
+            : s.IsIncompatibleXonotic ? "This server runs Xonotic's own code. The game joins it through its Xonotic mode, which needs Xonotic's data files."
             : VxServers.ModOf(s).Length > 0 ? "This server plays by its own rules, so weapons, movement and scoring can differ from the normal game."
             : s.PureAvailable && !s.Pure ? "The server's owner has changed some of the normal settings." : "";
         List<(string Text, VxPaint.Tone Tone)> chips = VxServers.Chips(s).ToList();
@@ -372,22 +377,54 @@ public sealed partial class ServersPage : VxPage
             }));
             if (rules.Length > 0) col.AddChild(Vx.Pad(Vx.T(rules, Vx.Face.Body, 18f, Vx.ChipText, wrap: true), 0f, 12f, 0f, 0f));
         }
-        string[] names = MenuColorCodes.Strip(s.PlayerNames).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (names.Length > 0)
+        if (s.Roster.Count > 0)
         {
             col.AddChild(Vx.Gap(h: 22f));
-            col.AddChild(VxPanel.Heading("Playing now", names.Length.ToString(), out _, 19f));
+            col.AddChild(VxPanel.Heading("Playing now", s.Roster.Count.ToString(CultureInfo.InvariantCulture), out _, 19f));
             var grid = new GridContainer { Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
             grid.AddThemeConstantOverride("h_separation", Vx.P(18));
             grid.AddThemeConstantOverride("v_separation", 0);
-            foreach (string n in names.Take(32))
+            foreach (ServerPlayer p in s.Roster.Take(32))
             {
-                Control cell = Line(n, Vx.Face.Semi, 20f, 34f, Vx.Frost);
-                cell.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-                cell.Draw += () => cell.DrawRect(new Rect2(0f, cell.Size.Y - 1f, cell.Size.X, 1f), Vx.Light(0.1f));
+                string cleanName = MenuColorCodes.Strip(p.Name).Trim();
+                if (cleanName.Length == 0) cleanName = p.Name;
+                bool isBot = p.Bot == true;
+                string label = isBot ? $"{cleanName} ({Localization.Tr("bot")})" : cleanName;
+                string scoreText = p.Score.HasValue ? p.Score.Value.ToString(CultureInfo.InvariantCulture) : "";
+                Color nameColor = isBot ? Vx.Muted : Vx.Frost;
+                Control cell = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(34f)), MouseFilter = MouseFilterEnum.Ignore, SizeFlagsHorizontal = SizeFlags.ExpandFill }
+                    .With(l => l.Draw += () =>
+                    {
+                        float cy = l.Size.Y * 0.5f;
+                        float scoreW = scoreText.Length > 0 ? Vx.Width(scoreText, Vx.Face.Semi, 18f) + Vx.F(10f) : 0f;
+                        Vx.Text(l, 0f, cy, label, Vx.Face.Semi, 19f, nameColor, Math.Max(0f, l.Size.X - scoreW));
+                        if (scoreText.Length > 0)
+                            Vx.Text(l, 0f, cy, scoreText, Vx.Face.Semi, 18f, Vx.Muted, l.Size.X, 1);
+                        l.DrawRect(new Rect2(0f, l.Size.Y - 1f, l.Size.X, 1f), Vx.Light(0.1f));
+                    });
                 grid.AddChild(cell);
             }
             col.AddChild(grid);
+        }
+        else
+        {
+            string[] names = MenuColorCodes.Strip(s.PlayerNames).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (names.Length > 0)
+            {
+                col.AddChild(Vx.Gap(h: 22f));
+                col.AddChild(VxPanel.Heading("Playing now", names.Length.ToString(), out _, 19f));
+                var grid = new GridContainer { Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
+                grid.AddThemeConstantOverride("h_separation", Vx.P(18));
+                grid.AddThemeConstantOverride("v_separation", 0);
+                foreach (string n in names.Take(32))
+                {
+                    Control cell = Line(n, Vx.Face.Semi, 20f, 34f, Vx.Frost);
+                    cell.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+                    cell.Draw += () => cell.DrawRect(new Rect2(0f, cell.Size.Y - 1f, cell.Size.X, 1f), Vx.Light(0.1f));
+                    grid.AddChild(cell);
+                }
+                col.AddChild(grid);
+            }
         }
         _detail.AddChild(Vx.Scroll(col).At(pad, 150f, pad, 54f + 26f + 20f));
 
@@ -475,9 +512,25 @@ public sealed partial class ServersPage : VxPage
                 t.DrawTextureRect(icon, tab.Grow(-Vx.F(5)), false, Vx.Frost);
                 break;
             case 2:
-                Vx.Text(t, x, big ? up : cy, VxServers.Name(s), big ? Vx.Face.Bold : Vx.Face.Semi, big ? 23f : 20f, plain, w);
-                if (big) Vx.Text(t, x, down, VxServers.ModeName(s.Gametype), Vx.Face.Semi, 19f, dim, w);
+            {
+                // TODO: Revisit richer game differentiation (Vortex Arena vs Xonotic vs Rexuiz) in the server list later.
+                float nameX = x, nameW = w;
+                Texture2D? gameIcon = s.Queried
+                    ? Vx.GameIcon(s.Game.Length > 0 ? s.Game : (s.IsVortexArena ? "vortex" : "xonotic"))
+                    : null;
+                if (gameIcon is not null)
+                {
+                    float iconSize = Vx.F(big ? 24f : 22f);
+                    float iconCy = big ? up : cy;
+                    t.DrawTextureRect(gameIcon, new Rect2(Mathf.Round(x), Mathf.Round(iconCy - iconSize * 0.5f), iconSize, iconSize), false, Colors.White);
+                    float shift = iconSize + Vx.F(8f);
+                    nameX += shift;
+                    nameW = Math.Max(0f, nameW - shift);
+                }
+                Vx.Text(t, nameX, big ? up : cy, VxServers.Name(s), big ? Vx.Face.Bold : Vx.Face.Semi, big ? 23f : 20f, plain, nameW);
+                if (big) Vx.Text(t, nameX, down, VxServers.ModeName(s.Gametype), Vx.Face.Semi, 19f, dim, nameW);
                 break;
+            }
             case 3:
                 foreach ((string text, VxPaint.Tone tone) in VxServers.Chips(s))
                 {

@@ -495,6 +495,8 @@ public static class Cvars
         // `set sv_public 1` for operators who do want listing.
         new("sv_master_url", "https://conductor.vortexfps.org",
             "base URL of the master server this host announces to (self-hosters point this at their own)"),
+        new("sv_master_address_override", "",
+            "optional public IP override announced to Conductor (split-horizon / NAT deployments)"),
         // The adoption OFFER, not adoption itself: it only asks Conductor to show this box in its queue.
         // Accepting there still grants nothing until the runner dials out and proves the private key behind
         // the fingerprint below, so an operator who flips this on has not handed over control by doing so.

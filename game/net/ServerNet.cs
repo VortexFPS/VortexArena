@@ -1313,6 +1313,29 @@ public sealed partial class ServerNet : IDisposable
             cv.GetFloat("sv_master_catalog") == 1f ? MountedPackagePaths() : null;
         bool reportCatalog = packages is not null;
 
+        string addressOverride = cv.GetString("sv_master_address_override")?.Trim() ?? "";
+        string qcStatus = BuildQcStatus();
+        bool pure = !PrettyMutatorsPresent();
+        int freeSlots = _world.FreeSlotsForStatus();
+        int serverFlags = (int)cv.GetFloat("serverflags");
+        IReadOnlyList<Conductor.Protocol.ServerPlayer> playerList = BuildAnnouncePlayerList();
+
+        string? relayAddress = null;
+        string? relayOf = null;
+        int? relayDelaySeconds = null;
+        string svRelay = cv.GetString("sv_relay_address");
+        if (!string.IsNullOrWhiteSpace(svRelay) || RelayInfo is not null)
+        {
+            var relayInfo = new Dictionary<string, string>();
+            AddRelayServerInfo(relayInfo);
+            if (relayInfo.TryGetValue("vx_relay", out string? ra) && !string.IsNullOrWhiteSpace(ra))
+                relayAddress = ra.Trim();
+            if (relayInfo.TryGetValue("vx_relay_of", out string? ro) && !string.IsNullOrWhiteSpace(ro))
+                relayOf = ro.Trim();
+            if (relayInfo.TryGetValue("vx_relay_delay", out string? rd) && int.TryParse(rd, out int delay) && delay >= 0)
+                relayDelaySeconds = delay;
+        }
+
         return new MasterAnnounce.AnnounceSnapshot(
             MasterUrl: masterUrl,
             Port: port,
@@ -1341,8 +1364,75 @@ public sealed partial class ServerNet : IDisposable
             // announce-v1 §3 query_port: the game socket is ENet and drops the master's getinfo challenge,
             // so the challenge has to go to the out-of-band socket EnableLanDiscovery bound beside it. Null
             // when none bound (all eight candidates taken): nothing here could answer the challenge anyway.
-            QueryPort: _master?.LocalEndPoint.Port);
+            QueryPort: _master?.LocalEndPoint.Port,
+            AddressOverride: addressOverride.Length > 0 ? addressOverride : null,
+            Game: "vortex",
+            ModName: GameIdentity.Name,
+            Pure: pure,
+            FreeSlots: freeSlots,
+            ServerFlags: serverFlags,
+            QcStatus: qcStatus,
+            PlayerList: playerList,
+            RelayAddress: relayAddress,
+            RelayOf: relayOf,
+            RelayDelaySeconds: relayDelaySeconds);
     }
+
+    private IReadOnlyList<Conductor.Protocol.ServerPlayer> BuildAnnouncePlayerList()
+    {
+        const int maxPlayers = 64;
+        var list = new List<Conductor.Protocol.ServerPlayer>();
+
+        foreach (KeyValuePair<Player, PeerState> kv in _byPlayer)
+        {
+            if (list.Count >= maxPlayers)
+                break;
+            Player p = kv.Key;
+            PeerState st = kv.Value;
+            int? pingMs = _peerNetStats.TryGetValue(st.PeerId, out var ns) && ns.PingMs >= 0
+                ? ns.PingMs
+                : (st.HasRtt ? System.Math.Max(0, (int)System.MathF.Round(st.MeasuredRtt * 1000f)) : null);
+            list.Add(new Conductor.Protocol.ServerPlayer
+            {
+                Name = SanitizeAnnouncePlayerName(p.NetName, isBot: false),
+                Score = p.ScoreFrags,
+                Team = (int)p.Team,
+                Ping = pingMs,
+                Bot = false,
+            });
+        }
+
+        if (list.Count < maxPlayers)
+        {
+            foreach (Player p in _world.Clients.Players)
+            {
+                if (list.Count >= maxPlayers)
+                    break;
+                if (!p.IsBot)
+                    continue;
+                list.Add(new Conductor.Protocol.ServerPlayer
+                {
+                    Name = SanitizeAnnouncePlayerName(p.NetName, isBot: true),
+                    Score = p.ScoreFrags,
+                    Team = (int)p.Team,
+                    Bot = true,
+                });
+            }
+        }
+
+        return list;
+    }
+
+    private static string SanitizeAnnouncePlayerName(string? rawName, bool isBot)
+    {
+        string clean = Conductor.Protocol.AnnounceValidation.Sanitize(rawName ?? "");
+        if (clean.Length == 0)
+            return isBot ? "Bot" : "Player";
+        return clean.Length > 64 ? clean[..64] : clean;
+    }
+
+    private static bool PrettyMutatorsPresent()
+        => MutatorActivation.BuildMutatorsPrettyString("").Length > 0;
 
     /// <summary>
     /// The <c>.pk3</c> files this server actually has loaded, for the map catalog (map-catalog-v1 §10).
@@ -1470,12 +1560,14 @@ public sealed partial class ServerNet : IDisposable
         if (prettyMutators.StartsWith(", ", StringComparison.Ordinal))
             prettyMutators = prettyMutators.Substring(2);
 
+        int botCount = _world.Clients.BotCount;
         var info = new Dictionary<string, string>
         {
             ["hostname"] = _serverName,
             ["mapname"] = _world.Services.Cvars.GetString("mapname"),
             ["gametype"] = _world.GameType?.RegistryName ?? "dm",
-            ["clients"] = _byPlayer.Count.ToString(),
+            ["clients"] = (_byPlayer.Count + botCount).ToString(),
+            ["bots"] = botCount.ToString(),
             // DP reports svs.maxclients here. g_maxplayers, when an operator sets it, is the tighter GAMEPLAY cap
             // and is what a browser should show; otherwise the server's slot count (`maxplayers`, adopted at
             // start) is the real number of slots — not a transport detail any more.
@@ -1545,16 +1637,13 @@ public sealed partial class ServerNet : IDisposable
         // ledger of its own yet, so report the honest lower bound of 0 ("official settings") only when nothing
         // has activated a mutator — a mutator IS a settings change, and claiming purity there would put a
         // green "stock" tick on a server that isn't one.
-        int pureChanges = prettyMutatorsPresent() ? 1 : 0;
+        int pureChanges = PrettyMutatorsPresent() ? 1 : 0;
 
         // The M token is the mod name. Reporting "Vortex" rather than "Xonotic" keeps it consistent with the
         // gamename above — and the browser's category table has a matching arm for it, so a Vortex host files
         // under Normal Servers instead of being read as somebody's modified Xonotic (see
         // ServerListInfo.CategoryForEntry, which notes this as its one deliberate divergence from Base).
         return $"{gametype}:{version}:P{pureChanges}:S{freeSlots}:F{(int)cv.GetFloat("serverflags")}:M{GameIdentity.Name}::";
-
-        bool prettyMutatorsPresent()
-            => MutatorActivation.BuildMutatorsPrettyString("").Length > 0;
     }
 
     // The heartbeat socket is IPv4, so an IPv6-only master is skipped here, once, rather than handed to the

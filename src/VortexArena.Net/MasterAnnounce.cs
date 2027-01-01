@@ -47,6 +47,7 @@ public sealed class MasterAnnounce : IDisposable
     private volatile bool _announceNow;
     private volatile bool _catalogRefreshRequested;
     private string? _serverId;
+    private ListingState? _lastState;
 
     /// <summary>Everything the announce needs, sampled on the sim thread and handed across. The
     /// worker never reaches into live server state.</summary>
@@ -71,7 +72,20 @@ public sealed class MasterAnnounce : IDisposable
         string? CatalogDownloadUrl,
         // The UDP port answering getinfo, when it is not Port (announce-v1 §3). Last and defaulted so
         // callers that predate it keep compiling.
-        int? QueryPort = null);
+        int? QueryPort = null,
+        string? AddressOverride = null,
+        string? Game = null,
+        string? ModName = null,
+        bool? Pure = null,
+        int? FreeSlots = null,
+        int? ServerFlags = null,
+        string? QcStatus = null,
+        string? TosUrl = null,
+        IReadOnlyList<string>? Tags = null,
+        IReadOnlyList<ServerPlayer>? PlayerList = null,
+        string? RelayAddress = null,
+        string? RelayOf = null,
+        int? RelayDelaySeconds = null);
 
     public MasterAnnounce(Func<AnnounceSnapshot> snapshot, Action<string> log)
     {
@@ -163,6 +177,7 @@ public sealed class MasterAnnounce : IDisposable
         var request = new AnnounceRequest
         {
             Port = snapshot.Port,
+            AddressOverride = string.IsNullOrWhiteSpace(snapshot.AddressOverride) ? null : snapshot.AddressOverride.Trim(),
             QueryPort = snapshot.QueryPort,
             Hostname = snapshot.Hostname,
             Map = snapshot.Map,
@@ -183,6 +198,18 @@ public sealed class MasterAnnounce : IDisposable
             // that is on purpose, because the announce interval is also the protocol's floor and firing
             // an extra announce the moment a scan finished would be sending faster than it allows.
             MapCatalogHash = catalog?.CatalogHash,
+            Game = string.IsNullOrWhiteSpace(snapshot.Game) ? null : snapshot.Game.Trim(),
+            ModName = string.IsNullOrWhiteSpace(snapshot.ModName) ? null : snapshot.ModName.Trim(),
+            Pure = snapshot.Pure,
+            FreeSlots = snapshot.FreeSlots,
+            ServerFlags = snapshot.ServerFlags,
+            QcStatus = string.IsNullOrWhiteSpace(snapshot.QcStatus) ? null : snapshot.QcStatus,
+            TosUrl = string.IsNullOrWhiteSpace(snapshot.TosUrl) ? null : snapshot.TosUrl.Trim(),
+            Tags = snapshot.Tags is { Count: > 0 } ? snapshot.Tags : null,
+            PlayerList = snapshot.PlayerList is { Count: > 0 } ? snapshot.PlayerList : null,
+            RelayAddress = string.IsNullOrWhiteSpace(snapshot.RelayAddress) ? null : snapshot.RelayAddress.Trim(),
+            RelayOf = string.IsNullOrWhiteSpace(snapshot.RelayOf) ? null : snapshot.RelayOf.Trim(),
+            RelayDelaySeconds = snapshot.RelayDelaySeconds,
         };
 
         // Validate locally first. The same rules run on the master, and catching a misconfiguration
@@ -214,6 +241,7 @@ public sealed class MasterAnnounce : IDisposable
             // AnnounceResponse it would only be a deserialization error about missing `state`.
             if (!response.IsSuccessStatusCode)
             {
+                _lastState = null;
                 _log($"master refused the announce: {await DescribeAsync(response, ct)}");
                 return;
             }
@@ -224,15 +252,21 @@ public sealed class MasterAnnounce : IDisposable
                 return;
 
             _serverId = body.ServerId;
+            var prevState = _lastState;
+            _lastState = body.State;
 
             switch (body.State)
             {
                 case ListingState.Listed:
+                    if (prevState != ListingState.Listed)
+                        _log($"listed on master {snapshot.MasterUrl} (server_id={body.ServerId})");
                     break;
 
                 case ListingState.PendingChallenge:
                     // Nothing to do. The master challenges the getinfo responder and this becomes
                     // Listed on its own, with no further request from here.
+                    if (prevState != ListingState.PendingChallenge)
+                        _log($"pending UDP challenge on master {snapshot.MasterUrl} (server_id={body.ServerId})");
                     break;
 
                 case ListingState.Rejected:
@@ -256,6 +290,7 @@ public sealed class MasterAnnounce : IDisposable
         {
             // A master that is down must never affect a running game. Log and carry on: players
             // already connected do not care, and the dpmaster lane is unaffected.
+            _lastState = null;
             _log($"master announce failed: {ex.Message}");
         }
     }

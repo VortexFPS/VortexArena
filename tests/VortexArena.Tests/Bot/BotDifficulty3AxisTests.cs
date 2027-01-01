@@ -154,139 +154,163 @@ public sealed class BotDifficulty3AxisTests
     [Fact]
     public void CtfHighTacticsDetectsHumanDefenderAndSendsBotToAttack()
     {
+        var previous = Api.Services;
         SetupWorld();
         Cvars.Set(BotDifficultyProfile.TacticsCvar, "3"); // High
         var ctf = new Ctf();
         var red = ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 24));
         var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 24));
         ctf.Activate();
+        try
+        {
+            // Human teammate is actively defending Red home base; 2 bots are on Red team.
+            var human = MakePlayer(Teams.Red, new Vector3(920, 40, 24), isBot: false);
+            var bot1 = MakePlayer(Teams.Red, new Vector3(850, 0, 24), isBot: true);
+            var bot2 = MakePlayer(Teams.Red, new Vector3(500, 0, 24), isBot: true);
+            var players = new List<Player> { human, bot1, bot2 };
 
-        // Human teammate is actively defending Red home base; 2 bots are on Red team.
-        var human = MakePlayer(Teams.Red, new Vector3(920, 40, 24), isBot: false);
-        var bot1 = MakePlayer(Teams.Red, new Vector3(850, 0, 24), isBot: true);
-        var bot2 = MakePlayer(Teams.Red, new Vector3(500, 0, 24), isBot: true);
-        var players = new List<Player> { human, bot1, bot2 };
+            Assert.Equal(CtfBotRole.Defender, BotObjectiveRoles.InferHumanCtfRole(human, ctf, red, blue));
 
-        Assert.Equal(CtfBotRole.Defender, BotObjectiveRoles.InferHumanCtfRole(human, ctf, red, blue));
+            var brain1 = new BotBrain(bot1, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
+            var brain2 = new BotBrain(bot2, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
+            BotObjectiveRoles.RoleCtf(brain1, new GoalRater());
+            BotObjectiveRoles.RoleCtf(brain2, new GoalRater());
 
-        var brain1 = new BotBrain(bot1, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
-        var brain2 = new BotBrain(bot2, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
-        BotObjectiveRoles.RoleCtf(brain1, new GoalRater());
-        BotObjectiveRoles.RoleCtf(brain2, new GoalRater());
+            // Because the human is already defending, NEITHER bot duplicates Defender — both attack!
+            Assert.NotEqual(CtfBotRole.Defender, brain1.CtfRole);
+            Assert.NotEqual(CtfBotRole.Defender, brain2.CtfRole);
+            Assert.Equal(CtfBotRole.Attacker, brain1.CtfRole);
+            Assert.Equal(CtfBotRole.Attacker, brain2.CtfRole);
 
-        // Because the human is already defending, NEITHER bot duplicates Defender — both attack!
-        Assert.NotEqual(CtfBotRole.Defender, brain1.CtfRole);
-        Assert.NotEqual(CtfBotRole.Defender, brain2.CtfRole);
-        Assert.Equal(CtfBotRole.Attacker, brain1.CtfRole);
-        Assert.Equal(CtfBotRole.Attacker, brain2.CtfRole);
-
-        // Contrast: on Low tactics (no human role detection), bot1 still defaults to Defender.
-        Cvars.Set(BotDifficultyProfile.TacticsCvar, "1");
-        var brainLow = new BotBrain(bot1, skill: 1f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
-        BotObjectiveRoles.RoleCtf(brainLow, new GoalRater());
-        Assert.Equal(CtfBotRole.Defender, brainLow.CtfRole);
+            // Contrast: on Low tactics (no human role detection), bot1 still defaults to Defender.
+            Cvars.Set(BotDifficultyProfile.TacticsCvar, "1");
+            var brainLow = new BotBrain(bot1, skill: 1f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
+            BotObjectiveRoles.RoleCtf(brainLow, new GoalRater());
+            Assert.Equal(CtfBotRole.Defender, brainLow.CtfRole);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void CtfGuaranteesAtLeastOneBotHunterWhenEnemyHasOurFlag()
     {
+        var previous = Api.Services;
         SetupWorld();
         Cvars.Set(BotDifficultyProfile.TacticsCvar, "3"); // High
         var ctf = new Ctf();
         var red = ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 24));
         var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 24));
         ctf.Activate();
-
-        // Standoff: Red bot0 holds Blue flag, Blue thief holds Red flag, plus 3 non-carrier Red bots & 1 human.
-        var human = MakePlayer(Teams.Red, new Vector3(250, 0, 24), isBot: false);
-        var carrierBot = MakePlayer(Teams.Red, new Vector3(800, 0, 24), isBot: true);
-        var bot1 = MakePlayer(Teams.Red, new Vector3(400, 0, 24), isBot: true);
-        var bot2 = MakePlayer(Teams.Red, new Vector3(100, 0, 24), isBot: true);
-        var bot3 = MakePlayer(Teams.Red, new Vector3(-200, 0, 24), isBot: true);
-        var thief = MakePlayer(Teams.Blue, new Vector3(200, 0, 24), isBot: true);
-        var players = new List<Player> { human, carrierBot, bot1, bot2, bot3, thief };
-
-        ctf.FlagTouch(blue.Entity!, carrierBot);
-        ctf.FlagTouch(red.Entity!, thief);
-
-        var brains = new[]
+        try
         {
-            new BotBrain(carrierBot, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
-            new BotBrain(bot1, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
-            new BotBrain(bot2, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
-            new BotBrain(bot3, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
-        };
-        foreach (var b in brains)
-            BotObjectiveRoles.RoleCtf(b, new GoalRater());
+            // Standoff: Red bot0 holds Blue flag, Blue thief holds Red flag, plus 3 non-carrier Red bots & 1 human.
+            var human = MakePlayer(Teams.Red, new Vector3(250, 0, 24), isBot: false);
+            var carrierBot = MakePlayer(Teams.Red, new Vector3(800, 0, 24), isBot: true);
+            var bot1 = MakePlayer(Teams.Red, new Vector3(400, 0, 24), isBot: true);
+            var bot2 = MakePlayer(Teams.Red, new Vector3(100, 0, 24), isBot: true);
+            var bot3 = MakePlayer(Teams.Red, new Vector3(-200, 0, 24), isBot: true);
+            var thief = MakePlayer(Teams.Blue, new Vector3(200, 0, 24), isBot: true);
+            var players = new List<Player> { human, carrierBot, bot1, bot2, bot3, thief };
 
-        Assert.Equal(CtfBotRole.Carrier, brains[0].CtfRole);
-        int hunters = 0;
-        for (int i = 1; i < brains.Length; i++)
-            if (brains[i].CtfRole == CtfBotRole.Interceptor) hunters++;
+            ctf.FlagTouch(blue.Entity!, carrierBot);
+            ctf.FlagTouch(red.Entity!, thief);
 
-        // High tactics guarantees at least 1 bot hunter (and 2 with 3+ non-carrier bots: pursuer + cutoff).
-        Assert.True(hunters >= 2, $"Expected >=2 hunters on High tactics with 3 non-carrier bots, got {hunters}");
+            var brains = new[]
+            {
+                new BotBrain(carrierBot, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
+                new BotBrain(bot1, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
+                new BotBrain(bot2, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
+                new BotBrain(bot3, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players },
+            };
+            foreach (var b in brains)
+                BotObjectiveRoles.RoleCtf(b, new GoalRater());
+
+            Assert.Equal(CtfBotRole.Carrier, brains[0].CtfRole);
+            int hunters = 0;
+            for (int i = 1; i < brains.Length; i++)
+                if (brains[i].CtfRole == CtfBotRole.Interceptor) hunters++;
+
+            // High tactics guarantees at least 1 bot hunter (and 2 with 3+ non-carrier bots: pursuer + cutoff).
+            Assert.True(hunters >= 2, $"Expected >=2 hunters on High tactics with 3 non-carrier bots, got {hunters}");
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void CtfCarrierTakesOccludedCoverWhenHomeFlagTakenAndRushesHomeWhenReturned()
     {
+        var previous = Api.Services;
         var cw = BuildArenaWithCoverWall();
         SetupWorld(cw);
         var ctf = new Ctf();
         var red = ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 24));
         var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 24));
         ctf.Activate();
+        try
+        {
+            // Carrier is already near Red home base while Red's flag is held by a Blue thief.
+            var carrier = MakePlayer(Teams.Red, new Vector3(700, 0, 24), isBot: true);
+            var thief = MakePlayer(Teams.Blue, new Vector3(-400, 0, 24), isBot: true);
+            var players = new List<Player> { carrier, thief };
 
-        // Carrier is already near Red home base while Red's flag is held by a Blue thief.
-        var carrier = MakePlayer(Teams.Red, new Vector3(700, 0, 24), isBot: true);
-        var thief = MakePlayer(Teams.Blue, new Vector3(-400, 0, 24), isBot: true);
-        var players = new List<Player> { carrier, thief };
+            ctf.FlagTouch(blue.Entity!, carrier);
+            ctf.FlagTouch(red.Entity!, thief);
 
-        ctf.FlagTouch(blue.Entity!, carrier);
-        ctf.FlagTouch(red.Entity!, thief);
+            // Low tactics: carrier sits exposed right on the empty home pedestal.
+            Cvars.Set(BotDifficultyProfile.TacticsCvar, "1");
+            var lowBrain = new BotBrain(carrier, skill: 1f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
+            var lowRater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(lowBrain, lowRater);
+            Assert.True(lowRater.HasGoal);
+            Assert.Equal(red.HomeOrigin, lowRater.Best.Position);
 
-        // Low tactics: carrier sits exposed right on the empty home pedestal.
-        Cvars.Set(BotDifficultyProfile.TacticsCvar, "1");
-        var lowBrain = new BotBrain(carrier, skill: 1f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
-        var lowRater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(lowBrain, lowRater);
-        Assert.True(lowRater.HasGoal);
-        Assert.Equal(red.HomeOrigin, lowRater.Best.Position);
+            // High tactics: carrier shelters away from the exposed pedestal behind the cover wall (blocked LOS from enemy approach).
+            Cvars.Set(BotDifficultyProfile.TacticsCvar, "3");
+            var highBrain = new BotBrain(carrier, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
+            var highRater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(highBrain, highRater);
+            Assert.True(highRater.HasGoal);
+            Assert.True(highBrain.CtfCarrierSheltering);
+            float distFromPedestal = Vector3.Distance(highRater.Best.Position, red.HomeOrigin);
+            Assert.InRange(distFromPedestal, 175f, 650f);
 
-        // High tactics: carrier shelters away from the exposed pedestal behind the cover wall (blocked LOS from enemy approach).
-        Cvars.Set(BotDifficultyProfile.TacticsCvar, "3");
-        var highBrain = new BotBrain(carrier, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => players };
-        var highRater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(highBrain, highRater);
-        Assert.True(highRater.HasGoal);
-        Assert.True(highBrain.CtfCarrierSheltering);
-        float distFromPedestal = Vector3.Distance(highRater.Best.Position, red.HomeOrigin);
-        Assert.InRange(distFromPedestal, 175f, 650f);
+            // Verify the chosen cover spot actually blocks line-of-sight from the enemy approach!
+            Vector3 approachEye = new Vector3(400, 0, 46);
+            var coverTr = Api.Trace.Trace(approachEye, Vector3.Zero, Vector3.Zero,
+                highRater.Best.Position + new Vector3(0, 0, 22), MoveFilter.NoMonsters, carrier);
+            Assert.True(coverTr.Fraction < 0.99f, $"Carrier shelter at {highRater.Best.Position} should be occluded behind cover wall");
 
-        // Verify the chosen cover spot actually blocks line-of-sight from the enemy approach!
-        Vector3 approachEye = new Vector3(400, 0, 46);
-        var coverTr = Api.Trace.Trace(approachEye, Vector3.Zero, Vector3.Zero,
-            highRater.Best.Position + new Vector3(0, 0, 22), MoveFilter.NoMonsters, carrier);
-        Assert.True(coverTr.Fraction < 0.99f, $"Carrier shelter at {highRater.Best.Position} should be occluded behind cover wall");
+            // Dynamic evade: if an enemy closes directly on the shelter spot, High tactics immediately picks a different cover spot.
+            Vector3 firstShelter = highRater.Best.Position;
+            thief.Origin = firstShelter + new Vector3(-120, 0, 0);
+            var evadeRater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(highBrain, evadeRater);
+            Assert.True(evadeRater.HasGoal);
+            Assert.True(Vector3.Distance(evadeRater.Best.Position, firstShelter) > 150f,
+                $"High carrier should relocate when enemy threatens shelter (first={firstShelter}, next={evadeRater.Best.Position})");
 
-        // Dynamic evade: if an enemy closes directly on the shelter spot, High tactics immediately picks a different cover spot.
-        Vector3 firstShelter = highRater.Best.Position;
-        thief.Origin = firstShelter + new Vector3(-120, 0, 0);
-        var evadeRater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(highBrain, evadeRater);
-        Assert.True(evadeRater.HasGoal);
-        Assert.True(Vector3.Distance(evadeRater.Best.Position, firstShelter) > 150f,
-            $"High carrier should relocate when enemy threatens shelter (first={firstShelter}, next={evadeRater.Best.Position})");
-
-        // The instant our home flag returns to base, carrier immediately rushes home.HomeOrigin to capture!
-        ctf.DropFlag(thief);
-        ctf.FlagTouch(red.Entity!, carrier); // carrier touches own dropped flag to return it
-        Assert.Equal(FlagStatus.AtBase, red.Status);
-        var capRater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(highBrain, capRater);
-        Assert.False(highBrain.CtfCarrierSheltering);
-        Assert.Equal(red.HomeOrigin, capRater.Best.Position);
+            // The instant our home flag returns to base, carrier immediately rushes home.HomeOrigin to capture!
+            ctf.DropFlag(thief);
+            ctf.FlagTouch(red.Entity!, carrier); // carrier touches own dropped flag to return it
+            Assert.Equal(FlagStatus.AtBase, red.Status);
+            var capRater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(highBrain, capRater);
+            Assert.False(highBrain.CtfCarrierSheltering);
+            Assert.Equal(red.HomeOrigin, capRater.Best.Position);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
@@ -394,6 +418,7 @@ public sealed class BotDifficulty3AxisTests
     [Fact]
     public void AuditF10F11_CarrierShelterRequiresGroundAndMediumDuelIgnoresUnobservedFarMajor()
     {
+        var previous = Api.Services;
         // F10: Floor ends at X=1100; Red home is at X=1000 -> shelter must NEVER land on unsupported void past X=1100.
         var cw = new CollisionWorld();
         cw.AddBrush(Brush.FromBox(new Vector3(-1200, -800, -64), new Vector3(1100, 800, 0), SuperContents.Solid));
@@ -404,36 +429,44 @@ public sealed class BotDifficulty3AxisTests
         var red = ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 24));
         var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 24));
         ctf.Activate();
-        var carrier = MakePlayer(Teams.Red, new Vector3(800, 0, 24), isBot: true);
-        var thief = MakePlayer(Teams.Blue, new Vector3(-200, 0, 24), isBot: true);
-        ctf.FlagTouch(blue.Entity!, carrier);
-        ctf.FlagTouch(red.Entity!, thief);
-        var brain = new BotBrain(carrier, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => new List<Player> { carrier, thief } };
-        var rater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(brain, rater);
-        Assert.True(rater.HasGoal);
-        var down = Api.Trace.Trace(rater.Best.Position + new Vector3(0, 0, 16), Vector3.Zero, Vector3.Zero,
-            rater.Best.Position - new Vector3(0, 0, 128), MoveFilter.NoMonsters, carrier);
-        Assert.True(down.Fraction < 1f && down.PlaneNormal.Z >= 0.7f,
-            $"Shelter spot {rater.Best.Position} must have solid supporting floor beneath it");
+        try
+        {
+            var carrier = MakePlayer(Teams.Red, new Vector3(800, 0, 24), isBot: true);
+            var thief = MakePlayer(Teams.Blue, new Vector3(-200, 0, 24), isBot: true);
+            ctf.FlagTouch(blue.Entity!, carrier);
+            ctf.FlagTouch(red.Entity!, thief);
+            var brain = new BotBrain(carrier, skill: 9f) { GameType = ctf, GameTypeNetName = "ctf", PlayerProvider = () => new List<Player> { carrier, thief } };
+            var rater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(brain, rater);
+            Assert.True(rater.HasGoal);
+            var down = Api.Trace.Trace(rater.Best.Position + new Vector3(0, 0, 16), Vector3.Zero, Vector3.Zero,
+                rater.Best.Position - new Vector3(0, 0, 128), MoveFilter.NoMonsters, carrier);
+            Assert.True(down.Fraction < 1f && down.PlaneNormal.Z >= 0.7f,
+                $"Shelter spot {rater.Best.Position} must have solid supporting floor beneath it");
 
-        // F11: Medium Duel tactics must NOT read authoritative ScheduledRespawnTime for an unobserved 1200-unit Mega.
-        Cvars.Set(BotDifficultyProfile.TacticsCvar, "2");
-        var duel = new Duel();
-        var duelBot = MakePlayer(Teams.None, Vector3.Zero, isBot: true);
-        Entity farMega = es.EntityTable.Spawn();
-        farMega.ClassName = "item_health_mega";
-        farMega.Flags = EntFlags.Item;
-        farMega.Solid = Solid.Not;
-        farMega.RespawnTime = 30f;
-        farMega.ScheduledRespawnTime = 2.0f;
-        farMega.Origin = new Vector3(1200, 0, 24);
-        farMega.SetResourceExplicit(ResourceType.Health, 100f);
+            // F11: Medium Duel tactics must NOT read authoritative ScheduledRespawnTime for an unobserved 1200-unit Mega.
+            Cvars.Set(BotDifficultyProfile.TacticsCvar, "2");
+            var duel = new Duel();
+            var duelBot = MakePlayer(Teams.None, Vector3.Zero, isBot: true);
+            Entity farMega = es.EntityTable.Spawn();
+            farMega.ClassName = "item_health_mega";
+            farMega.Flags = EntFlags.Item;
+            farMega.Solid = Solid.Not;
+            farMega.RespawnTime = 30f;
+            farMega.ScheduledRespawnTime = 2.0f;
+            farMega.Origin = new Vector3(1200, 0, 24);
+            farMega.SetResourceExplicit(ResourceType.Health, 100f);
 
-        var medBrain = new BotBrain(duelBot, skill: 5f) { GameType = duel, GameTypeNetName = "duel", PlayerProvider = () => new List<Player> { duelBot } };
-        var medRater = new GoalRater();
-        medRater.Start();
-        BotRoles.GoalrateItems(medBrain, medRater, duelBot.Origin, 10000f);
-        Assert.False(medRater.HasGoal, "Medium tactics must not time an unobserved major item 1200 units away");
+            var medBrain = new BotBrain(duelBot, skill: 5f) { GameType = duel, GameTypeNetName = "duel", PlayerProvider = () => new List<Player> { duelBot } };
+            var medRater = new GoalRater();
+            medRater.Start();
+            BotRoles.GoalrateItems(medBrain, medRater, duelBot.Origin, 10000f);
+            Assert.False(medRater.HasGoal, "Medium tactics must not time an unobserved major item 1200 units away");
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 }

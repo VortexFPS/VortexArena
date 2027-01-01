@@ -50,133 +50,196 @@ public class BotCtfObjectiveTests
     [Fact]
     public void SoloBot_ResetRole_PicksOffense_AndPushesEnemyBase()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, _, blue) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
-        var brain = NewBrain(ctf, bot);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
+            var brain = NewBrain(ctf, bot);
+            var rater = new GoalRater();
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        // QC reset_role: no teammates → offense; the offense rating routes at the enemy base.
-        Assert.Equal(CtfBotRole.Offense, brain.CtfRole);
-        Assert.True(rater.HasGoal);
-        Assert.Equal(blue.HomeOrigin, rater.Best.Position);
+            // QC reset_role: no teammates → offense; the offense rating routes at the enemy base.
+            Assert.Equal(CtfBotRole.Offense, brain.CtfRole);
+            Assert.True(rater.HasGoal);
+            Assert.Equal(blue.HomeOrigin, rater.Best.Position);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void OneTeammate_InitialReset_PicksDefense()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, _, _) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
-        var mate = NewPlayer(Teams.Red, new Vector3(800, 0, 0));
-        var brain = NewBrain(ctf, bot, mate);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
+            var mate = NewPlayer(Teams.Red, new Vector3(800, 0, 0));
+            var brain = NewBrain(ctf, bot, mate);
+            var rater = new GoalRater();
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        // QC reset_role "bots spawn all at once" defaults: exactly one teammate → defense.
-        Assert.Equal(CtfBotRole.Defense, brain.CtfRole);
+            // QC reset_role "bots spawn all at once" defaults: exactly one teammate → defense.
+            Assert.Equal(CtfBotRole.Defense, brain.CtfRole);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void CarryingEnemyFlag_BecomesCarrier_AndRoutesHome()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, red, blue) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
-        var brain = NewBrain(ctf, bot);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
+            var brain = NewBrain(ctf, bot);
+            var rater = new GoalRater();
 
-        ctf.FlagTouch(blue.Entity!, bot); // steal the blue flag
-        Assert.Same(blue, ctf.CarriedBy(bot));
+            ctf.FlagTouch(blue.Entity!, bot); // steal the blue flag
+            Assert.Same(blue, ctf.CarriedBy(bot));
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        Assert.Equal(CtfBotRole.Carrier, brain.CtfRole);
-        Assert.True(rater.HasGoal);
-        Assert.Equal(red.HomeOrigin, rater.Best.Position); // run it home to capture
+            Assert.Equal(CtfBotRole.Carrier, brain.CtfRole);
+            Assert.True(rater.HasGoal);
+            Assert.Equal(red.HomeOrigin, rater.Best.Position); // run it home to capture
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void OwnFlagStolen_BecomesRetriever_AndChasesTheThief()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, red, _) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
-        var thief = NewPlayer(Teams.Blue, new Vector3(700, 0, 0));
-        var brain = NewBrain(ctf, bot, thief);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
+            var thief = NewPlayer(Teams.Blue, new Vector3(700, 0, 0));
+            var brain = NewBrain(ctf, bot, thief);
+            var rater = new GoalRater();
 
-        ctf.FlagTouch(red.Entity!, thief); // blue steals our flag
-        Assert.Same(red, ctf.CarriedBy(thief));
+            ctf.FlagTouch(red.Entity!, thief); // blue steals our flag
+            Assert.Same(red, ctf.CarriedBy(thief));
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        // QC reset_role: our flag away → retriever; the retriever rating routes at the carrier.
-        Assert.Equal(CtfBotRole.Retriever, brain.CtfRole);
-        Assert.True(rater.HasGoal);
-        Assert.Equal(thief.Origin, rater.Best.Position);
-        Assert.Same(thief, rater.Best.Target);
+            // QC reset_role: our flag away → retriever; the retriever rating routes at the carrier.
+            Assert.Equal(CtfBotRole.Retriever, brain.CtfRole);
+            Assert.True(rater.HasGoal);
+            Assert.Equal(thief.Origin, rater.Best.Position);
+            Assert.Same(thief, rater.Best.Target);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void EnemyFlagTakenByTeammate_ResetPicksMiddle()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, _, blue) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
-        var mate = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
-        var brain = NewBrain(ctf, bot, mate);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
+            var mate = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
+            var brain = NewBrain(ctf, bot, mate);
+            var rater = new GoalRater();
 
-        ctf.FlagTouch(blue.Entity!, mate); // teammate steals the enemy flag
-        Assert.Same(blue, ctf.CarriedBy(mate));
+            ctf.FlagTouch(blue.Entity!, mate); // teammate steals the enemy flag
+            Assert.Same(blue, ctf.CarriedBy(mate));
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        // QC reset_role: enemy flag taken (and ours home) → go middle to intercept pursuers.
-        Assert.Equal(CtfBotRole.Middle, brain.CtfRole);
+            // QC reset_role: enemy flag taken (and ours home) → go middle to intercept pursuers.
+            Assert.Equal(CtfBotRole.Middle, brain.CtfRole);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void Offense_SwitchesToEscort_WhenCarrierIsClearOfOurBase()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, _, blue) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(0, 500, 0));
-        var mate = NewPlayer(Teams.Red, new Vector3(-200, 0, 0)); // carrier, >700 from our base at (1000,0,0)
-        var brain = NewBrain(ctf, bot, mate);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(0, 500, 0));
+            var mate = NewPlayer(Teams.Red, new Vector3(-200, 0, 0)); // carrier, >700 from our base at (1000,0,0)
+            var brain = NewBrain(ctf, bot, mate);
+            var rater = new GoalRater();
 
-        ctf.FlagTouch(blue.Entity!, mate);
-        brain.CtfRole = CtfBotRole.Offense; // already committed to offense
+            ctf.FlagTouch(blue.Entity!, mate);
+            brain.CtfRole = CtfBotRole.Offense; // already committed to offense
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        // QC havocbot_role_ctf_offense: enemy flag taken and far from our base → escort the carrier.
-        Assert.Equal(CtfBotRole.Escort, brain.CtfRole);
-        Assert.Same(bot, brain.Bot); // sanity
-        Assert.NotEqual(0f, brain.CtfRoleTimeout); // escort stamped its timeout
+            // QC havocbot_role_ctf_offense: enemy flag taken and far from our base → escort the carrier.
+            Assert.Equal(CtfBotRole.Escort, brain.CtfRole);
+            Assert.Same(bot, brain.Bot); // sanity
+            Assert.NotEqual(0f, brain.CtfRoleTimeout); // escort stamped its timeout
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void Retriever_RevertsViaReset_WhenFlagIsHome()
     {
+        var previous = Api.Services;
         Facade();
         var (ctf, _, _) = NewCtf();
-        var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
-        var brain = NewBrain(ctf, bot);
-        var rater = new GoalRater();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(900, 0, 0));
+            var brain = NewBrain(ctf, bot);
+            var rater = new GoalRater();
 
-        brain.CtfRole = CtfBotRole.Retriever;
-        brain.CtfRoleTimeout = 999f;
+            brain.CtfRole = CtfBotRole.Retriever;
+            brain.CtfRoleTimeout = 999f;
 
-        BotObjectiveRoles.RoleCtf(brain, rater);
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        // Our flag is at base → the temporary retriever stint ends; solo bot re-balances to offense.
-        Assert.Equal(CtfBotRole.Offense, brain.CtfRole);
+            // Our flag is at base → the temporary retriever stint ends; solo bot re-balances to offense.
+            Assert.Equal(CtfBotRole.Offense, brain.CtfRole);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]

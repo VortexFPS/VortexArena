@@ -528,25 +528,8 @@ public sealed partial class ClientNet : IDisposable
     public bool ImmediateButtons { get; set; } = true;
     private int _lastSentButtons; // last transmitted button bits (for the ImmediateButtons change-detect)
 
-    /// <summary>
-    /// Input commands pushed since the last datagram actually went out. The redundant tail is sized to cover ALL
-    /// of them — see <see cref="SendInput"/>'s "no command is ever stranded" note.
-    /// </summary>
-    private int _pushedSinceSend;
-
-    /// <summary>
-    /// Ceiling on commands per input datagram, so the redundant tail cannot exceed the MTU: one serialized
-    /// <see cref="InputCommand"/> is ~29 bytes, so 40 ≈ 1.2 KB of payload. When the frame rate would push past
-    /// this between two rate-gated sends, <see cref="SendInput"/> transmits early rather than dropping the
-    /// excess — the packet rate rises a little above ~2900 fps (at the default <c>cl_netfps</c> 72), which is a
-    /// far better trade than silently deleting simulated time. Also stays well inside
-    /// <see cref="PredictionBuffer.Capacity"/> (128), so every command in the tail is still resident.
-    /// </summary>
-    private const int MaxCommandsPerDatagram = 40;
-
-    /// <summary>Extra commands beyond the strictly-needed ones, so a single lost datagram doesn't strand an
-    /// input (the original redundancy's whole purpose).</summary>
-    private const int DropMargin = 3;
+    /// <summary>How many commands each input datagram repeats, so that lost datagrams lose no input.</summary>
+    private InputTail _inputTail;
 
     /// <summary>(Fix B) Set by the host each frame when the last render frame was a HITCH (dt &gt; threshold) — i.e. the
     /// shared listen-server thread stalled (GC / heavy map streaming). Arms the post-hitch stall hold in
@@ -825,7 +808,7 @@ public sealed partial class ClientNet : IDisposable
         cmd.ViewTime = cmd.FireHeld ? PlayerRenderTime : 0f;
         uint seq = _inputBuffer.Push(cmd);
         DbgPush++; // net_input_trace diagnostic
-        _pushedSinceSend++;
+        _inputTail.Add();
 
         // Re-predict from the last authoritative state with the freshly-extended input history so the local
         // view reflects this tick immediately (client-side prediction). We reconcile against the last server
@@ -854,8 +837,8 @@ public sealed partial class ClientNet : IDisposable
         // cl_netfps. Button changes are infrequent (you don't toggle fire 144×/s), so this doesn't flood the link —
         // it just removes the up-to-one-interval (~13.9 ms) wait a fire would otherwise sit through.
         bool important = cmd.Impulse != 0 || (ImmediateButtons && cmd.Buttons != _lastSentButtons);
-        // Never let more commands pile up than one datagram can carry: transmit early instead of stranding them.
-        bool tailFull = _pushedSinceSend >= MaxCommandsPerDatagram - DropMargin;
+        // Never let more commands pile up than the datagrams can carry and repeat: transmit early instead.
+        bool tailFull = _inputTail.Full;
         if (important || tailFull || InputSendInterval <= 0f || now < _lastInputSend || now - _lastInputSend >= InputSendInterval)
         {
             // NO COMMAND IS EVER STRANDED. The tail must span every command pushed since the last datagram, not
@@ -869,7 +852,8 @@ public sealed partial class ClientNet : IDisposable
             // `cl.cmd.time - cl.movecmd[1].time` (cl_input.c:1840) and the queue only shifts once a move is
             // actually sent, so a suppressed frame's time rolls into the next delivered move. We keep per-frame
             // commands (Path A predicts every frame), so the equivalent guarantee is to carry them all.
-            int redundancy = Math.Min(MaxCommandsPerDatagram, _pushedSinceSend + DropMargin);
+            // A lost datagram must not strand any either, so the tail repeats the two datagrams before this one.
+            int redundancy = _inputTail.Take();
             _writer.Reset();
             _writer.WriteByte((byte)NetControl.InputFrame);
             _writer.WriteUShort(_snapHistory.LastDecodedSeq);
@@ -891,7 +875,6 @@ public sealed partial class ClientNet : IDisposable
             _transport.Flush();
             _lastInputSend = now;
             _lastSentButtons = cmd.Buttons; // for the cl_netimmediatebuttons change-detect above
-            _pushedSinceSend = 0;
         }
         return seq;
     }
@@ -1310,12 +1293,13 @@ public sealed partial class ClientNet : IDisposable
 
     // ---- waypoint sprites (S2C NetControl.Waypoints; QC the networked ENT_CLIENT_WAYPOINT entities) ----
 
-    private readonly List<VortexArena.Common.Gameplay.Waypoints.WaypointNet> _waypoints = new();
+    private readonly WaypointInterpolator _waypoints = new();
 
     /// <summary>The live waypoint sprites for this client (gametype objectives + player pings), already
     /// team/rule-filtered by the server. Drives the 3D in-world sprite layer + the radar icons. Replaced
-    /// wholesale each <see cref="NetControl.Waypoints"/> message; empty in waypoint-less modes (plain DM).</summary>
-    public IReadOnlyList<VortexArena.Common.Gameplay.Waypoints.WaypointNet> Waypoints => _waypoints;
+    /// wholesale each <see cref="NetControl.Waypoints"/> message; empty in waypoint-less modes (plain DM).
+    /// Positions are those at <see cref="PlayerRenderTime"/>, so a marker stays on the player or flag it marks.</summary>
+    public IReadOnlyList<VortexArena.Common.Gameplay.Waypoints.WaypointNet> Waypoints => _waypoints.Sample(PlayerRenderTime);
 
     private sealed class RadarPingHistory
     {
@@ -1433,8 +1417,7 @@ public sealed partial class ClientNet : IDisposable
         (_radarPings, _nextRadarPings) = (_nextRadarPings, _radarPings);
         _nextRadarPings.Clear();
         _waypointSequence = snapshotSequence;
-        _waypoints.Clear();
-        _waypoints.AddRange(tmp);
+        _waypoints.Note(tmp, packetTime, LatestServerTime);
     }
 
     // ---- items-time (S2C NetControl.ItemsTime; QC the CSQC itemstime net-temp message) ----

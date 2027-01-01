@@ -429,9 +429,7 @@ public partial class DamageTextLayer : Control
         }
     }
 
-    private float Now()
-    {
-        if (Api.Services is not null) return Api.Clock.Time;
-        return (float)VisualClock.Seconds; // [T65] the capture clock under video capture
-    }
+    // Not Api.Clock: only a server's simulation moves that one. On a client of another server it stands still, so a
+    // number would never fade and every later hit on the same player would be added to it.
+    private static float Now() => ClientRenderTime.Clock;
 }

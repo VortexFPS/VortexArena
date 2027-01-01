@@ -175,6 +175,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
     private static MoveFilter PlayerClipFilter(bool softCollision)
         => softCollision ? MoveFilter.NoPlayers : MoveFilter.Normal;
 
+    /// <summary>DP <c>SV_PushEntity</c>: MOVETYPE_FLY_WORLDONLY (a clipped spectator) sweeps against the world alone,
+    /// so players and doors, which the client draws at another moment than the server, cannot split prediction.</summary>
+    private static MoveFilter PushFilter(Entity player, bool softCollision)
+        => player.MoveType == MoveType.FlyWorldOnly ? MoveFilter.WorldOnly : PlayerClipFilter(softCollision);
+
     public void Move(Entity player, IMovementInput input) => Move(player, input, null);
 
     internal void Move(Entity player, IMovementInput input, WarpzoneManager? zones)
@@ -404,6 +409,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
         {
             SpectatorControl(spectator, input);
             maxspeedMod = spectator.SpectatorSpeed;
+        }
+        else if (input.Predicted && player is not Player && player.SpectatorSpeed > 0f)
+        {
+            // The client predicts on a plain entity, which cannot say it is an observer. The server tells it the speed.
+            maxspeedMod = player.SpectatorSpeed;
         }
 
         // QC fly branch scales BOTH the top speed AND the accel rate by maxspeed_mod (physics.qc:116-117:
@@ -1576,7 +1586,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// <summary>True when the player's hull is embedded in solid at <paramref name="pos"/> (a zero-extent box
     /// trace there reports startsolid). Uses MOVE_NOMONSTERS so only the world / brush models count.</summary>
     private static bool IsStuckAt(Entity player, Vector3 pos)
-        => Api.Trace.TestBoxStartSolid(pos, player.Mins, player.Maxs, MoveFilter.NoMonsters, player);
+        => Api.Trace.TestBoxStartSolid(pos, player.Mins, player.Maxs,
+            player.MoveType == MoveType.FlyWorldOnly ? MoveFilter.WorldOnly : MoveFilter.NoMonsters, player);
 
     // ===============================================================================================
     //  WalkMove / FlyMove — SV_WalkMove + SV_FlyMove slide-and-step (movetypes.qc / walk.qc)
@@ -2013,7 +2024,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     {
         Vector3 start = player.Origin;
         Vector3 end = start + push;
-        trace = Api.Trace.Trace(start, player.Mins, player.Maxs, end, PlayerClipFilter(softCollision), player);
+        trace = Api.Trace.Trace(start, player.Mins, player.Maxs, end, PushFilter(player, softCollision), player);
 
         if (trace.StartSolid)
         {

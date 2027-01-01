@@ -14,7 +14,7 @@ namespace VortexArena.Net;
 ///         sub-0.5 ms commands (e.g. 0.33 ms @ 300 FPS) that it predicted with 0.33 ms while the server integrated
 ///         0.5 ms — causing a 50–150% speed mismatch and visible reconciliation jolts every server tick.</item>
 ///   <item>Accumulating sub-threshold slices caps commands per 1/72 s sim tick at ~28 regardless of display FPS or
-///         <c>slowmo</c>, so <see cref="PredictionBuffer.Capacity"/> (128) and the datagram tail cap (40) can never
+///         <c>slowmo</c>, so <see cref="PredictionBuffer.Capacity"/> and <see cref="InputTail.MaxCommands"/> can never
 ///         overflow even at 1000+ FPS or extreme slow-motion (<c>slowmo 0.0001</c> timeout pause).</item>
 ///   <item>Any leftover <see cref="Remainder"/> (&lt; 0.5 ms sim time) feeds sub-step view extrapolation so the
 ///         rendered camera and 3P local body still advance smoothly on every render frame.</item>

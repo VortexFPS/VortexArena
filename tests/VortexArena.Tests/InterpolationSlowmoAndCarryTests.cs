@@ -513,7 +513,7 @@ public sealed class InterpolationSlowmoAndCarryTests
 
         float expectedSimTime = frames * rawDt * slowmo;
         Assert.InRange(totalEmittedSimTime + pacer.Remainder, expectedSimTime - 1e-4f, expectedSimTime + 1e-4f);
-        // Must always stay well below MaxCommandsPerDatagram (40) and PredictionBuffer.Capacity (128).
+        // Must always stay well below InputTail.MaxCommands (40) and PredictionBuffer.Capacity (512).
         Assert.True(maxCmdsPerTick <= 30, $"slowmo={slowmo} @ {fps}fps emitted {maxCmdsPerTick} cmds/tick (risk of buffer overflow)");
     }
 

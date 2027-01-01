@@ -756,6 +756,9 @@ public sealed partial class NetGame : Node3D
     private static readonly NVec3 HullMins = new(-16f, -16f, -24f);
     private static readonly NVec3 HullMaxs = new(16f, 16f, 45f);
 
+    // What blocks the predicted player: the mask a SOLID_SLIDEBOX player has on the server.
+    private const int CarrierHitMask = SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip;
+
     // Observer hull — QC PL_CROUCH_MIN/MAX, the size PutObserverInServer gives a free-flying spectator. Must
     // match the server's ApplyObserverHull or prediction and authority integrate different collisions.
     private static readonly NVec3 ObserverHullMins = new(-16f, -16f, -24f);
@@ -3185,7 +3188,7 @@ public sealed partial class NetGame : Node3D
         // the default mask let the rocket/orb block (and detonate on) the firer anyway. Match the server player's
         // mask via the DP dphitcontentsmask override so prediction and authority stay in lockstep. (See
         // Projectiles.MakeTrigger / TraceService.GenericHitMask.)
-        e.DpHitContentsMask = SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip;
+        e.DpHitContentsMask = CarrierHitMask;
         e.Flags |= EntFlags.Client | EntFlags.JumpReleased;
         e.Mins = HullMins;
         e.Maxs = HullMaxs;
@@ -4151,10 +4154,14 @@ public sealed partial class NetGame : Node3D
             : (NVec3?)_viewAngles;
 
         // [T51] Floating damage-number layer (QC cl_damagetext). Full-rect overlay; fed each frame in _Process
-        // from the server-side DamagetextMutator's drained events, projected via the first-person _camera.
+        // from the server-side DamagetextMutator's drained events, projected via the first-person _camera. It has a
+        // layer of its own: the HUD's layer moves with damage shake and hud_dynamic_follow, which would pull the
+        // numbers off the players they belong to.
+        var damageTextLayer = new CanvasLayer { Name = "DamageTextLayer", Layer = 3 };
+        AddChild(damageTextLayer);
         _damageText = new VortexArena.Game.Client.DamageTextLayer { Name = "DamageText" };
         _damageText.SetAnchorsPreset(Control.LayoutPreset.FullRect);
-        _fullHud.AddChild(_damageText);
+        damageTextLayer.AddChild(_damageText);
 
         // Hit/typehit/kill feedback sounds (QC HitSound): non-positional, SFX bus. misc/hit is the pitched
         // damage-confirm beep (cl_hitsound modes 0-3); misc/typehit the team/chat-hit dink; misc/kill the
@@ -7128,23 +7135,29 @@ public sealed partial class NetGame : Node3D
 
                 // Match the server's observer state so the predicted leg runs the SAME branch as authority:
                 // the fly branch is selected by movetype, and the hull/eye must agree or the two integrate
-                // different collisions. QC PutObserverInServer: crouch hull, MOVETYPE_NOCLIP for free-fly.
+                // different collisions. QC PutObserverInServer: crouch hull; cl_clippedspectating (default 1)
+                // decides whether walls stop the observer.
                 if (IsLocalObserving)
                 {
-                    _carrier.MoveType = MoveType.Noclip;
+                    _carrier.MoveType = ClientManager.ObserverMoveType(
+                        (_sharedCvars?.GetFloat("cl_clippedspectating") ?? 0f) != 0f, IsEditorGametype);
+                    _carrier.DpHitContentsMask = 0; // the server's observer is SOLID_NOT: player clips don't stop it
                     _carrier.Mins = ObserverHullMins;
                     _carrier.Maxs = ObserverHullMaxs;
                 }
-                else if (_carrier.MoveType == MoveType.Noclip)
+                else if (_carrier.MoveType is MoveType.Noclip or MoveType.FlyWorldOnly)
                 {
                     _carrier.MoveType = MoveType.Walk;
+                    _carrier.DpHitContentsMask = CarrierHitMask;
                     _carrier.Mins = HullMins;
                     _carrier.Maxs = HullMaxs;
                 }
 
                 // Mirror the server-resolved per-player speed multiplier (Speed powerup / speed·disability buffs /
                 // entrap nade) and per-player gravity multiplier (trigger_gravity) onto the prediction carrier.
-                _carrier.SpeedMultiplierPredicted = _client.LocalSpeedMultiplier;
+                // For an observer the same field is its flight speed (ServerNet.WriteOwnerState).
+                _carrier.SpeedMultiplierPredicted = IsLocalObserving ? 0f : _client.LocalSpeedMultiplier;
+                _carrier.SpectatorSpeed = IsLocalObserving ? _client.LocalSpeedMultiplier : 0f;
                 _carrier.Gravity = _client.LocalGravity;
                 _carrier.ConveyorMoveDir = _client.LocalConveyorMoveDir;
 

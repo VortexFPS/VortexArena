@@ -446,9 +446,13 @@ public sealed class ClientManager
     {
         if (!p.IsObserver || p.Spectatee is not null || p.MoveType is not (MoveType.Noclip or MoveType.FlyWorldOnly or MoveType.None))
             return;
-        bool clip = EditorFreeFlyNoclip != true && ClippedSpectatingProvider?.Invoke(p) == true;
-        p.MoveType = clip ? MoveType.FlyWorldOnly : MoveType.Noclip;
+        p.MoveType = ObserverMoveType(ClippedSpectatingProvider?.Invoke(p) == true, EditorFreeFlyNoclip == true);
     }
+
+    /// <summary>How a free-flying observer moves. The client's prediction asks here too: with its own answer it
+    /// flew through walls that stop the observer on the server, and was pulled back on every snapshot.</summary>
+    public static MoveType ObserverMoveType(bool clippedSpectating, bool editor)
+        => clippedSpectating && !editor ? MoveType.FlyWorldOnly : MoveType.Noclip;
 
     /// <summary>QC <c>MIN_SPEC_TIME</c> (server/client.qh:403): the minimum observer dwell before a join is allowed.</summary>
     public const float MinSpecTime = 1f;

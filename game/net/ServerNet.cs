@@ -980,6 +980,7 @@ public sealed partial class ServerNet : IDisposable
         // toggles in-session; clamp negatives to 0 (paused). The client scales its input cadence by the SAME
         // (replicated) value so prediction stays in lockstep — the time-mapping that makes movement fps-independent.
         _world.Simulation.TimeScale = ResolveSlowmo(_world.Services.Cvars);
+        _movementClock += Math.Max(0f, realDelta) * (double)_world.Simulation.TimeScale;
 
         // DP overload semantics (frametime parity audit 2026-07-11), read live for in-session A/B:
         //   sv_overload_timedrop 1 (default) — cap the owed-tick backlog at DP's 0.1 s and SHED the excess
@@ -3463,6 +3464,12 @@ public sealed partial class ServerNet : IDisposable
     private const float PerFrameTickBudget = 0.25f;
 
     /// <summary>
+    /// The time the clients have had to make commands in: real time scaled by <c>slowmo</c>. Unlike the world's
+    /// time it also counts what an overloaded server dropped, so those clients stay within <see cref="PeerState.MoveBudget"/>.
+    /// </summary>
+    private double _movementClock;
+
+    /// <summary>
     /// Per-frame (variable-dt) input drain — DP's process-queued-client-moves. Dequeues ALL pending commands for
     /// this tick (up to <see cref="PerFrameTickBudget"/> simulated seconds), building <see cref="PeerState.TickBatch"/>
     /// (one movement input per command, integrated with its own clamped dt by OnClientMove) AND the MERGED
@@ -3473,7 +3480,7 @@ public sealed partial class ServerNet : IDisposable
     private IMovementInput ProvideInputPerFrame(PeerState st, Player p, float now)
     {
         st.TickBatch.Clear();
-        st.MoveBudget.Refill(now);
+        st.MoveBudget.Refill(_movementClock);
         InputButtons mergedButtons = InputButtons.None;
         InputCommand last = default;
         bool any = false;
@@ -5414,7 +5421,9 @@ public sealed partial class ServerNet : IDisposable
         // those status effects, so it can't recompute this; replicate it (owner-only) so the predicted leg
         // (PlayerPhysics: input.Predicted → adopt SpeedMultiplierPredicted) scales identically to authority. Sent
         // unconditionally for lockstep (steady state 1.0); cheap.
-        w.WriteFloat(p.SpeedMultiplier);
+        // A free-flying observer flies at its own speed (sv_spectator_speed_multiplier and the wheel) and has no
+        // powerups, so the field carries that speed instead.
+        w.WriteFloat(p is { IsObserver: true, SpectatorSpeed: > 0f } ? p.SpectatorSpeed : p.SpeedMultiplier);
 
         // [T57 accuracy] — the owner's own per-weapon accuracy bytes (QC ENT_CLIENT_ACCURACY, owner-only:
         // a.drawonlytoclient = e, accuracy.qc:54). One QC accuracy_byte per Registry<Weapon> id (0 = never fired,

@@ -679,12 +679,14 @@ public partial class ModLayer : Control, IModHost
 
     private void StartSound(int assetId, int channel, float volume, float pitch)
     {
+        float gain = Math.Clamp(volume, 0f, 1f);
+        if (gain <= 0.0001f) return;
         if (assetId <= 0 || assetId > _sounds.Count || _sounds[assetId - 1] is not { } stream) return;
         // A channel from 0 to 7 names a voice, so a mod can replace its own sound; anything else takes the next one in turn.
         int index = channel is >= 0 and < SoundVoices ? channel : _nextVoice++ % SoundVoices;
         AudioStreamPlayer voice = _voices[index] ??= NewVoice(index);
         voice.Stream = stream;
-        voice.VolumeDb = Mathf.LinearToDb(Math.Clamp(volume, 0f, 1f));
+        voice.VolumeDb = Mathf.LinearToDb(gain);
         voice.PitchScale = Math.Clamp(pitch, 0.5f, 2f);
         voice.Play();
         _soundsStarted++;

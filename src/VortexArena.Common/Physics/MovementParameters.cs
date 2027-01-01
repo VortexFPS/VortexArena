@@ -103,6 +103,8 @@ public struct MovementParameters
     /// <summary>sv_step_upspeed_max (default -1 = disabled): hard cap on the positive velocity.z after a step-up.
     /// A value &gt;= 0 clamps the carried upward velocity to at most this many u/s; -1 leaves it uncapped.</summary>
     public float StepUpSpeedMax;     // sv_step_upspeed_max    (-1 -> disabled)
+    /// <summary>Fraction of lost uphill speed to recover along the ramp on landing. Zero preserves stock movement.</summary>
+    public float UphillRecovery;
 
     // --- the high-speed modifier + remaining MOVEVARS breadth (T54) ---
     /// <summary>QC <c>STAT(MOVEVARS_HIGHSPEED) = autocvar_g_movement_highspeed</c> (player.qc:47) — the BASE
@@ -248,6 +250,7 @@ public struct MovementParameters
         // so an explicit 0 must read back as 0; only a genuinely-unset cvar falls back to the no-op default.
         p.StepUpSpeedScale          = CvarRaw(N(prefix, "step_upspeed_scale"),     p.StepUpSpeedScale);
         p.StepUpSpeedMax            = CvarRaw(N(prefix, "step_upspeed_max"),        p.StepUpSpeedMax);
+        p.UphillRecovery            = RecoveryFraction(Api.Cvars.GetFloat(N(prefix, "uphill_recovery")));
 
         // T54 breadth. g_movement_highspeed: unset must read 1, and a deliberate 0 must be honored (it would
         // freeze movement, but that's what the cvar says) — so gate on the STRING being present, not the float.
@@ -531,11 +534,15 @@ public struct MovementParameters
         // v9 tail (port extension): sv_player_softcollision (default ON; Capture sends unset→1 via AbsentDefaults,
         // so a configured 0 — stock solid players — survives the wire).
         p.PlayerSoftCollision = B(p.PlayerSoftCollision);
+        p.UphillRecovery = RecoveryFraction(Raw(0f));
 
         return p;
     }
 
     // --- cvar read helpers -------------------------------------------------------------------------
+
+    private static float RecoveryFraction(float value)
+        => float.IsFinite(value) ? System.Math.Clamp(value, 0f, 1f) : 0f;
 
     // For "magnitude" cvars whose Xonotic default is non-zero: treat a 0 read (cvar absent) as "use default".
     private static float Cvar(string name, float fallback)

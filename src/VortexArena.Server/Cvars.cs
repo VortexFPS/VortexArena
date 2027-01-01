@@ -91,6 +91,7 @@ public static class Cvars
         // in lockstep with MovementParameters.Defaults.StepUpSpeedScale / StepUpSpeedMax.
         new("sv_step_upspeed_scale", "1", "step-up upward-velocity multiplier (1 = vanilla launch, 0 = step up without launching)"),
         new("sv_step_upspeed_max", "-1", "step-up upward-velocity hard cap in u/s (-1 = disabled/uncapped)"),
+        new("sv_uphill_recovery", "0", "fraction of lost uphill speed recovered along a walkable ramp on landing (0 = stock, 1 = carry horizontal approach speed along the ramp)"),
 
         // Global time scale (Darkplaces host_timescale / Xonotic slowmo): the real->sim time mapping for the WHOLE
         // simulation. <1 = slow motion, >1 = fast, 1 = real time, 0 = paused. ServerNet.StepWorld feeds it to

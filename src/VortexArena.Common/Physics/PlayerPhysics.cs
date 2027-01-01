@@ -188,6 +188,9 @@ public sealed class PlayerPhysics : IPlayerPhysics
         if (dt <= 0f)
             return;
 
+        if (!input.Predicted && player is Player movingPlayer)
+            movingPlayer.UphillLanding = null;
+
         // Only the server integrates corpse toss physics. Prediction follows authoritative
         // positions without replaying movement input or extrapolating the death camera.
         if (player.DeadState != DeadFlag.No)
@@ -529,7 +532,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
         {
             AirBranch(player, mp, dt, viewAngles, move);
             RestoreConveyor();
-            WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted);
+            WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted,
+                uphillRecovery: !onground && player.WaterLevel == 0 ? mp.UphillRecovery : 0f);
         }
 
         // ----- end-of-tick bookkeeping (QC sys_phys_postupdate) -----
@@ -1592,7 +1596,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
     // ===============================================================================================
     //  WalkMove / FlyMove — SV_WalkMove + SV_FlyMove slide-and-step (movetypes.qc / walk.qc)
     // ===============================================================================================
-    private void WalkMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, Vector3 viewAngles, WarpzoneManager? zones, bool predicted)
+    private void WalkMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, Vector3 viewAngles, WarpzoneManager? zones, bool predicted,
+        float uphillRecovery = 0f)
     {
         bool oldOnGround = (player.Flags & EntFlags.OnGround) != 0;
         Vector3 startOrigin = player.Origin;
@@ -1600,7 +1605,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         // Primary slide (with immediate stair-stepping when stepmultipletimes is on). steppedUp latches if the
         // in-loop stair-step actually lifted the hull over an obstacle this tick (for the step-up velocity clamp).
-        int clip = FlyMove(player, mp, dt, applyGravity, StepMultipleTimes ? mp.StepHeight : 0f, out Vector3 stepNormal, out bool steppedUp, zones, predicted);
+        int clip = FlyMove(player, mp, dt, applyGravity, StepMultipleTimes ? mp.StepHeight : 0f, out Vector3 stepNormal, out bool steppedUp, zones, predicted, uphillRecovery);
         if ((clip & 8) != 0) return;
         // Grounded motion can pass over a floor portal without any downward sweep.
         if (zones is not null && player.OnGround && player.Velocity.Z <= 0f
@@ -1809,7 +1814,8 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// <paramref name="stepNormal"/> receives the wall plane normal on a step (for wall friction).
     /// </summary>
     private int FlyMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, float stepheight,
-        out Vector3 stepNormal, out bool steppedUp, WarpzoneManager? zones = null, bool predicted = false)
+        out Vector3 stepNormal, out bool steppedUp, WarpzoneManager? zones = null, bool predicted = false,
+        float uphillRecovery = 0f)
     {
         stepNormal = Vector3.Zero;
         steppedUp = false; // latches when the in-loop stair-step lifts the hull over an obstacle (for the up-speed clamp)
@@ -2005,6 +2011,17 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 player.Velocity = Vector3.Zero;
                 break;
             }
+
+            // Only the first clean world impact of a normal airborne move. Never reapply on a
+            // crease, stair retry, portal exit, mover, or slick. Subsequent sweeps still clip normally.
+            if (uphillRecovery > 0f && bump == 0 && myPlaneNormal.Z > OnGroundNormalZ
+                && trace.Ent is null && !trace.StartSolid && (trace.DpHitQ3SurfaceFlags & Q3SurfaceFlagSlick) == 0)
+            {
+                Vector3 stock = player.Velocity;
+                player.Velocity = RecoverUphillSpeed(originalVelocity, stock, myPlaneNormal, uphillRecovery);
+                if (!predicted && player is Player landed && player.Velocity != stock)
+                    landed.UphillLanding = (player.Velocity, stock.Length());
+            }
         }
 
         if (applyGravity && GravityUnaffectedByTicrate
@@ -2012,6 +2029,30 @@ public sealed class PlayerPhysics : IPlayerPhysics
             player.Velocity = new Vector3(player.Velocity.X, player.Velocity.Y, player.Velocity.Z - grav * 0.5f);
 
         return blockedflag;
+    }
+
+    // Transfer horizontal approach speed to the uphill tangent. Restoring world XY and
+    // then adding the required Z would manufacture speed on every ramp. Leave the
+    // cross-slope component alone, and never turn an actual downhill slide into a launch.
+    private static Vector3 RecoverUphillSpeed(Vector3 incoming, Vector3 clipped, Vector3 normal, float fraction)
+    {
+        Vector3 uphill = new(-normal.X, -normal.Y, 0f);
+        float horizontal = uphill.Length();
+        if (horizontal < 0.0001f)
+            return clipped;
+        uphill /= horizontal;
+        float approach = Vector3.Dot(incoming, uphill);
+        if (approach <= 0f)
+            return clipped;
+
+        Vector3 tangent = uphill * normal.Z + Vector3.UnitZ * horizontal;
+        float remaining = Vector3.Dot(clipped, tangent);
+        if (remaining <= 0f || remaining >= approach)
+            return clipped;
+        // Near a head-on impact the stock slide changes sign. Taper over the last
+        // 10% so a tiny angle change cannot switch from a dead stop to full speed.
+        float target = MathF.Min(approach, 10f * remaining);
+        return clipped + tangent * ((target - remaining) * fraction);
     }
 
     /// <summary>

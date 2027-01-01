@@ -244,6 +244,14 @@ public abstract class NetTransport : IDisposable
 
         Peer.Poll();
 
+        if (_lastWords.Count > 0)
+        {
+            (int From, int Channel, byte[] Data)[] last = _lastWords.ToArray();
+            _lastWords.Clear();
+            foreach ((int from, int channel, byte[] data) in last)
+                OnInboundPacket(from, channel, data);
+        }
+
         DrainConnectionEvents();
 
         // Drain packets. ENetMultiplayerPeer queues across all peers/channels; GetPacket returns the next,
@@ -364,6 +372,20 @@ public abstract class NetTransport : IDisposable
     private const int PeerTimeoutMinMs = 15000;
     private const int PeerTimeoutMaxMs = 45000;
 
+    private readonly System.Collections.Generic.List<(int From, int Channel, byte[] Data)> _lastWords = new();
+
+    private static void TakePackets(ENetMultiplayerPeer peer, System.Collections.Generic.List<(int, int, byte[])> into)
+    {
+        while (peer.GetAvailablePacketCount() > 0)
+        {
+            int from = peer.GetPacketPeer();
+            int channel = peer.GetPacketChannel();
+            byte[] data = peer.GetPacket();
+            if (data is { Length: > 0 })
+                into.Add((from, channel, data));
+        }
+    }
+
     protected void HookSignals()
     {
         if (Peer is not { } peer)
@@ -377,7 +399,15 @@ public abstract class NetTransport : IDisposable
             }
             _pendingConnects.Add((int)id);
         };
-        peer.PeerDisconnected += id => _pendingDisconnects.Add((int)id);
+        peer.PeerDisconnected += id =>
+        {
+            // Godot's client clears what it received and did not hand out yet as soon as this signal returns. After a
+            // long frame the server's last words (a map change, the reason of a kick) arrive in the same poll as the
+            // hang-up, so they are taken out here and delivered before the game hears that the link is gone.
+            if (id == ServerPeerId)
+                TakePackets(peer, _lastWords);
+            _pendingDisconnects.Add((int)id);
+        };
     }
 
     protected void DrainConnectionEvents()

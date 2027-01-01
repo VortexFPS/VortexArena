@@ -359,6 +359,33 @@ public sealed class RaceGridSpawnTests
         }
     }
 
+    [Fact]
+    public void CtsStageWithOnlyRaceSpawnsCanBeJoined()
+    {
+        // spawnfunc(info_player_race) hands over to info_player_deathmatch in CTS as in Race. A stage whose only
+        // spawn is this one used to leave every player an observer.
+        var previous = Api.Services;
+        var start = new EntityDict { ClassName = "target_startTimer", Origin = new Vector3(0f, 0f, 24f) };
+        start.Fields["targetname"] = "start";
+        var world = new GameWorld(new CollisionWorld(), new List<EntityDict>
+        {
+            Spawn(-300, "start", null),
+            start,
+            new() { ClassName = "target_stopTimer", Origin = new Vector3(500f, 0f, 24f) },
+        });
+        try
+        {
+            world.Boot("cts");
+            Assert.IsType<Cts>(world.GameType);
+            Assert.Equal(-300f, Join(world, "Runner").Origin.X);
+        }
+        finally
+        {
+            world.Shutdown();
+            Api.Services = previous;
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

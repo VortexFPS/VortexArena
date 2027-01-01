@@ -20,6 +20,11 @@ namespace VortexArena.Net;
 /// <para>The glide is a cubic that is worked out again from the present height and speed on every frame. That
 /// keeps height and speed continuous whatever the player does, and makes the path the same at every frame
 /// rate.</para>
+///
+/// <para>Hopping up a flight is different: the player is lifted in the air, by uneven amounts at uneven times, and
+/// every landing turns a fall into a rise. Easing each lift by itself would leave a view that surges and stalls
+/// several times a second. There the drawn height follows the climb as a whole: a damped spring carries it along at
+/// the average speed of the climb. Hops that are long compared with the steps still show.</para>
 /// </summary>
 public sealed class StairSmoother
 {
@@ -52,7 +57,13 @@ public sealed class StairSmoother
     private const float Ignore = 0.5f;          // units: too small to see, and too easily a rounding error
     private const float Uneven = 2f;            // units: the floor's own roughness, no step
 
-    private enum Plan { Rest, Ease, Flight }
+    private const float HopPull = 14f;          // per second: how hard the view is held to the true height in a hop
+    private const float HopMemory = 0.2f;       // seconds over which the speed of the climb is averaged
+    private const float HopApart = 0.7f;        // seconds, about one jump on level floor: lifts further apart are no flight
+    private const float HopRest = 0.1f;         // seconds on the ground that end the hopping
+    private const float Launch = 420f;          // a speed up that no jump gives: a jump pad or a blast, shown as it is
+
+    private enum Plan { Rest, Ease, Flight, Hop }
 
     private bool _seeded, _restless, _fromGround;
     private Vector3 _from;
@@ -62,6 +73,7 @@ public sealed class StairSmoother
     private float _left, _endSpeed;             // Ease: seconds to go, and the speed to end with
     private Vector2 _riser;                     // Flight: its normal, the distance to it, and the slope per unit
     private float _gap, _pitch, _tread;
+    private float _drawn, _average, _grounded;  // Hop: the speed of the drawn height and of the climb, time on the ground
     private float _sinceStep = float.PositiveInfinity, _walked, _lastStep;
 
     /// <summary>What to add to the true height.</summary>
@@ -69,19 +81,25 @@ public sealed class StairSmoother
     /// <summary>How fast the offset changes, in units per second.</summary>
     public float Speed => _speed;
 
+    /// <summary>Hopping up a flight: the view climbs evenly, and shows neither the jumps nor the landings.</summary>
+    public bool Hopping => _plan == Plan.Hop;
+    /// <summary>How fast the drawn height rises, in units per second.</summary>
+    public float DrawnRise => _drawn;
+
     /// <summary>Forget everything: the next height is taken as it is.</summary>
     public void Reset()
     {
         _seeded = false;
         Settle();
         _sinceStep = float.PositiveInfinity;
+        _drawn = _average = _grounded = 0f;
     }
 
     /// <summary>The player went through a warpzone: take the next origin as it is, but finish the glide.</summary>
     public void CrossWarp()
     {
         _seeded = false;
-        if (_plan == Plan.Flight) Ease();
+        if (_plan is Plan.Flight or Plan.Hop) Ease();
     }
 
     /// <summary>Advance to where the player is now and return the offset to draw with.</summary>
@@ -109,12 +127,24 @@ public sealed class StairSmoother
             return 0f;
         }
         Vector2 run = new(moved.X, moved.Y);
+        bool ground = _fromGround;
         float step = StepIn(m, moved.Z, run.Length(), dt, out float slope);
 
         _sinceStep += dt;
         _gap += Vector2.Dot(run, _riser);
         _walked += run.Length();
-        Glide(m, dt, run.Length());
+        _grounded = m.OnGround ? _grounded + dt : 0f;
+        float was = _offset, rate = dt > 0f ? (moved.Z - step) / dt : 0f;
+        if (dt > 0f) _average += (moved.Z / dt - _average) * (1f - MathF.Exp(-dt / HopMemory));
+        if (_plan == Plan.Hop && (_sinceStep > HopApart || _grounded > HopRest || m.Velocity.Z > Launch))
+        {
+            _speed = _drawn - rate;
+            Ease();
+            if (_grounded > HopRest) Look(m);
+        }
+        if (_plan == Plan.Hop) Hop(rate, dt);
+        else Glide(m, dt, run.Length());
+        if (dt > 0f && _plan != Plan.Hop) _drawn = rate + (_offset - was) / dt;
         Remember(m);
         _fromSlope = slope;
         if (MathF.Abs(step) < Uneven && !float.IsNaN(slope))
@@ -131,8 +161,20 @@ public sealed class StairSmoother
                 Remember(m);
                 return 0f;
             }
+            bool hop = step > 0f && !(m.OnGround && ground) && m.Velocity.Z <= Launch
+                && (_lastStep > 0f && _sinceStep < HopApart || MoreAhead(m));
             _offset = Math.Clamp(_offset - step, -1.5f * StepHeight, 1.5f * StepHeight);
-            Stepped(m, step, run.Length());
+            if (hop || _plan == Plan.Hop && step > 0f)
+            {
+                _plan = Plan.Hop;
+                _sinceStep = _walked = 0f;
+                _lastStep = step;
+            }
+            else
+            {
+                if (_plan == Plan.Hop) _speed = _drawn - rate;
+                Stepped(m, step, run.Length());
+            }
         }
         return _offset;
     }
@@ -222,6 +264,15 @@ public sealed class StairSmoother
         Look(m);
     }
 
+    // Jumped onto a step: is it one of a flight, or a crate?
+    private bool MoreAhead(in Motion m)
+    {
+        Vector2 velocity = new(m.Velocity.X, m.Velocity.Y);
+        float speed = velocity.Length();
+        return Probe is not null && speed >= 40f
+            && Probe.Look(m.Origin, velocity / speed, Math.Clamp(speed * 0.5f * HopApart, 24f, 160f), true, out _, out _, out _);
+    }
+
     private void Look(in Motion m)
     {
         if (Probe is null || !m.OnGround) return;
@@ -297,6 +348,23 @@ public sealed class StairSmoother
         _offset = x + s * (a + s * (c2 + s * c3));
         _speed = (a + s * (2f * c2 + 3f * s * c3)) / left;
         if (_plan == Plan.Ease) _left = left - dt;
+    }
+
+    // The drawn height on a spring to the true one, at the speed of the climb. That way it is not left behind on a
+    // steady climb, and the turn from falling to rising at every landing is no jerk.
+    private void Hop(float rate, float dt)
+    {
+        // With no step for a while the flight is over. Take up the player's own motion by and by.
+        float over = Math.Clamp((_sinceStep - 0.15f) / 0.2f, 0f, 1f), climb = _average + (rate - _average) * over;
+        int parts = Math.Max(1, (int)MathF.Ceiling(dt / 0.002f));
+        float h = dt / parts;
+        for (int i = 0; i < parts; i++)
+        {
+            float far = _offset / 24f, pull = HopPull * (1f + 0.5f * far * far); // firmer towards the limit
+            _drawn = (_drawn + h * (2f * pull * climb - pull * pull * _offset)) / (1f + 2f * pull * h);
+            _offset += h * (_drawn - rate);
+        }
+        _speed = _drawn - rate;
     }
 
     // Come to rest, in a time that suits the distance. Started fast, a long time would swing past the end.

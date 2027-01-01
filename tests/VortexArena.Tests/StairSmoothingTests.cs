@@ -220,6 +220,138 @@ public class StairSmoothingTests(ITestOutputHelper output)
             }
     }
 
+    // The gravity and jump of the shipped vortex-physics.cfg, which decide where on a flight the hops land.
+    private static List<Frame> Hop(StairCourse c, float fps, float seconds, float speed, Func<Frame, bool> jump)
+    {
+        var cvars = new VortexArena.Engine.Simulation.CvarService();
+        cvars.Set("sv_gravity", "730");
+        cvars.Set("sv_jumpvelocity", "248");
+        return c.Run(-100f, 0f, fps, seconds, f => new(Run, 0f, jump(f)), speed, cvars: cvars);
+    }
+
+    // The sharpest change of the drawn speed, in units per second squared, over 1/30 s: shorter ones are not seen.
+    private static float Sharpest(List<Shot> film)
+    {
+        float most = 0f;
+        for (int i = 0, j = 0; i < film.Count; i++)
+        {
+            while (film[i].Time - film[j].Time > 1f / 30f) j++;
+            if (film[i].Time - film[j].Time > 0.02f)
+                most = MathF.Max(most, MathF.Abs(film[i].Speed - film[j].Speed) / (film[i].Time - film[j].Time));
+        }
+        return most;
+    }
+
+    public static IEnumerable<object[]> Hops()
+    {
+        foreach ((float rise, float tread) in new[] { (16f, 32f), (8f, 16f), (12f, 24f), (16f, 24f), (24f, 32f), (8f, 32f) })
+            foreach (float speed in new[] { 360f, 500f, 700f })
+                yield return new object[] { rise, tread, speed };
+    }
+
+    [Theory, MemberData(nameof(Hops))]
+    public void Hopping_up_a_flight_is_an_even_climb(float rise, float tread, float speed)
+    {
+        const int steps = 40;
+        StairCourse c = StairCourse.Flight(rise, tread, steps);
+        var ways = new (string Name, Func<Frame, bool> Jump)[]
+        {
+            ("held", _ => true),
+            ("tapped", f => f.Time % 0.11f < 0.06f), // now and then a moment late
+        };
+        foreach ((string name, Func<Frame, bool> jump) in ways)
+            foreach (float fps in new[] { 60f, 144f, 240f, 500f })
+            {
+                List<Frame> run = Hop(c, fps, 3f, speed, jump);
+                List<Shot> film = Film(c, run);
+                // From the first hops on the flight to its top.
+                List<Shot> climb = film.Where(f => f.X > 250f && f.X < tread * (steps - 1)).ToList();
+                string what = $"{name} fps {fps} rise {rise} tread {tread} speed {speed}";
+                Print($"{what} sharpest {Sharpest(climb):0}", climb);
+                // A jump or a landing shown as it is comes to 7000 and more.
+                // Short hops on a gentle flight can come down between two lifts, and that landing shows.
+                bool gentle = rise / tread < 0.3f && speed < 500f && name == "tapped";
+                if (!gentle) Assert.True(Sharpest(climb) < 4500f, $"{what}: the view jerks, {Sharpest(climb):0}");
+                AssertBetween(climb, f => f.Lag, -24f, 18f, what + ": lag");
+            }
+    }
+
+    [Fact]
+    public void After_hopping_up_a_flight_the_view_settles()
+    {
+        StairCourse c = StairCourse.Flight(16f, 32f, 12);
+        foreach (float fps in new[] { 60f, 144f, 240f, 500f })
+        {
+            List<Frame> run = Hop(c, fps, 3f, 500f, f => f.Origin.X < 12f * 32f);
+            List<Shot> film = Film(c, run);
+            Print($"fps {fps}", film);
+            float landed = film.Last(f => !f.OnGround).Time;
+            foreach (Shot f in film.Where(f => f.Time > landed + 0.5f))
+                Assert.InRange(f.Lag, -0.05f, 0.05f);
+            AssertBetween(film, f => f.Lag, -24f, 18f, $"fps {fps}: lag");
+        }
+    }
+
+    [Fact]
+    public void Jumping_onto_a_crate_is_no_flight()
+    {
+        StairCourse c = new StairCourse().Block(-2048f, 0f, 0f).Block(0f, 4096f, 40f);
+        foreach (float fps in new[] { 60f, 144f, 240f })
+        {
+            List<Frame> run = Hop(c, fps, 2f, Run, f => f.Origin.X is > -70f and < -20f);
+            Assert.True(run[^1].Origin.Z > 60f, "the player is not on the crate");
+            var s = new StairSmoother { Probe = ProbeOf(c) };
+            for (int i = 1; i < run.Count; i++)
+            {
+                s.Advance(new(run[i].Origin, run[i].Velocity, run[i].Time - run[i - 1].Time, run[i].OnGround) { GroundNormal = run[i].Normal });
+                Assert.False(s.Hopping, $"fps {fps}: a hop at t={run[i].Time:0.000}");
+            }
+            Assert.InRange(s.Offset, -0.05f, 0.05f);
+        }
+    }
+
+    [Fact]
+    public void A_blast_while_hopping_up_a_flight_is_shown_as_it_is()
+    {
+        const float dt = 1f / 144f;
+        StairCourse c = StairCourse.Flight(16f, 32f, 40);
+        List<Frame> run = Hop(c, 144f, 1.2f, 500f, _ => true);
+        var s = new StairSmoother { Probe = ProbeOf(c) };
+        bool hopped = false;
+        for (int i = 0; i < run.Count; i++)
+        {
+            s.Advance(new(run[i].Origin, run[i].Velocity, i == 0 ? 0f : dt, run[i].OnGround) { GroundNormal = run[i].Normal });
+            hopped |= s.Hopping;
+        }
+        Assert.True(hopped);
+        (Vector3 at, Vector3 velocity) = (run[^1].Origin, run[^1].Velocity with { Z = 900f });
+        for (int i = 0; i < 72; i++)
+        {
+            at += velocity * dt;
+            s.Advance(new(at, velocity, dt, false));
+            Assert.False(s.Hopping);
+            Assert.InRange(s.Offset, -46.6f, 46.6f);
+        }
+        Assert.InRange(s.Offset, -0.05f, 0.05f);
+    }
+
+    [Theory]
+    [InlineData(16f, 32f)]
+    [InlineData(8f, 16f)]
+    [InlineData(12f, 24f)]
+    public void Another_player_hops_up_a_flight_as_evenly(float rise, float tread)
+    {
+        StairCourse c = StairCourse.Flight(rise, tread, 40);
+        List<Frame> ticks = Hop(c, 72f, 3f, 500f, _ => true);
+        foreach (float fps in new[] { 60f, 144f, 240f })
+        {
+            List<Shot> climb = FilmRemote(c, ticks, fps).Where(f => f.X > 250f && f.X < tread * 39f).ToList();
+            Print($"fps {fps} sharpest {Sharpest(climb):0}", climb);
+            Assert.True(Sharpest(climb) < 4500f, $"fps {fps}: the body jerks, {Sharpest(climb):0}");
+            AssertBetween(climb, f => f.Lag, -24f, 18f, $"fps {fps}: lag");
+        }
+    }
+
     [Theory]
     [InlineData(8f, 14f)]
     [InlineData(16f, 32f)]

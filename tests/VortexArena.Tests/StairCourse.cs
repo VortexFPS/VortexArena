@@ -53,7 +53,7 @@ internal sealed class StairCourse
 
     /// <summary>Runs the course. <paramref name="keys"/> is asked before every frame.</summary>
     public List<Frame> Run(float startX, float floorZ, float fps, float seconds, Func<Frame, Keys> keys,
-        float startSpeed = 0f, Func<int, float>? frameTime = null)
+        float startSpeed = 0f, Func<int, float>? frameTime = null, ICvarService? cvars = null)
     {
         IEngineServices? saved = Api.Services;
         try
@@ -64,7 +64,7 @@ internal sealed class StairCourse
             MovementParameters.PredictionOverride = null;
             MovementParameters.PresetProvider = null;
             var clock = new MutableClock();
-            Api.Services = new MovementTestServices(World, clock);
+            Api.Services = new MovementTestServices(World, clock, cvars);
             var physics = new PlayerPhysics();
             var player = new Entity
             {

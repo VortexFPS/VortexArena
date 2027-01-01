@@ -47,6 +47,7 @@ The movement code lifts a player onto a step within one frame. `StairSmoother` (
 - **A change in height that the player's speed, the slope of the floor or a lift explains is never delayed.** Ramps, jumps, falls and lifts look as they are. Only the rest counts as a step.
 - **On a flight of stairs** it looks for the next step with the player's own hull (`StairProbe`), and times the glide to end when the player gets there. The view climbs at the angle of the stairs at every speed, and is at most one step behind.
 - **A single step,** or the last one, eases out within `cl_stairsmooth_time`.
+- **Hopping up a flight** (bunnyhopping) lifts the player in the air, by uneven amounts. The view then follows the climb as a whole at its average speed, and neither the view nor the weapon nods at the jumps and landings on the way. A single jump onto a crate, a jump on level floor and a jump pad look as they are. Short hops at running speed on very gentle stairs can still show a landing.
 - Teleports, spawns, vehicles and height changes of more than a step are taken at once. A warpzone lets the glide finish.
 
 Only what is drawn moves. Shots, hit tests and the prediction use the true position (`ClientNet.SampleRemoteHull`).

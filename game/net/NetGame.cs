@@ -4474,11 +4474,12 @@ public sealed partial class NetGame : Node3D
                 Crouched = FollowedPlayerCrouched,
             };
         }
+        (NVec3 velocity, bool onGround) = DrawnMotion(_client?.PredictedVelocity ?? default, _carrier?.OnGround ?? false);
         return new ViewModel.ViewState
         {
-            VelocityQuake = _client?.PredictedVelocity ?? default,
+            VelocityQuake = velocity,
             ViewAnglesQuake = _viewAngles,
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = onGround,
             Crouched = _carrier?.IsDucked ?? false,
         };
     }
@@ -17476,6 +17477,11 @@ public sealed partial class NetGame : Node3D
         return offset > 0f ? _stairProbe.UnderCeiling(origin + new NVec3(0f, 0f, eye), offset) : offset;
     }
 
+    // The motion that goes with the drawn height. Hopping up stairs the view climbs evenly, so neither it nor the
+    // weapon may nod at every jump and landing on the way.
+    private (NVec3 Velocity, bool OnGround) DrawnMotion(NVec3 velocity, bool onGround)
+        => _stairs.Hopping ? (velocity with { Z = _stairs.DrawnRise }, false) : (velocity, onGround);
+
     private WarpFrame _viewFrame;
     private bool _levelPortalRoll;
 
@@ -18406,7 +18412,9 @@ public sealed partial class NetGame : Node3D
             forceWindow: faithfulSmoothing ? 0f : CvarOr(cv, "cl_movement_errorcompensation_force_time", 0.12f));
 
         float eyeOfsZ = _carrier?.ViewOfs.Z ?? EyeHeight;
-        if (CvarOr(cv, "cl_stairsmooth_predict", 1f) != 0f)
+        bool lookAhead = CvarOr(cv, "cl_stairsmooth_predict", 1f) != 0f;
+        if (!lookAhead) _stairs.Reset();
+        if (lookAhead)
             predicted.Z += OwnStairOffset(cv, predicted, eyeOfsZ, viewVelocity, dtSim, localDead);
         else if (faithfulSmoothing)
         {
@@ -18445,10 +18453,11 @@ public sealed partial class NetGame : Node3D
 
         UpdateKillerCam(dt, localDead && !IsLocalObserving, predicted, eyeOfsZ);
 
+        (NVec3 viewMotion, bool viewOnGround) = DrawnMotion(viewVelocity, _carrier?.OnGround ?? false);
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
-            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
+            VelocityQuake = viewMotion, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
             // Dead, the view turns to the killer instead (_viewAngles stays: the server sets it anew at respawn).
@@ -18473,7 +18482,7 @@ public sealed partial class NetGame : Node3D
             EyeHeightZ = eyeOfsZ,
             // QC IS_ONGROUND / (input_buttons & BIT(1)): drive the horizontal view-bob smooth ramp (cl_bob2, off
             // by default) and the fall-bob swing trigger (cl_bobfall 0.05 — ON in stock Xonotic: the landing dip).
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = viewOnGround,
             JumpHeld = BindTable.JumpHeld,
         };
         // QC cl_eventchase_vehicle: while seated in a vehicle the shared view engages the cockpit/chase pull-back

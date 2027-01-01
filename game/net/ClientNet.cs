@@ -617,6 +617,7 @@ public sealed partial class ClientNet : IDisposable
         _warpzoneCameras.Clear();
         MapPortals = new();
         ServerWarpzonePredictionKey = "";
+        ServerMapPackage = null;
         _radarLinks.Clear();
         _radarLinkSequence = null;
         // Reset the echoed snapshot clock so the first post-reconnect input frame doesn't carry a stale large
@@ -747,7 +748,8 @@ public sealed partial class ClientNet : IDisposable
         _writer.WriteUShort(pub.Length);
         _writer.WriteBytes(pub);
         HandshakeWire.WriteIntent(_writer, Intent); // [T80] tail: play or spectate
-        HandshakeWire.WriteClientFeatures(_writer, HandshakeWire.ClientFeatures.RelayTimeline); // [T80] tail: the relay control bar
+        HandshakeWire.WriteClientFeatures(_writer,
+            HandshakeWire.ClientFeatures.RelayTimeline | HandshakeWire.ClientFeatures.MapPackageInfo);
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -976,6 +978,13 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.DamageNumbers:
                 if (Accepted)
                     HandleDamageNumbers(ref r);
+                break;
+            case NetControl.MapPackageInfo:
+                if (Accepted && MapPackageWire.ReadBody(ref r) is { } mapPkg)
+                {
+                    ServerMapPackage = mapPkg;
+                    MapPackageReceived?.Invoke(mapPkg);
+                }
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
@@ -1798,6 +1807,13 @@ public sealed partial class ClientNet : IDisposable
     /// <summary>The server's gametype short name, learned at handshake — the client drops the SAME gametype-
     /// conditional map submodels the server did, so its rendered world + prediction collision match authority.</summary>
     public string ServerGametype { get; private set; } = "";
+
+    /// <summary>Optional active-map <c>.pk3</c> download metadata sent by the server via
+    /// <see cref="NetControl.MapPackageInfo"/>, or null if the server did not advertise one.</summary>
+    public MapPackageInfo? ServerMapPackage { get; private set; }
+
+    /// <summary>Raised on the client poll thread whenever the server delivers <see cref="NetControl.MapPackageInfo"/>.</summary>
+    public event Action<MapPackageInfo>? MapPackageReceived;
 
     /// <summary>The reason string from a server <c>HandshakeReject</c>, or null if we were never rejected. The host
     /// reads this to surface a graceful "couldn't join" notice instead of leaving the loading screen hung — a reject

@@ -6,6 +6,9 @@
     <RootNamespace>VortexArena.Net</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="VortexArena.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\VortexArena.Common\VortexArena.Common.csproj" />
     <!-- Map catalog (map-catalog-v1 §10): MapCatalogScan reads the server's .pk3 files through the same
          VirtualFileSystem the game mounts them with, and parses the mapinfo inside with the same

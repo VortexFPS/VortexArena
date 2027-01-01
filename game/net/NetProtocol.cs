@@ -472,4 +472,10 @@ public enum NetControl : byte
     /// <summary>S→C, reliable: floating damage numbers this player may see. A 16-bit count and that many
     /// <see cref="DamageNumberWire"/>.</summary>
     DamageNumbers = 55,
+
+    /// <summary>Server → client (reliable): active map's <c>.pk3</c> package metadata (filename, SHA-256,
+    /// size, HTTPS download URL) via <see cref="VortexArena.Net.MapPackageWire"/>. Sent only to clients that
+    /// advertised <see cref="VortexArena.Net.HandshakeWire.ClientFeatures.MapPackageInfo"/>; unknown to older
+    /// clients (dispatch falls through harmlessly), so no <see cref="NetProtocol.ProtocolVersion"/> bump.</summary>
+    MapPackageInfo = VortexArena.Net.MapPackageWire.Control,
 }

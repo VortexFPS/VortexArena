@@ -378,6 +378,7 @@ public sealed partial class ServerNet : IDisposable
         /// 0 = never sent (so the first snapshot always carries the layout, even if it equals the default hash).</summary>
         public uint LastScoreInfoHash;
         public bool SentScoreInfo;
+        public bool SentMapPackageInfo;
 
         /// <summary>FNV hash of the last GametypeStatusBlock sent to this client (0 = never) — the per-mode
         /// round/objective HUD stats (T53) are personalized (the KH "31 = self" slot, the SURV hunter
@@ -1272,7 +1273,11 @@ public sealed partial class ServerNet : IDisposable
         OnMapChanged();
     }
 
-    private void OnContentRescanned() => _announce?.RequestCatalogRefresh();
+    private void OnContentRescanned()
+    {
+        _announce?.RequestCatalogRefresh();
+        _mapPackageRefreshRequested = true;
+    }
 
     /// <summary>DS-7: re-announce at the next pump instead of waiting out the 180 s cadence, per the protocol's
     /// freshness contract (a listing showing the previous map is worse than a listing a few seconds late).
@@ -3064,6 +3069,7 @@ public sealed partial class ServerNet : IDisposable
     private void PumpPendingDrops()
     {
         PumpDelayedRejects(); // [T80] wrong-password answers held back (ServerNet.Access.cs)
+        PumpMapPackageInfo();
         if (_pendingDrops.Count == 0) return;
         double now = WallSeconds;
         for (int i = _pendingDrops.Count - 1; i >= 0; i--)
@@ -3192,6 +3198,10 @@ public sealed partial class ServerNet : IDisposable
                 _world.HasInlineModels ? _world.MapBsp?.Entities ?? _world.MapEntityFields : null, _world.Warpzones);
         WriteAcceptReplayTail(_scratchWriter, warpzoneKey, st); // the optional warpzone key, then [T80] the replay flag
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        if (_mapPackageResolver?.Current is { } activeMapPkg)
+            SendMapPackageInfo(peerId, st, activeMapPkg);
+        else if ((st.Features & HandshakeWire.ClientFeatures.MapPackageInfo) != 0)
+            _allPeersNotifiedMapPackage = false;
         if (_mapTransitionAnnounced)
             SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);
         SendActiveFireballBlasts(peerId);
@@ -3218,6 +3228,67 @@ public sealed partial class ServerNet : IDisposable
     }
 
     internal VirtualFileSystem? ContentVfs { get; set; }
+
+    private MapPackageResolver? _mapPackageResolver;
+    private MapPackageInfo? _lastSentMapPackage;
+    private bool _allPeersNotifiedMapPackage = true;
+    private volatile bool _mapPackageRefreshRequested;
+
+    /// <summary>
+    /// Begin resolving and off-thread SHA-256 hashing of the active map's <c>.pk3</c> package so joining clients
+    /// that support <see cref="HandshakeWire.ClientFeatures.MapPackageInfo"/> receive its download URL and hash
+    /// without stalling the simulation thread.
+    /// </summary>
+    public void BeginResolveActiveMapPackage()
+    {
+        _mapPackageResolver ??= new MapPackageResolver(msg => GD.Print($"[ServerNet] {msg}"));
+        var cv = _world.Services.Cvars;
+        _mapPackageResolver.BeginResolve(
+            ContentVfs,
+            cv.GetString("mapname"),
+            cv.GetString("sv_master_catalog_url"),
+            cv.GetString("sv_curl_defaulturl"));
+        _allPeersNotifiedMapPackage = false;
+    }
+
+    private void SendMapPackageInfo(int peerId, PeerState st, MapPackageInfo pkg)
+    {
+        if ((st.Features & HandshakeWire.ClientFeatures.MapPackageInfo) == 0)
+            return;
+        _scratchWriter.Reset();
+        MapPackageWire.WritePacket(_scratchWriter, pkg);
+        SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        st.SentMapPackageInfo = true;
+    }
+
+    private void PumpMapPackageInfo()
+    {
+        if (_mapPackageRefreshRequested)
+        {
+            _mapPackageRefreshRequested = false;
+            BeginResolveActiveMapPackage();
+        }
+        MapPackageInfo? pkg = _mapPackageResolver?.Current;
+        if (pkg is null)
+            return;
+        if (!ReferenceEquals(pkg, _lastSentMapPackage))
+        {
+            _lastSentMapPackage = pkg;
+            _allPeersNotifiedMapPackage = false;
+            foreach (PeerState peer in _peers.Values)
+                peer.SentMapPackageInfo = false;
+        }
+        if (_allPeersNotifiedMapPackage)
+            return;
+        foreach (KeyValuePair<int, PeerState> kv in _peers)
+        {
+            PeerState st = kv.Value;
+            if (!st.Accepted || st.SentMapPackageInfo)
+                continue;
+            SendMapPackageInfo(kv.Key, st, pkg);
+        }
+        _allPeersNotifiedMapPackage = true;
+    }
 
     private void SendQuickMenuFile(int peerId)
     {
@@ -6367,6 +6438,8 @@ public sealed partial class ServerNet : IDisposable
         Menu.MenuState.ContentRescanned -= OnContentRescanned;
         // DS-7 first: it joins its in-flight announce (bounded wait) while the transport is still alive, so a
         // map change that tears this down mid-announce does not race the socket out from under the worker.
+        _mapPackageResolver?.Dispose();
+        _mapPackageResolver = null;
         _announce?.Dispose();
         _master?.Dispose();
         _master = null; // a _Process still queued this frame must not poll the closed socket

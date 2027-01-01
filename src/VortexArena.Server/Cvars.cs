@@ -517,6 +517,7 @@ public static class Cvars
         // master never follows this URL, and the client verifies the package hash after downloading, so a
         // wrong one costs a download attempt and nothing else.
         new("sv_master_catalog_url", "", "base URL where this server's .pk3 packages can be downloaded ('' = none)"),
+        new("sv_curl_defaulturl", "", "fallback base URL where this server's .pk3 packages can be downloaded when sv_master_catalog_url is empty ('' = none)"),
 
         // ---- [T80] join access: the private duel server (planning/specs/demo-replay-and-spectator.md §18) ----
         // DarkPlaces and Xonotic have no join password (only rcon_password), so there is no compatible name to

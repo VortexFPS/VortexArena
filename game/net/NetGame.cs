@@ -286,7 +286,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>Sub-stages of the post-_Ready handshake/spawn phase, used by <see cref="_Process"/> to drive
     /// the loading bar to BeginStage on each transition (not every frame).</summary>
-    private enum HandshakeStage { None, Connecting, WaitingForServer, Joining, Spawned }
+    private enum HandshakeStage { None, Connecting, DownloadingMap, WaitingForServer, Joining, Spawned }
     private MapBgmModels? _bgmModels;
     private MusicPlayer? _musicPlayer;          // client-side map music (cdtrack / target_music / trigger_music)
 
@@ -2124,6 +2124,7 @@ public sealed partial class NetGame : Node3D
             }
             _server = server;
             server.ContentVfs = _vfs;
+            server.BeginResolveActiveMapPackage();
             if (bsp is not null)
             {
                 string advertisedGametype = _serverWorld.GameType?.RegistryName ?? "dm";
@@ -6442,6 +6443,7 @@ public sealed partial class NetGame : Node3D
         _demoPlayback = null;
         DisposeCampath(); // [T75] the camera-path sampler's private reader of the same demo
 
+        CancelClientMapDownload();
         if (_client is not null)
         {
             _client.EffectReceived -= OnEffectReceived;
@@ -6993,6 +6995,8 @@ public sealed partial class NetGame : Node3D
         if (_connectFailed)
             return; // Shell may already have torn down this match. Do not dispatch pending UI.
 
+        PumpClientMapDownload();
+
         // Advance the render clock: free-run by this frame's elapsed time with a BOUNDED RATE SLEW toward
         // server time (r16 rubberband fix). The previous design free-ran then corrected 20% of the error
         // as a STEP on each fresh snapshot — every step jolted the interpolation sampling clock, visibly
@@ -7340,8 +7344,10 @@ public sealed partial class NetGame : Node3D
         // DismissLoadingScreen when the player spawns. Final dismiss uses UpdateProgress to snap to 1.
         if (LoadingScreen is not null || _fallbackOverlay is not null)
         {
-            // What the server sends before the match can start: its client mod and the packages that go with it.
-            if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
+            // What the server sends before the match can start: a missing map .pk3 download, or its client mod.
+            if (_mapDownloadProgress is { } mapDownload)
+                LoadingScreen?.SetDownloadProgress(mapDownload);
+            else if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
                 LoadingScreen?.SetDownloadProgress(download);
             else
                 LoadingScreen?.ClearDownloadProgress();
@@ -7349,7 +7355,8 @@ public sealed partial class NetGame : Node3D
             // [T63] A replay viewer never spawns (it stays a Health-0 observer forever), so treat the first
             // snapshot as "spawned" there — otherwise the loading screen would never dismiss.
             HandshakeStage stage =
-                clientSpawned || welcomeReady || _demoPlayback is not null ? HandshakeStage.Spawned
+                IsMapDownloadActive    ? HandshakeStage.DownloadingMap
+                : clientSpawned || welcomeReady || _demoPlayback is not null ? HandshakeStage.Spawned
                 : !_client.Accepted    ? HandshakeStage.Connecting
                 : !viewReady           ? HandshakeStage.WaitingForServer
                 : HandshakeStage.Joining;
@@ -7361,6 +7368,9 @@ public sealed partial class NetGame : Node3D
                 {
                     case HandshakeStage.Connecting:
                         LoadingScreen?.BeginStage(LoadingStage.Ready, "Connecting to the server", 0.94f, 1.0f);
+                        break;
+                    case HandshakeStage.DownloadingMap:
+                        LoadingScreen?.BeginStage(LoadingStage.Ready, $"Downloading map {_mapDownloadTargetMap}", 0.95f, 5.0f);
                         break;
                     case HandshakeStage.WaitingForServer:
                         LoadingScreen?.BeginStage(LoadingStage.Ready, "Waiting for the match", 0.97f, 0.5f);
@@ -19664,7 +19674,7 @@ public sealed partial class NetGame : Node3D
     /// One-shot (<see cref="_clientMapLoaded"/>); inert on a listen server (its map is loaded in
     /// <see cref="StartListenServer"/>) and when the map can't be resolved in the VFS (stays on the flat floor).
     /// </summary>
-    private void LoadClientMapFromServer(string mapName, string gametype)
+    private void LoadClientMapFromServer(string mapName, string gametype, bool allowDownload = true)
     {
         if (_clientMapLoaded || _isListenServer || string.IsNullOrWhiteSpace(mapName))
             return;
@@ -19688,6 +19698,11 @@ public sealed partial class NetGame : Node3D
                 _map = mapName;
                 _gametype = gametype;
                 GD.Print($"[NetGame] client: map '{mapName}' not installed locally — waiting for host editor snapshot.");
+                return;
+            }
+            if (allowDownload)
+            {
+                BeginClientMapDownload(mapName, gametype);
                 return;
             }
             GD.PrintErr($"[NetGame] client: server map '{mapName}' not found in the VFS — staying on the flat " +

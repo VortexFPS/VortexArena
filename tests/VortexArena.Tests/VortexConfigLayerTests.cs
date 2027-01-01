@@ -59,6 +59,7 @@ public class VortexConfigLayerTests
         // compiled-in default, so it can no longer prove the layer LOADED: -1 is what you get either way.
         Assert.Equal(730f, cvars.GetFloat("sv_gravity"));
         Assert.Equal(248f, cvars.GetFloat("sv_jumpvelocity"));
+        Assert.Equal("0", cvars.GetString("sv_uphill_recovery"));
         Assert.Equal(-1f, cvars.GetFloat("sv_step_upspeed_max"));
         Assert.Equal(-1f, cvars.GetFloat("g_physics_bryan_step_upspeed_max"));
 

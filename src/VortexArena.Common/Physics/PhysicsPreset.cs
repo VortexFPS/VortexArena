@@ -26,9 +26,8 @@ namespace VortexArena.Common.Physics;
 public static class PhysicsPreset
 {
     /// <summary>
-    /// The preset-resolvable option names — exactly the per-player <c>Physics_ClientOption</c> writes in
-    /// <c>Physics_UpdateStats</c> (player.qc:51-148), which is also exactly the 36-var block each
-    /// <c>g_physics_&lt;set&gt;_*</c> preset defines (physics.cfg). Maps option → its global <c>sv_*</c>
+    /// The 36 stock <c>Physics_ClientOption</c> writes in <c>Physics_UpdateStats</c> (player.qc:51-148)
+    /// plus optional Vortex extensions. Maps option → its global <c>sv_*</c>
     /// fallback cvar name (the QC <c>autocvar_sv_*</c> default argument).
     /// </summary>
     public static readonly (string Option, string FallbackCvar)[] Options =
@@ -74,6 +73,7 @@ public static class PhysicsPreset
         // g_physics_<set>_step_upspeed_max resolves to the global sv_step_upspeed_max (default -1 = disabled), so
         // every existing preset is unchanged. sv_step_upspeed_scale stays GLOBAL (no preset needs to vary it yet).
         ("step_upspeed_max",                     "sv_step_upspeed_max"),
+        ("uphill_recovery",                      "sv_uphill_recovery"),
     };
 
     /// <summary>

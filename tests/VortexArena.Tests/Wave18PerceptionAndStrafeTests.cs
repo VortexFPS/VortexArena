@@ -1019,10 +1019,13 @@ public sealed class Wave18PerceptionAndStrafeTests
     [Fact]
     public void W18_C_LaunchSafetyEnvelope_CliffOvershootPrevention_AndEffectiveJumpCancellation()
     {
+        var previousServices = Api.Services;
         ResetWave18Cvars();
         try
         {
             // 1. Physics-based required runway clearance formula & grounded ballistic airtime fix.
+            //    Isolate ambient services so stock defaults (g=800, jv=260) are tested even if a prior test loaded vortex-physics.cfg (730/248).
+            Api.Services = null!;
             var botRef = new Player
             {
                 Origin = new Vector3(0f, 0f, 24f),
@@ -1408,6 +1411,7 @@ public sealed class Wave18PerceptionAndStrafeTests
         finally
         {
             ResetWave18Cvars();
+            Api.Services = previousServices;
         }
     }
 

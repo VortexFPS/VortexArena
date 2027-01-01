@@ -10,14 +10,19 @@ namespace VortexArena.Game.Menu.Vortex;
 /// <c>key=value</c> pairs (an underscore stands for a space):
 /// <c>out=a.png preset=Meridian yaw=20 tilt=0 y=6 span=78 action=Run frame=4 weapon=nex size=900x1400 back=26384d
 /// team=ff3531 exposure=0.9 part.Helmet=relay color.Coat=884422 shape.Wear=50</c>. <c>pose=file</c> also writes down how the joints
-/// stand, <c>pack=1</c> saves the character as a player pack and prints where, and <c>glb=file</c> exports it. <c>page=8</c> takes the whole page
-/// instead of the character, with that tab open and scrolled down by <c>scroll</c>.
+/// stand, <c>pack=1</c> saves the character as a player pack and prints where, and <c>glb=file</c> exports it. <c>page=</c> takes the whole page
+/// instead of the character, scrolled down by <c>scroll</c>. Its number keeps the meaning it always had: 0 characters,
+/// 1 body, 2 face, 3 outfit, 4 and 5 gear, 6 armor, 7 team look, 8 colors, 9 team look with more options, 10 hat and cape.
+/// <c>step=Hair</c> names the step instead, <c>piece=Visor</c> the piece of it, <c>more=1</c> opens what is folded away,
+/// <c>mode=person</c> starts the person creator and <c>mode=characters</c> leaves it. Without <c>yaw</c>, <c>y</c> or
+/// <c>span</c> the camera stands where the step puts it.
 /// </summary>
 internal sealed partial class ForgePage
 {
     private Queue<Dictionary<string, string>>? _shots;
     private Dictionary<string, string>? _shot;
     private int _hold;
+    private bool _openAll;
 
     private void LoadShots(string path) =>
         _shots = new(
@@ -31,6 +36,8 @@ internal sealed partial class ForgePage
                         var p = token.Split('=', 2);
                         d[p[0]] = p[1];
                     }
+                    if (d.ContainsKey("step"))
+                        d.TryAdd("page", "0"); // a step is always a picture of the page
                     return d;
                 })
         );
@@ -59,7 +66,7 @@ internal sealed partial class ForgePage
             _hold = 4;
             return true;
         }
-        if (_paint.Sharpen() || --_hold > 0)
+        if (_paint.Sharpen() || --_hold > 0 || _thumbs is { Busy: true } && _shot.ContainsKey("page"))
             return true;
         using var image = _shot.ContainsKey("page") ? GetViewport().GetTexture().GetImage() : _stage.Shot();
         string file = _shot["out"];
@@ -109,6 +116,8 @@ internal sealed partial class ForgePage
             s.TryGetValue(key, out string? v) ? float.Parse(v, CultureInfo.InvariantCulture) : normal;
         if (s.TryGetValue("preset", out string? preset))
             _d = _catalog.Presets[preset.Replace('_', ' ')].Copy();
+        if (s.TryGetValue("mode", out string? mode) && _d.Human != (mode == "person"))
+            _d = Fresh(mode == "person").Copy();
         foreach (var (key, value) in s)
         {
             string text = value.Replace('_', ' ');
@@ -117,12 +126,11 @@ internal sealed partial class ForgePage
             if (key.StartsWith("part."))
                 _catalog.Select(_d, name, Items(name, value, text));
             else if (key.StartsWith("color."))
-                _d.Dye(name, value);
+                _d.Dye(name, value == "-" ? null : value);
             else if (key.StartsWith("shape."))
                 _d.Shape[name] = int.Parse(value, CultureInfo.InvariantCulture);
         }
-        _team = s.GetValueOrDefault("team", "");
-        _stage.Team = TeamColor;
+        SetTeam(s.GetValueOrDefault("team", ""));
         _stage.Exposure = Number("exposure", ForgeStage.DefaultExposure);
         _pending = true;
         Settle();
@@ -141,8 +149,33 @@ internal sealed partial class ForgePage
             _stage.WritePose(file);
         if (s.ContainsKey("page"))
         {
-            _tab = (int)Number("page", 0);
-            RenderPanel();
+            int page = (int)Number("page", 0);
+            string step = s.TryGetValue("step", out string? named)
+                ? named.Replace('_', ' ')
+                : page switch
+                {
+                    1 => Person ? "Body" : BodyPose,
+                    2 => "Face",
+                    3 => "Outfit",
+                    4 or 5 => Gear,
+                    6 => Armor,
+                    7 or 9 => TeamLook,
+                    8 => Paint,
+                    10 => HatCape,
+                    _ => "",
+                };
+            _more.Clear();
+            _openAll = page == 9 || s.ContainsKey("more");
+            Open(step, s.TryGetValue("piece", out string? piece) ? piece.Replace('_', ' ') : null);
+            if (!s.ContainsKey("yaw") && !s.ContainsKey("y") && !s.ContainsKey("span"))
+                _stage.Arrive();
+            else
+            {
+                _stage.Look(Number("yaw", 20), Number("tilt", 0));
+                _stage.FocusOn(Number("y", 7), Number("span", 76), Number("x", 0));
+            }
+            if (_pending)
+                Settle(); // the team look may have lent the character a color
             _scroll.SetDeferred(ScrollContainer.PropertyName.ScrollVertical, (int)Number("scroll", 0));
         }
     }

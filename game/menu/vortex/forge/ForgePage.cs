@@ -21,15 +21,21 @@ internal sealed partial class ForgePage : VxPage
     private ForgeStage _stage = null!;
     private VBoxContainer _panel = null!,
         _rail = null!;
+    private HBoxContainer _head = null!,
+        _foot = null!,
+        _teams = null!;
     private ScrollContainer _scroll = null!;
     private Label _status = null!,
         _stats = null!,
-        _counter = null!;
+        _counter = null!,
+        _state = null!;
     private LineEdit _name = null!;
+    private Label _loading = null!;
     private HSlider _timeline = null!;
-    private VxButton _pause = null!;
-    private int _tab;
-    private const int WearTab = 10;
+    private VxButton _pause = null!,
+        _undo = null!,
+        _redo = null!;
+    private Control _idle = null!;
     private bool _pending;
     private double _still;
 
@@ -40,11 +46,20 @@ internal sealed partial class ForgePage : VxPage
     private bool _leaving;
 
     // What was being made when the page closed, and the model worn then: the page opens where the player left it.
-    private static (string Model, ForgeDesign Design, Stack<ForgeDesign> Past, Stack<ForgeDesign> Future)? _kept;
+    private static (string Model, ForgeDesign Design, Stack<ForgeDesign> Past, Stack<ForgeDesign> Future, ForgeDesign? Other)? _kept;
+
+    // The character while a person is being made, and the person while a character is.
+    private ForgeDesign? _other;
+
+    // The design of the model the player wears, when it is one that can be edited here.
+    private ForgeDesign? _wornDesign;
     private static string WornModel => MenuState.Cvars.GetString("_cl_playermodel");
     private string _lastExport = "",
         _source = "";
     private int _vertices;
+    private bool _broken; // the last model could not be built, and the status line says why
+    private static string Help =>
+        Localization.Tr("Drag to turn    /    Right drag to move    /    Scroll to zoom    /    Q and E for the steps");
 
     // The team colour on show, or empty for the outfit's own paint.
     private string _team = "";
@@ -142,17 +157,12 @@ internal sealed partial class ForgePage : VxPage
         "24878f",
         "659548",
     ];
-    private string Category =>
-        _tab == 8 ? "Paint"
-        : _tab == 9 ? "Worn"
-        : _tab == WearTab ? "Hat & cape"
-        : ForgeCatalog.Categories[_tab];
-
     public ForgePage(string preset = "")
     {
+        _wornDesign = ReadWorn();
         if (preset == "" && _kept is { } kept && kept.Model == WornModel)
         {
-            (_, _d, _past, _future) = kept;
+            (_, _d, _past, _future, _other) = kept;
             return;
         }
         if (preset.StartsWith('@'))
@@ -160,23 +170,30 @@ internal sealed partial class ForgePage : VxPage
         _d = _catalog
             .Presets.FirstOrDefault(k => k.Key.Equals(preset, StringComparison.OrdinalIgnoreCase))
             .Value?.Copy()
+            ?? (preset == "" ? _wornDesign : null)?.Copy()
             ?? _catalog.Presets["Meridian"].Copy();
+    }
+
+    /// <summary>The character the player wears: a built-in one, or the recipe inside an exported pack.</summary>
+    private ForgeDesign? ReadWorn()
+    {
         string current = WornModel;
+        if (ForgeModels.SlugOf(current) is { } slug)
+            return _catalog.Presets.Values.FirstOrDefault(p => ForgeBuiltins.Slug(p.Name) == slug);
         if (
-            preset == ""
-            && current.StartsWith("models/player/forge_")
-            && current.EndsWith(".iqm")
-            && Files.Exists(current[..^4] + ".forge")
+            !current.StartsWith("models/player/forge_")
+            || !current.EndsWith(".iqm")
+            || !Files.Exists(current[..^4] + ".forge")
         )
+            return null;
+        try
         {
-            try
-            {
-                _d = _catalog.Decode(Files.ReadText(current[..^4] + ".forge"));
-            }
-            catch (Exception ex)
-            {
-                GD.PushWarning($"Unable to edit current character: {ex.Message}");
-            }
+            return _catalog.Decode(Files.ReadText(current[..^4] + ".forge"));
+        }
+        catch (Exception ex)
+        {
+            GD.PushWarning($"Unable to edit current character: {ex.Message}");
+            return null;
         }
     }
 
@@ -203,8 +220,9 @@ internal sealed partial class ForgePage : VxPage
 
     protected override void Build()
     {
-        float left = 308,
-            right = 574;
+        // The cards want room; a narrow window gives more of what it has to the character.
+        float left = 330,
+            right = Mathf.Clamp(Wide * .31f, 740, 784);
         AddChild(
             new ColorRect { Color = new Color("08111d"), MouseFilter = MouseFilterEnum.Ignore }.At(
                 0,
@@ -213,39 +231,40 @@ internal sealed partial class ForgePage : VxPage
                 0
             )
         );
-        _name = new LineEdit
-        {
-            Text = _d.Name,
-            MaxLength = 24,
-            PlaceholderText = "Character name",
-            CustomMinimumSize = new(Vx.F(245), Vx.F(44)),
-        };
+        _name = VxControl.Search(_d.Name, "Character name", 260, null);
+        _name.CustomMinimumSize = new(Vx.F(260), Vx.F(44));
+        _name.MaxLength = 24;
         _name.TextChanged += s => _d.Name = string.IsNullOrWhiteSpace(s) ? "Unnamed" : s;
         _name.TextSubmitted += _ => _name.ReleaseFocus();
-        First = _name;
+        _name.TooltipText = Localization.Tr("The name of this character");
+        _state = Vx.Data("", Vx.Face.Semi, 19, Vx.Muted);
+        VxButton share = null!;
+        share = Button("Share & export", () => Share(share), size: 2);
         var header = Vx.Row(
             14,
             Button("Profile", () => Back(), size: 2),
-            Vx.Gap(10),
+            Vx.Gap(6),
             Vx.T("PLAYER FORGE", Vx.Face.Display, 34),
-            Vx.Gap(16),
+            Vx.Gap(10),
             _name,
-            Button("Undo", () => History(false)),
-            Button("Redo", () => History(true)),
+            _undo = Button("Undo", () => History(false), size: 2)
+                .With(b => b.TooltipText = Localization.Tr("Take back the last change") + " (Ctrl+Z)"),
+            _redo = Button("Redo", () => History(true), size: 2)
+                .With(b => b.TooltipText = Localization.Tr("Bring the change back") + " (Ctrl+Y)"),
             Vx.Spring(),
-            Button("Import", Import),
-            Button("Copy code", CopyCode),
-            Button("Paste", Paste),
-            Button("Picture", Picture),
-            Button("Export GLB", () => WhenReady(ExportGlb)),
-            Button("Export PK3", () => WhenReady(() => Save(false), true), size: 2),
-            Button("Test match", () => WhenReady(() => Save(false, true), true), size: 2),
+            _state,
+            Vx.Gap(6),
+            Button("Randomize", () => Randomize(true), size: 2)
+                .With(b => b.TooltipText = Localization.Tr("A whole new look") + " (R)"),
+            share,
             Button("Wear", () => WhenReady(() => Save(true), true), true, 2)
+                .With(b => b.TooltipText = Localization.Tr("Save this character and play as it"))
         );
         AddChild(header.At(32, 10, 32, null, h: 68));
-        _rail = Vx.Col(8);
+        _rail = Vx.Col(6);
+        _rail.SizeFlagsVertical = SizeFlags.ExpandFill;
         Area(
-            Vx.Pad(Vx.Scroll(_rail), 18, 24, 18, 20),
+            Vx.Pad(Vx.Scroll(_rail), 14, 16, 14, 16),
             24,
             96,
             null,
@@ -253,9 +272,20 @@ internal sealed partial class ForgePage : VxPage
             w: left - 24,
             fill: Vx.Side
         );
+        _head = Vx.Row(10);
+        _foot = Vx.Row(10);
         _panel = Vx.Col(14);
-        _scroll = Vx.Scroll(Vx.Pad(_panel, 0, 0, 12, 0)); // room for the scroll bar beside the rows
-        Area(Vx.Pad(_scroll, 24, 24, 12, 20), null, 96, 24, 74, w: right - 24, fill: Vx.Side);
+        _scroll = Vx.Scroll(Vx.Pad(_panel, 0, 0, 14, 0)); // room for the scroll bar beside the rows
+        _scroll.SizeFlagsVertical = SizeFlags.ExpandFill;
+        Area(
+            Vx.Pad(Vx.Col(14, _head, _scroll, _foot), 24, 18, 12, 16),
+            null,
+            96,
+            24,
+            74,
+            w: right - 24,
+            fill: Vx.Side
+        );
 
         var studio = new Control();
         var bg = new VxItem(0, 0, x =>
@@ -284,38 +314,49 @@ internal sealed partial class ForgePage : VxPage
         studio.AddChild(bg.At(0, 0, 0, 0));
         _stage = new ForgeStage();
         studio.AddChild(_stage.At(0, 0, 0, 0));
-        _stats = Vx.Data("PREPARING THE CHARACTER", Vx.Face.Semi, 19, Vx.Muted);
+        _loading = Vx.T("Getting your character ready...", Vx.Face.Semi, 24, Vx.Muted);
+        _loading.HorizontalAlignment = HorizontalAlignment.Center;
+        _loading.VerticalAlignment = VerticalAlignment.Center;
+        _loading.MouseFilter = MouseFilterEnum.Ignore;
+        _loading.Visible = _vertices == 0;
+        studio.AddChild(_loading.At(0, 0, 0, 0));
+        _stats = Vx.Data("", Vx.Face.Semi, 19, Vx.Muted);
+        _stats.Visible = false;
         studio.AddChild(_stats.At(22, 16, 12, null, h: 27));
         var controls = Vx.Row(
             7,
-            Button("Front", () => _stage.Look(0)),
-            Button("Side", () => _stage.Look(90)),
-            Button("Back", () => _stage.Look(180)),
+            Button("Front", () => _stage.Turn(0)),
+            Button("Side", () => _stage.Turn(90)),
+            Button("Back", () => _stage.Turn(180)),
             Button("Spin", () => _stage.Spin = !_stage.Spin),
-            Button("Fit", () => _stage.FocusOn()),
-            Button("Details", Details),
-            Vx.Spring()
+            Button("Whole body", () => Aim("")),
+            Vx.Spring(),
+            Vx.T("Team color", Vx.Face.Semi, 18, Vx.Muted),
+            Vx.Gap(4)
         );
-        foreach (string hex in new[] { "", "ff3531", "3270ff", "ffe02c", "ff66ba" })
-            controls.AddChild(
-                Chip(
-                    hex,
-                    () => _team == hex,
-                    () =>
+        _teams = Vx.Row(5);
+        foreach (var (hex, name) in TeamColors)
+            _teams.AddChild(
+                Chip(hex, () => _team == hex, () =>
                     {
-                        _team = hex;
-                        _stage.Team = TeamColor;
-                        // Kit materials take the colour as they are; painted equipment is coloured again.
-                        _pending = true;
-                        controls.QueueRedraw();
-                        foreach (Control b in controls.GetChildren())
-                            b.QueueRedraw();
-                    }
-                )
+                        SetTeam(hex);
+                        if (Step == TeamLook)
+                            RenderPanel();
+                    })
+                    .With(c => c.TooltipText = Localization.Tr(name))
             );
+        controls.AddChild(_teams);
+        // The figure may stand behind the tools, so they bring a ground of their own.
+        studio.AddChild(
+            new VxItem(0, 0, x => Vx.GradientFill(x, x.Box, new Color("0a142100"), new Color("0a1421e6"), true))
+            {
+                MouseFilter = MouseFilterEnum.Ignore,
+            }.At(0, null, 0, 0, h: 92)
+        );
         studio.AddChild(controls.At(18, null, 18, 18, h: 38));
         AddChild(studio.At(left + 16, 96, right + 16, 142));
         _pause = Button("Pause", Pause);
+        _pause.TooltipText = Localization.Tr("Stop to look at a single moment") + " (Space)";
         _timeline = Expand(
             new HSlider
             {
@@ -331,6 +372,8 @@ internal sealed partial class ForgePage : VxPage
                 Pause();
         };
         _counter = Vx.Data("", Vx.Face.Semi, 19);
+        _timeline.Visible = _counter.Visible = false;
+        _idle = Vx.Spring();
         var timeline = Vx.Row(12, _pause, Picker(Actions, 0, i =>
             {
                 _stage.Relaxed = i == 0;
@@ -338,12 +381,12 @@ internal sealed partial class ForgePage : VxPage
                 _stage.Frame = 0;
                 _timeline.SetValueNoSignal(0); // a shorter range would move it, which counts as dragging it
                 _timeline.MaxValue = _stage.Frames - 1;
-            }), _timeline, _counter, Picker(WeaponsText, 0, i => _stage.Arm(Weapons[i])));
+            }), _timeline, _counter, _idle, Picker(WeaponsText, 0, i => _stage.Arm(Weapons[i])));
         AddChild(timeline.At(left + 20, null, right + 20, 78, h: 48));
         _status = Vx.Data(
-            "Drag to orbit    /    Right drag to pan    /    Scroll to zoom    /    Space to pause",
+            Help,
             Vx.Face.Semi,
-            21,
+            20,
             Vx.Muted
         );
         AddChild(_status.At(32, null, 32, 13, h: 40));
@@ -355,7 +398,7 @@ internal sealed partial class ForgePage : VxPage
     public override void _ExitTree()
     {
         if (_import == null && _shots == null)
-            _kept = (WornModel, _d, _past, _future);
+            _kept = (WornModel, _d, _past, _future, _other);
     }
 
     // The menu takes the page out and puts it back when the window changes size, so only the end of the page counts.
@@ -412,7 +455,7 @@ internal sealed partial class ForgePage : VxPage
         _next = act;
         _bare = bare ? 1 : 0;
         if (!Settled)
-            _status.Text = "Finishing the character first...";
+            _status.Text = Localization.Tr("Finishing the character first...");
     }
 
     // Pictures drawn since the hat and cape came off for a portrait, counting from 1; 0 while they may be on.
@@ -452,10 +495,46 @@ internal sealed partial class ForgePage : VxPage
         );
     }
 
-    private void ToggleNumbers()
+    private void ToggleNumbers() => _stats.Visible = !_stats.Visible;
+
+    /// <summary>What can be done with a character besides wearing it.</summary>
+    private void Share(Control from)
     {
-        _stats.Visible = !_stats.Visible;
-        RenderPanel();
+        (string Title, Action Do)[] ways =
+        [
+            ("Copy code", CopyCode),
+            ("Paste code", Paste),
+            ("Import a model or character file", Import),
+            ("Save a picture", Picture),
+            ("Export for a 3D editor (GLB)", () => WhenReady(ExportGlb)),
+            ("Export player pack (PK3)", () => WhenReady(() => Save(false), true)),
+            ("Try it in a test match", () => WhenReady(() => Save(false, true), true)),
+            ("Model details", Details),
+        ];
+        Host.Pick(from, [.. ways.Select(w => Localization.Tr(w.Title))], -1, i => ways[i].Do());
+    }
+
+    /// <summary>Say beside Wear whether the character on show is the one the player has on.</summary>
+    private void ShowState()
+    {
+        bool worn = _import == null && _wornDesign != null && Same(_d, _wornDesign);
+        _state.Text = Localization.Tr(worn ? "You are wearing this" : "Not worn yet");
+        _state.AddThemeColorOverride("font_color", worn ? Vx.Green : Vx.Muted);
+        (_undo.Disabled, _redo.Disabled) = (_past.Count == 0, _future.Count == 0);
+        _undo.QueueRedraw();
+        _redo.QueueRedraw();
+    }
+
+    /// <summary>A color, or for an empty one the outfit's own paint.</summary>
+    private static void Swatch(VxItem x, Rect2 box, string hex)
+    {
+        if (hex == "")
+        {
+            x.DrawColoredPolygon([box.Position, new(box.End.X, box.Position.Y), new(box.Position.X, box.End.Y)], Vx.Frost);
+            Vx.Outline(x, box, Vx.A(Vx.Frost, .5f), 1);
+        }
+        else
+            x.DrawRect(box, new Color(hex));
     }
 
     private static VxItem Chip(string hex, Func<bool> active, Action click) =>
@@ -464,11 +543,7 @@ internal sealed partial class ForgePage : VxPage
             31,
             x =>
             {
-                var box = x.Box.Grow(-Vx.F(4));
-                if (hex == "") // the outfit's own paint
-                    x.DrawColoredPolygon([box.Position, new(box.End.X, box.Position.Y), new(box.Position.X, box.End.Y)], Vx.Frost);
-                else
-                    x.DrawRect(box, new Color(hex));
+                Swatch(x, x.Box.Grow(-Vx.F(4)), hex);
                 if (active() || x.Hot)
                     Vx.Outline(x, x.Box, Vx.Frost, Vx.L(2));
             },
@@ -477,15 +552,16 @@ internal sealed partial class ForgePage : VxPage
 
     private VxButton Picker(string[] labels, int current, Action<int> changed)
     {
+        labels = [.. labels.Select(Localization.Tr)];
+        string Face(int i) => Vx.Shorten(labels[i], Vx.Face.Display, 18, Vx.F(183)) + "  +";
         VxButton button = null!;
-        button = Button(Vx.Shorten(labels[current], Vx.Face.Display, 18, Vx.F(183)) + "  +", () =>
+        button = new(Face(current), VxButton.Kind.Plain, 3, () =>
             Host.Pick(button, labels, current, i =>
             {
                 current = i;
-                button.Caption = Vx.Shorten(labels[i], Vx.Face.Display, 18, Vx.F(183)) + "  +";
+                button.Caption = Face(i);
                 changed(i);
-            })
-        );
+            }), translate: false);
         button.CustomMinimumSize = new Vector2(Vx.F(216), Vx.F(38));
         return button;
     }
@@ -493,7 +569,10 @@ internal sealed partial class ForgePage : VxPage
     private void Pause()
     {
         _stage.Paused = !_stage.Paused;
-        _pause.Caption = _stage.Paused ? "Play" : "Pause";
+        _pause.Caption = Localization.Tr(_stage.Paused ? "Play" : "Pause");
+        // Single frames only matter while the picture stands still.
+        _timeline.Visible = _counter.Visible = _stage.Paused;
+        _idle.Visible = !_stage.Paused;
     }
 
     public override void Tick(double delta)
@@ -521,7 +600,7 @@ internal sealed partial class ForgePage : VxPage
         if (_still > .6)
             _paint.Sharpen();
         // Only on their own page: a cape hides the back of whoever is being dressed.
-        bool worn = _tab == WearTab && _bare == 0;
+        bool worn = Step == HatCape && _bare == 0;
         _stage.Hat = worn ? PlayerCosmetics.HatId(MenuState.Cvars.GetString(PlayerCosmetics.HatCvar)) : 0;
         _stage.Cape = worn ? PlayerCosmetics.CapeId(MenuState.Cvars.GetString(PlayerCosmetics.CapeCvar)) : 0;
         if (_bare > 0)
@@ -556,11 +635,17 @@ internal sealed partial class ForgePage : VxPage
             var mesh = work.GetAwaiter().GetResult();
             _stage.ShowModel(mesh, _paint.Upload(TeamColor));
             _vertices = mesh.VertexCount;
+            _loading.Visible = false;
+            if (_broken)
+                Say(Help);
+            _broken = false;
+            ShowState();
             _stats.Text =
                 $"{mesh.Triangles.Length / 3:N0} TRIANGLES     /     {mesh.Joints.Length} BONES     /     {mesh.Meshes.Length} MATERIALS";
         }
         catch (Exception e)
         {
+            _broken = true;
             ErrorMessage(e);
         }
     }
@@ -606,9 +691,12 @@ internal sealed partial class ForgePage : VxPage
         if (!from.TryPop(out var prior))
             return;
         (redo ? _past : _future).Push(_d);
+        bool person = Person;
         _d = prior;
         _pending = true;
         RenderPanel();
+        if (Person != person)
+            ShowStep();
     }
 
     public override bool Back()
@@ -634,19 +722,25 @@ internal sealed partial class ForgePage : VxPage
                 Randomize(true);
                 break;
             case Key.Key1:
-                _stage.Look(0);
+                _stage.Turn(0);
                 break;
             case Key.Key2:
-                _stage.Look(90);
+                _stage.Turn(90);
                 break;
             case Key.Key3:
-                _stage.Look(180);
+                _stage.Turn(180);
                 break;
             case Key.T:
                 _stage.Spin = !_stage.Spin;
                 break;
             case Key.Key0:
-                _stage.FocusOn();
+                Aim("");
+                break;
+            case Key.Q:
+                Turn(-1);
+                break;
+            case Key.E:
+                Turn(1);
                 break;
             default:
                 return false;
@@ -674,15 +768,27 @@ internal sealed partial class ForgePage : VxPage
         base._UnhandledKeyInput(e);
     }
 
+    /// <summary>The shoulder buttons go through the steps, as they go through the tabs of other pages.</summary>
+    public override void _UnhandledInput(InputEvent e)
+    {
+        if (
+            e is not InputEventJoypadButton { Pressed: true, ButtonIndex: JoyButton.LeftShoulder or JoyButton.RightShoulder } pad
+            || !Host.Listening(this)
+        )
+            return;
+        Turn(pad.ButtonIndex == JoyButton.LeftShoulder ? -1 : 1);
+        GetViewport().SetInputAsHandled();
+    }
+
     private void CopyCode()
     {
         if (_import != null)
         {
-            _status.Text = "Share imported characters as a PK3.";
+            _status.Text = Localization.Tr("Share imported characters as a PK3.");
             return;
         }
         DisplayServer.ClipboardSet(_d.Encode());
-        _status.Text = "Recipe copied. Paste it into Player Forge to recreate this character.";
+        _status.Text = Localization.Tr("Recipe copied. Paste it into Player Forge to recreate this character.");
     }
 
     private void Paste()
@@ -694,7 +800,7 @@ internal sealed partial class ForgePage : VxPage
         }
         catch (Exception)
         {
-            _status.Text = "The clipboard does not contain a valid VF2 character code.";
+            _status.Text = Localization.Tr("The clipboard does not contain a valid VF2 character code.");
         }
     }
 
@@ -748,7 +854,7 @@ internal sealed partial class ForgePage : VxPage
             }
             if (_saving != null)
             {
-                _status.Text = "The last player pack is still being written.";
+                _status.Text = Localization.Tr("The last player pack is still being written.");
                 return;
             }
             Settle();
@@ -769,7 +875,7 @@ internal sealed partial class ForgePage : VxPage
             );
             byte[] face = portrait.SavePngToBuffer();
             var (d, paint, import) = (_d.Copy(), _paint, _import);
-            _status.Text = "Writing the player pack...";
+            _status.Text = Localization.Tr("Writing the player pack...");
             // The job names its materials after the pack; the stage is prepared again afterwards.
             _pending = true;
             _saving = (

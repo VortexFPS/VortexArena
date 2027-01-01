@@ -112,6 +112,9 @@ internal sealed partial class ForgeStage : SubViewportContainer
             // Keeps paint at its own hue where light is strong; the sharper curves turn blue coats electric.
             TonemapMode = Environment.ToneMapper.Agx,
             TonemapExposure = DefaultExposure,
+            AdjustmentEnabled = true,
+            // The soft curve above also greys strong colors; a match, which has no such curve, shows them deep.
+            AdjustmentSaturation = 1.3f,
             SsaoEnabled = true,
             SsaoRadius = 2.2f,
             SsaoIntensity = 1.5f,
@@ -629,6 +632,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
 
     public void Advance(float dt, string moves, string stance = "")
     {
+        Approach(dt);
         if (_mesh == null || _skeleton == null || _player == null)
             return;
         if (Spin)
@@ -718,9 +722,48 @@ internal sealed partial class ForgeStage : SubViewportContainer
         }
     }
 
+    // Where the camera is on its way to: the turn of the figure, and the height and span of what is seen.
+    private (float Yaw, float Y, float Span)? _way;
+
+    /// <summary>Move to a view instead of jumping there. Any hand on the camera stops it.</summary>
+    public void Glide(float yaw, float y = Middle, float span = Whole)
+    {
+        Spin = false;
+        _way = (yaw - 90, y, span);
+    }
+
+    /// <summary>Turn the figure and keep the distance.</summary>
+    public void Turn(float yaw) => Glide(yaw, _way?.Y ?? _aim.Y, _way?.Span ?? _span);
+
+    /// <summary>Be where the camera is going, for a picture.</summary>
+    public void Arrive()
+    {
+        Approach(10);
+        _turntable.RotationDegrees = new(_tilt, _yaw, 0);
+    }
+
+    private void Approach(float dt)
+    {
+        if (_way is not { } way || dt <= 0)
+            return;
+        float near = 1 - MathF.Exp(-9 * dt),
+            turn = MathF.IEEERemainder(way.Yaw - _yaw, 360);
+        bool there = MathF.Abs(turn) < .2f && MathF.Abs(way.Y - _aim.Y) + MathF.Abs(way.Span - _span) + MathF.Abs(_aim.X) + MathF.Abs(_tilt) < .1f;
+        if (there)
+            near = 1;
+        _yaw += turn * near;
+        _tilt *= 1 - near;
+        _aim = _aim.Lerp(new(0, way.Y), near);
+        _span = Mathf.Lerp(_span, way.Span, near);
+        Frame3D();
+        if (there)
+            _way = null;
+    }
+
     public void Look(float yaw, float tilt = 0)
     {
         Spin = false;
+        _way = null;
         _yaw = yaw - 90;
         _tilt = tilt;
     }
@@ -735,6 +778,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
 
     public void FocusOn(float y = Middle, float span = Whole, float x = 0)
     {
+        _way = null;
         _aim = new(x, y);
         _span = span;
         Frame3D();
@@ -744,6 +788,8 @@ internal sealed partial class ForgeStage : SubViewportContainer
     {
         if (input is InputEventMouseMotion m)
         {
+            if (m.ButtonMask.HasFlag(MouseButtonMask.Left) || m.ButtonMask.HasFlag(MouseButtonMask.Right))
+                _way = null;
             if (m.ButtonMask.HasFlag(MouseButtonMask.Left))
             {
                 Spin = false;
@@ -765,6 +811,7 @@ internal sealed partial class ForgeStage : SubViewportContainer
             }
             if (button.ButtonIndex is MouseButton.WheelUp or MouseButton.WheelDown)
             {
+                _way = null;
                 _span = Math.Clamp(
                     _span * (button.ButtonIndex == MouseButton.WheelUp ? .88f : 1.14f),
                     8,

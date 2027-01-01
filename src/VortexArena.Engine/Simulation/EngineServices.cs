@@ -723,10 +723,11 @@ public sealed class EntityService : IEntityService, TraceService.IEntityProvider
     }
 }
 
-/// <summary>The simulation clock (QC time/frametime globals). Driven by <see cref="SimulationLoop"/>.</summary>
-public sealed class GameClock : IGameClock
+/// <summary>The simulation clock (QC time/frametime globals). Driven by <see cref="SimulationLoop"/>, or on a remote
+/// client, which runs no simulation, by the game following the server's time.</summary>
+public sealed class GameClock : ISettableClock
 {
-    public float Time { get; internal set; }
+    public float Time { get; set; }
     public float FrameTime { get; internal set; }
 }
 

@@ -325,6 +325,9 @@ public sealed partial class NetGame : Node3D
     // edict with a hull to slide-and-step. Mirrors PlayerController's spawned entity.
     private Entity? _carrier;
     private EntityMovementStep? _movementStep; // the client predictor adapter (kept so the pre-match freeze mirrors onto it)
+    /// <summary>The clock of a remote client's world. Nothing ticks that world, so each frame sets it to the server's
+    /// time. Null on a listen server, where the simulation runs its own.</summary>
+    private GameClock? _remoteClock;
     private IEngineServices? _world; // the facade the carrier lives in (captured so teardown removes it correctly)
 
     // Accumulated view angles in DEGREES, Quake convention (X = pitch down-positive, Y = yaw, Z = roll) — the
@@ -2885,6 +2888,7 @@ public sealed partial class NetGame : Node3D
     private void BootClientFacade()
     {
         var services = new EngineServices(BuildTestFloor(), _sharedCvars);
+        _remoteClock = services.ClockImpl;
         GameInit.Boot(services);                 // Api.Services = services; + movement/registries
         // Seed weapon balance from whatever cvars are loaded (the menu preloaded the tree into _sharedCvars).
         VortexArena.Common.Gameplay.Weapons.ConfigureAll();
@@ -2899,6 +2903,11 @@ public sealed partial class NetGame : Node3D
         // hooks onto the client process's static chain so prediction stays in lockstep.
         // Apply() is idempotent (MutatorBase.Added guard) — safe to call even if called again later.
         MutatorActivation.Apply();
+        // The server does not send whether these two are on, so this player's own settings decide above, and a guess
+        // against the server's pulls them back at every jump or double tap. Leave both to the server until it does.
+        foreach (MutatorBase mut in Mutators.All)
+            if (mut is WalljumpMutator or DodgingMutator)
+                MutatorActivation.Remove(mut);
     }
 
     /// <summary>
@@ -2914,7 +2923,7 @@ public sealed partial class NetGame : Node3D
         _carrier = SpawnCarrier();
 
         _movementStep = _carrier is not null
-            ? new EntityMovementStep(_carrier)
+            ? new EntityMovementStep(_carrier, _remoteClock)
             {
                 MapWarpzones = _serverWorld?.Warpzones,
                 BrushLiveOriginLookup = _isListenServer ? LookupListenServerBrushOrigin : null,
@@ -7015,6 +7024,8 @@ public sealed partial class NetGame : Node3D
         _renderClock = _clockSync.Clock;
         _snapInterval = _clockSync.SnapInterval;
         _client.RenderNow = _renderClock;
+        if (_remoteClock is not null)
+            _remoteClock.Time = _renderClock;
         if (firstSnapshot)
         {
             // Seed the carrier from the server's authoritative owner state so the predictor's first replay

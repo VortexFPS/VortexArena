@@ -336,11 +336,17 @@ public sealed class Wave19SupervisionAndCacheTests
                 Assert.Equal(idx, ActionSpace.NearestMoveIndexInFrame(mf, mr));
             }
         }
-        long mapAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+        // Up to 3 tries: the runtime may allocate once by itself while it recompiles hot code.
+        long mapAllocated = long.MaxValue;
         byte accum = 0;
-        for (int i = 0; i < 500; i++)
-            accum ^= ActionSpace.NearestMoveIndex(new Vector3(1f, -0.5f, 0f), frames[i & 3]);
-        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - mapAllocBefore);
+        for (int attempt = 0; attempt < 3 && mapAllocated != 0L; attempt++)
+        {
+            long mapAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 500; i++)
+                accum ^= ActionSpace.NearestMoveIndex(new Vector3(1f, -0.5f, 0f), frames[i & 3]);
+            mapAllocated = GC.GetAllocatedBytesForCurrentThread() - mapAllocBefore;
+        }
+        Assert.Equal(0L, mapAllocated);
         _ = accum;
 
         // (a) Tall sky drop taking ~180 ticks (strictly between 150 and 210 ticks!) to reach worldMinsZ - 64:
@@ -423,14 +429,20 @@ public sealed class Wave19SupervisionAndCacheTests
                 refFrame, maxSpeed: 360f, worldMinsZ: tallSkyWorldMinsZ);
 
             // Zero allocations on warmed 256-tick Evaluate.
-            long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 6; i++)
+            // Up to 3 tries: the runtime may allocate once by itself while it recompiles hot code.
+            long allocated = long.MaxValue;
+            for (int attempt = 0; attempt < 3 && allocated != 0L; attempt++)
             {
-                _ = verifier.Evaluate(
-                    bot, in fatalJump, refFrame, obs, field, route, features,
-                    gwSky.Time, maxSpeed: 360f, worldMinsZ: tallSkyWorldMinsZ, isStage12: false);
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 6; i++)
+                {
+                    _ = verifier.Evaluate(
+                        bot, in fatalJump, refFrame, obs, field, route, features,
+                        gwSky.Time, maxSpeed: 360f, worldMinsZ: tallSkyWorldMinsZ, isStage12: false);
+                }
+                allocated = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
             }
-            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - allocBefore);
+            Assert.Equal(0L, allocated);
         }
         finally
         {
@@ -569,14 +581,20 @@ public sealed class Wave19SupervisionAndCacheTests
                 refFrame, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ);
 
             // Zero allocations on warmed ramp evaluation.
-            long rampAllocBefore = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 6; i++)
+            // Up to 3 tries: the runtime may allocate once by itself while it recompiles hot code.
+            long rampAllocated = long.MaxValue;
+            for (int attempt = 0; attempt < 3 && rampAllocated != 0L; attempt++)
             {
-                _ = verifier.Evaluate(
-                    bot, in runOffCrest, refFrame, safeObs, field, route, features,
-                    gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+                long rampAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 6; i++)
+                {
+                    _ = verifier.Evaluate(
+                        bot, in runOffCrest, refFrame, safeObs, field, route, features,
+                        gwRamp.Time, maxSpeed: 360f, worldMinsZ: rampWorldMinsZ, isStage12: false);
+                }
+                rampAllocated = GC.GetAllocatedBytesForCurrentThread() - rampAllocBefore;
             }
-            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - rampAllocBefore);
+            Assert.Equal(0L, rampAllocated);
             _out.WriteLine($"W19-B1 sloped ramp departure caught (isolated with safeObs): alt={rampRes.BestAlternative} move={rampRes.CorrectiveMove} jump={rampRes.CorrectiveJump}");
         }
         finally

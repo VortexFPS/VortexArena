@@ -335,6 +335,12 @@ public interface IGameClock
     float FrameTime { get; }
 }
 
+/// <summary>A clock its owner may set. Gameplay code only reads the time.</summary>
+public interface ISettableClock : IGameClock
+{
+    new float Time { get; set; }
+}
+
 /// <summary>Aggregates the facade so gameplay can reach all services through one ambient handle.</summary>
 public interface IEngineServices
 {

@@ -750,6 +750,31 @@ public sealed partial class Commands
     }
 
     /// <summary>
+    /// Execute one operator-console line (DP <c>Cbuf_Frame_Input</c> → <c>Cbuf_InsertText</c>): split on unquoted
+    /// <c>;</c> via <see cref="VortexArena.Common.Config.ConfigInterpreter.SplitIntoCommands"/> and run each
+    /// statement in order with server-console privilege. Unquoted <c>say hello; world</c> splits into <c>say hello</c>
+    /// and <c>world</c> (matching Xonotic's dedicated console), while <c>say "hello; world"</c> keeps the semicolon.
+    /// </summary>
+    public string ExecuteConsoleLine(string line, Player? caller = null)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return "";
+        List<string> statements = VortexArena.Common.Config.ConfigInterpreter.SplitIntoCommands(line);
+        if (statements.Count == 0)
+            return "";
+        if (statements.Count == 1)
+            return Execute(statements[0], isServerConsole: true, caller: caller).Output;
+        var combined = new StringBuilder();
+        foreach (string statement in statements)
+        {
+            string output = Execute(statement, isServerConsole: true, caller: caller).Output;
+            if (!string.IsNullOrEmpty(output))
+                combined.Append(output);
+        }
+        return combined.ToString();
+    }
+
+    /// <summary>
     /// Tokenize and dispatch one command line (QC <c>tokenize_console</c> → command lookup → handler). The
     /// first token is the command name (case-insensitive). Returns a context carrying the handler output;
     /// <see cref="CommandContext.Output"/> reports "unknown command" if nothing matched. <paramref name="caller"/>

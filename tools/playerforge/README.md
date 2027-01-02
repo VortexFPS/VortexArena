@@ -8,6 +8,7 @@ finished files in `data/core.pk3dir/forge` through the normal virtual filesystem
 | `kit/` | the outfits: hard-surface armour, undersuits, gloves, realistic heads and hair, and the weapon grips. [How to make a kit](kit/README.md) |
 | `wardrobe/` | the civilian clothes and hair fitted from MakeHuman's CC0 collections |
 | `portraits.py` | the small pictures on the roster cards |
+| `thumbs.py` | the pictures on the choice cards: every hairstyle, garment and plate, and the ready bodies, faces and outfits of `people.json` |
 | `references/` | the concept sheets the outfits follow, and the prompts they were made with |
 | `src/VortexArena.Formats/Forge` | reads the files, assembles and paints a design, writes player packs |
 | `game/menu/vortex/forge`, `game/loaders/ForgeSkinShader.cs` | the editor page and the material |
@@ -55,6 +56,20 @@ python tools/playerforge/kit/pack.py kits <every kit>    # outfits, then heads, 
   with one of the prefixes named above, except `harness.py`, which only holds what they share.
 - Heads (`trooper`, `veteran`, `raider`, `scout`, `pilot`, `engineer`, `commander`, `gunner`, `smuggler`) are kits with a helmet slot only: no suit step.
 
+## Make the choice pictures again
+
+After adding or changing an item, or a ready person in `data/core.pk3dir/forge/people.json`. The game takes the pictures
+itself; name groups (`hair shoes faces`) to make only those.
+
+```sh
+python tools/playerforge/thumbs.py shots <folder> [group...]   # writes <folder>/shots-*.txt
+bash tools/quiet-run.sh --menu-screen "vortex:forge/@<folder>/shots-0.txt" --quit-after-seconds 400   # one run for each list
+python tools/playerforge/thumbs.py sheet <folder> [group...]   # all of them on one picture, to look over
+python tools/playerforge/thumbs.py finish <folder>             # data/core.pk3dir/forge/thumbs/*.webp
+```
+
+An item without a picture still works: its card shows the name alone. A unit test lists the missing ones.
+
 ## Rebuild the human wardrobe
 
 Use the [MPFB data tree](https://github.com/makehumancommunity/mpfb2/tree/30c159e4632ce72a6c0c6ec9650987cf432608cc/src/mpfb/data)
@@ -70,7 +85,7 @@ Install `wardrobe/requirements.txt` and run these in order. The first step fits 
 that every joint of the body lies on the rig's (`fit.py`), rounds the outlines (`curve.py`), and gives cloth without folds
 of its own some, as relief (`folds.py`). `--shapes` leaves out all pictures, `--relief` all but those of the relief. The
 second step finds whole garments by connected components, so separate items keep their UV seams, skin weights and shape
-controls. Items named in `wardrobe/spare.txt` are offered last and never chosen at random.
+controls. Items named in `wardrobe/spare.txt` are offered last and never chosen at random; those marked `twin of` look like another item and are only kept for designs that wear them.
 
 ```sh
 python tools/playerforge/wardrobe/human.py "$MPFB_DATA" "$SYSTEM" "$EXTRAS"

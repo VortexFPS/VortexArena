@@ -62,9 +62,8 @@ internal sealed partial class ForgePage
                 Name = name[..Math.Min(name.Length, 24)],
                 Parts = { ["Body"] = "human", ["Moves"] = "Quick" },
             };
-            _tab = 9;
-            _stage.FocusOn();
-            _stage.Look(20);
+            Open(Layers);
+            Aim("");
             _pending = true;
             RenderPanel();
             _status.Text =

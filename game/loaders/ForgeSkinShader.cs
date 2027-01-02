@@ -107,6 +107,12 @@ vec3 dye(vec3 c) {
     return c * (1.0 - 0.45 * red) + vec3(0.05, 0.12, 0.0) * blue;
 }
 
+// The same colour where it covers most of a player: as strong as it can be and still show folds and lamps.
+vec3 team_paint(vec3 c) {
+    float red = smoothstep(0.3, 0.9, c.r - max(c.g, c.b)), blue = smoothstep(0.3, 0.9, c.b - max(c.r, c.g));
+    return c * (1.0 - 0.38 * red) + vec3(0.015, 0.07, 0.0) * blue;
+}
+
 // The normal map. Close up, where a texel covers several pixels, a cubic filter: the straight one draws the wall of
 // every slanted groove as a flight of steps.
 vec2 relief(vec2 uv) {
@@ -145,20 +151,25 @@ void surface(vec2 uv, vec3 t, vec3 b, vec3 n, out vec3 albedo, out vec3 nrm, out
     albedo = paint(uv);
     if (has_shirt) { albedo += texture(shirt_mask, uv).r * shirt_color; }
     if (has_pants) {
-        vec2 mark = texture(pants_mask, uv).rg;
+        vec3 mark = texture(pants_mask, uv).rgb;
         albedo += mark.r * dye(pants_color);
         // In team play both player colours are the team's; then the marked panels show it too.
         vec3 apart = abs(shirt_color - pants_color);
         if (apart.r + apart.g + apart.b < 0.01 && pants_color.r + pants_color.g + pants_color.b > 0.01) {
             // The lower half of the mask is the rest of the armour: the same lights and darks in the team's hue. Pale
             // paint goes darker and stronger, or a red team would wear pink.
-            vec3 team = dye(pants_color);
+            vec3 team = dye(pants_color), own = albedo;
             // Dark paint comes up a little, or a graphite team mate would show his side on one shoulder only.
             float light = dot(albedo, vec3(0.3, 0.55, 0.15)), pale = smoothstep(0.08, 0.4, light);
             vec3 leaning = mix(vec3(1.0), team / max(dot(team, vec3(0.3, 0.55, 0.15)), 0.05), 0.68 + 0.17 * pale);
             albedo = mix(albedo, (light / (1.0 + 4.4 * light) + 0.012) * leaning, min(mark.g * 2.7, 1.0));
             // Their own paint is a middle tone: what is lighter or darker than that is wear and shade, and stays.
             albedo = mix(albedo, team * clamp(0.62 + 0.9 * light, 0.62, 0.95), max(mark.g * 2.0 - 1.0, 0.0));
+            // An outfit with a team scheme says itself how light its team colour is, as a square root. What is not in
+            // that colour goes graphite there, so that no other colour speaks against it.
+            vec3 graphite = mix(vec3(light), own, 0.1) / (1.0 + 5.0 * light) + 0.006;
+            vec3 banded = mix(mix(own, graphite, min(mark.g * 2.0, 1.0)), team_paint(pants_color) * mark.b * mark.b, max(mark.g * 2.0 - 1.0, 0.0));
+            albedo = mix(albedo, banded, smoothstep(0.004, 0.02, mark.b));
         }
     }
     orm = texture(orm_tex, uv).rgb;

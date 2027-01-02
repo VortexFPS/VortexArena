@@ -97,6 +97,8 @@ internal sealed partial class HeroPreview : Node, IPosableHero
             ReflectedLightSource = Godot.Environment.ReflectionSource.Sky,
             TonemapMode = Godot.Environment.ToneMapper.Agx,
             TonemapExposure = 1.25f,
+            AdjustmentEnabled = true,
+            AdjustmentSaturation = 1.3f, // As in the Player Forge: the soft curve greys strong colors.
         });
         _camera = new Camera3D { Fov = Lens, Near = 8f, Far = 1200f, Environment = env };
         _view.AddChild(_camera);

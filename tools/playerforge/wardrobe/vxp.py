@@ -11,15 +11,18 @@ from scipy.ndimage import gaussian_filter
 
 DATA = Path(__file__).resolve().parents[3] / "data/core.pk3dir"
 OUT = Path(os.environ.get("FORGE_OUT") or DATA / "forge")
-# Items to offer last and to leave out of random designs, one per line: its name, then why.
-SPARE = {
-    line.split()[0] for line in (Path(__file__).parent / "spare.txt").read_text().splitlines() if line.strip()
-}
+# Items to offer last and to leave out of random designs, one per line: its name, then why. "twin of ..." is one that
+# looks like another and is not offered at all; designs that wear it keep it.
+SPARE = dict(
+    line.split(maxsplit=1) for line in (Path(__file__).parent / "spare.txt").read_text().splitlines() if line.strip()
+)
 
 
 def entry(name, title):
     """An item as `wardrobe.json` lists it."""
-    return [name, title, "spare"] if name in SPARE else [name, title]
+    if name not in SPARE:
+        return [name, title]
+    return [name, title, "twin" if SPARE[name].startswith("twin of ") else "spare"]
 
 
 def texture(name, image, size=768):

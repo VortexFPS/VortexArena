@@ -182,7 +182,7 @@ public sealed class ForgeCatalog
             "Markings",
         ],
         ["Armor"] = ["Undersuit", .. ForgeKit.Slots],
-        ["Team"] = [.. Signals, "Badge place"],
+        ["Team"] = ["Team coverage", .. Signals, "Badge place"],
     };
 
     public ForgeCatalog(VirtualFileSystem vfs)
@@ -514,6 +514,7 @@ public sealed class ForgeCatalog
             "Splinter",
             "Racing stripe"
         );
+        Items["Team coverage"] = ForgeLook.Coverages.Select(x => new[] { x.Name, x.Name }).ToList();
         Add("Finish", "Matte", "Satin", "Lacquer", "Brushed metal");
         Add("Under top", "Training", "Long sleeve", "High collar");
         Add("Under bottom", "Sprint", "Cycling", "Leggings");
@@ -657,7 +658,7 @@ public sealed class ForgeCatalog
                 ["Brows"] = "eyebrow004",
                 ["Top"] = "female_casualsuit01__top",
                 ["Bottom"] = "female_casualsuit01__bottom",
-                ["Shoes"] = "toigo_ankle_boots_female",
+                ["Shoes"] = "shoes05",
                 ["Socks"] = "Crew",
                 ["Moves"] = "Quick",
                 ["Under top"] = "Training",
@@ -666,13 +667,13 @@ public sealed class ForgeCatalog
             Colors =
             {
                 ["Top"] = "7a3b34",
-                ["Shoes"] = "4a3426",
-                ["Under top"] = "2b2f36",
-                ["Under bottom"] = "2b2f36",
+                ["Under top"] = ForgeLook.Shirt,
+                ["Under bottom"] = ForgeLook.Shorts,
             },
         };
         foreach (string slot in Signals.Where(civilian.Team.Contains))
             civilian.Parts[slot] = "On";
+        civilian.Parts["Stance"] = "Easy"; // somebody in a T-shirt does not wait for a fight with empty hands
         Presets.Add(Civilian, civilian);
         _him = civilian.Copy();
         _him.Shape["Build"] = 90;
@@ -686,7 +687,7 @@ public sealed class ForgeCatalog
                 ("Hair", "short04"),
                 ("Top", "male_casualsuit06__top"),
                 ("Bottom", "male_casualsuit06__bottom"),
-                ("Shoes", "toigo_ankle_boots_male"),
+                ("Shoes", "shoes06"),
             }
         )
             _him.Parts[slot] = id;
@@ -702,6 +703,9 @@ public sealed class ForgeCatalog
     /// <summary>Whether an item of the wardrobe is one to offer last and to leave out of a random design: a costume, or
     /// cruder than the others (tools/playerforge/wardrobe/spare.txt says why).</summary>
     public static bool Spare(string[] item) => item.Length > 2;
+
+    /// <summary>Whether an item looks the same as another one, and is only there for designs that already wear it.</summary>
+    public static bool Twin(string[] item) => item.Length > 2 && item[2] == "twin";
 
     /// <summary>Whether something from the wardrobe was cut for this build. All of it can be worn by everybody.</summary>
     public static bool CutFor(ForgeDesign d, string id)

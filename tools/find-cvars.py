@@ -381,9 +381,11 @@ def grouped(cvars: dict[str, Cvar]) -> dict[str, list[Cvar]]:
 
 
 # Group display order.
-ORDER = ["g_", "sv_", "cl_", "hud_panel", "hud", "crosshair", "bot_", "snd",
+# Use group_for's actual keys. Otherwise the trailing groups follow filesystem traversal order.
+ORDER = ["g_", "hud_panel", "hud", "crosshair", "snd",
          "r", "menu", "vid", "con", "net", "m", "sys", "music", "prvm", "gl",
-         "scr", "in", "joy", "_ (private/internal)", "(bare / no prefix)"]
+         "scr", "in", "joy", "_ (private/internal)", "(bare / no prefix)",
+         "cl", "sv", "chase", "bot", "capturevideo"]
 
 
 def order_key(g: str) -> int:

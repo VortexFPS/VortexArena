@@ -10,7 +10,11 @@ namespace VortexArena.Legacy;
 /// </summary>
 public static class LegacySoundGain
 {
-    private const float Silent = 0.0001f, Loudest = 4f;
+    public const float SilentThreshold = 0.0001f;
+    private const float Loudest = 4f;
+
+    /// <summary>True when a linear gain is at or below the mute threshold (or non-finite) and playback should be skipped/stopped.</summary>
+    public static bool IsSilent(float gain) => !(gain > SilentThreshold);
 
     private static readonly string[] ChannelCvars =
     {
@@ -28,7 +32,7 @@ public static class LegacySoundGain
     }
 
     /// <summary>The same gain in decibels, as a player takes it: silence is -80, and nothing is louder than four times.</summary>
-    public static float Decibels(float gain) => gain > Silent ? 20f * MathF.Log10(MathF.Min(gain, Loudest)) : -80f;
+    public static float Decibels(float gain) => !IsSilent(gain) ? 20f * MathF.Log10(MathF.Min(gain, Loudest)) : -80f;
 
     /// <summary>A cvar's number, or <paramref name="fallback"/> when it is missing, empty or not finite.</summary>
     public static float Cvar(ICvarService cvars, string name, float fallback) =>

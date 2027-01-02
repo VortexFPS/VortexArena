@@ -8,8 +8,7 @@ namespace VortexArena.Net;
 /// Fixed-capacity ring buffer of sequence-numbered <see cref="InputCommand"/>s the client has issued
 /// but the server has not yet acknowledged — the input-frame ring buffer called out in the networking
 /// spec (analogue of the engine's <c>CL_MAX_USERCMDS</c> history that <c>getinputstate</c> walks in
-/// <c>cl_player.qc</c>). Capacity is a power of two (mask indexing) and matches
-/// <c>CL_MAX_USERCMDS = 128</c> by default.
+/// <c>cl_player.qc</c>). Capacity is a power of two (mask indexing).
 ///
 /// Allocation discipline: one array allocated up front, commands stored by value, no per-frame
 /// allocation. The client pushes one command per tick and sends a redundant tail of recent commands
@@ -17,8 +16,13 @@ namespace VortexArena.Net;
 /// </summary>
 public sealed class PredictionBuffer
 {
-    /// <summary>Must be a power of two and equal the engine's CL_MAX_USERCMDS (csqcmodel/common.qh).</summary>
-    public const int Capacity = 128;
+    /// <summary>
+    /// A power of two. The engine's CL_MAX_USERCMDS is 128, but it stores one command per datagram, while this
+    /// stores one per drawn frame: 128 of those are only 256 ms at 500 frames per second. With more in flight, the
+    /// oldest are overwritten, every prediction misses their movement and the player jumps with each snapshot.
+    /// 512 holds a full second at that rate.
+    /// </summary>
+    public const int Capacity = 512;
     private const int Mask = Capacity - 1;
 
     private readonly InputCommand[] _commands = new InputCommand[Capacity];
@@ -112,6 +116,7 @@ public struct PredictedState
     public Vector3 Origin;
     public Vector3 Velocity;
     public bool OnGround;
+    public Common.Physics.LedgeMotion Ledge;
     /// <summary>True while the predicted player is riding the snapshot's moving <c>Solid.Bsp</c> ground brush.</summary>
     public bool OnGroundMover;
     /// <summary>Cumulative carry displacement applied to the rider during the current replay.</summary>
@@ -386,6 +391,7 @@ public sealed class Reconciler
             && serverState.Origin == _incBaseState.Origin
             && serverState.Velocity == _incBaseState.Velocity
             && serverState.WarpFrame == _incBaseState.WarpFrame
+            && serverState.Ledge == _incBaseState.Ledge
             && serverState.OnGround == _incBaseState.OnGround
             && serverState.OnGroundMover == _incBaseState.OnGroundMover
             && serverState.MoverCarryOffset == _incBaseState.MoverCarryOffset)

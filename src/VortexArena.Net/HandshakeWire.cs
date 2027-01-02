@@ -44,7 +44,13 @@ public static class HandshakeWire
         /// <summary>The client understands <c>NetControl.RelayTimeline</c> and drives a relay viewer's control bar
         /// from it (<see cref="VortexArena.Net.Relay.RelayTimelineWire"/>).</summary>
         RelayTimeline = 1,
+
+        /// <summary>The client understands <c>NetControl.MapPackageInfo</c> (<see cref="MapPackageWire"/>) and can
+        /// automatically download a missing map <c>.pk3</c> over HTTPS on join.</summary>
+        MapPackageInfo = 2,
     }
+
+    private const ClientFeatures KnownClientFeatures = ClientFeatures.RelayTimeline | ClientFeatures.MapPackageInfo;
 
     /// <summary>[T80] The accept's flag byte (after the warpzone key). Only a replay host or relay writes it.</summary>
     [Flags]
@@ -69,7 +75,7 @@ public static class HandshakeWire
     {
         if (r.BadRead || r.Remaining < 1) return ClientFeatures.None;
         int v = r.ReadByte();
-        return r.BadRead ? ClientFeatures.None : (ClientFeatures)(v & (int)ClientFeatures.RelayTimeline);
+        return r.BadRead ? ClientFeatures.None : (ClientFeatures)(v & (int)KnownClientFeatures);
     }
 
     /// <summary>Longest redirect address accepted from a server. A host:port is far shorter; the cap only keeps a

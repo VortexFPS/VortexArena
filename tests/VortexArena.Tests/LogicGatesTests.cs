@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -42,7 +43,7 @@ public sealed class LogicGatesTests
     private TestFacade Boot()
     {
         _f = new TestFacade();
-        Api.Services = _f;
+        GameInit.Boot(_f);                 // registers the map entities, whichever test runs first
         MapMover.ClearIndex();             // the targetname index is a process-global static
         LogicGates.MagicEars = null;       // reset the magicear linked list across tests
         LogicGates.GameStartTime = 0f;     // reset the gamestart clock across tests

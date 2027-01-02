@@ -40,31 +40,40 @@ public class RaceOvertimePenaltyTests
     [Fact]
     public void PenaltyZone_FreezesRacerThenReleases()
     {
+        var previous = Api.Services;
         var es = Facade();
         var race = new Race();
         race.Activate();
-        var p = NewPlayer();
-        race.AddPlayer(p);
-        p.MoveType = MoveType.Walk;
-        p.Velocity = new Vector3(400, 0, 0);
+        try
+        {
+            var p = NewPlayer();
+            race.AddPlayer(p);
+            p.MoveType = MoveType.Walk;
+            p.Velocity = new Vector3(400, 0, 0);
 
-        SetTime(es, 10f);
-        race.SetPenalty(p, 3f); // QC race: freeze until time + 3
-        Assert.True(race.IsPenalized(p));
-        Assert.Equal(Vector3.Zero, p.Velocity);     // frozen
-        Assert.Equal(MoveType.None, p.MoveType);
+            SetTime(es, 10f);
+            race.SetPenalty(p, 3f); // QC race: freeze until time + 3
+            Assert.True(race.IsPenalized(p));
+            Assert.Equal(Vector3.Zero, p.Velocity);     // frozen
+            Assert.Equal(MoveType.None, p.MoveType);
 
-        // Still inside the penalty window → stays frozen.
-        SetTime(es, 12f);
-        race.Tick(12f);
-        Assert.True(race.IsPenalized(p));
-        Assert.Equal(MoveType.None, p.MoveType);
+            // Still inside the penalty window → stays frozen.
+            SetTime(es, 12f);
+            race.Tick(12f);
+            Assert.True(race.IsPenalized(p));
+            Assert.Equal(MoveType.None, p.MoveType);
 
-        // Past the penalty → released (movement restored).
-        SetTime(es, 14f);
-        race.Tick(14f);
-        Assert.False(race.IsPenalized(p));
-        Assert.Equal(MoveType.Walk, p.MoveType);
+            // Past the penalty → released (movement restored).
+            SetTime(es, 14f);
+            race.Tick(14f);
+            Assert.False(race.IsPenalized(p));
+            Assert.Equal(MoveType.Walk, p.MoveType);
+        }
+        finally
+        {
+            race.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -74,18 +83,27 @@ public class RaceOvertimePenaltyTests
     [Fact]
     public void PenaltyZone_Qualifying_AccumulatesNoFreeze()
     {
+        var previous = Api.Services;
         var es = Facade();
         Api.Cvars.Set("g_race_qualifying", "1");
         var race = new Race();
         race.Activate();
-        var p = NewPlayer();
-        race.AddPlayer(p);
-        p.MoveType = MoveType.Walk;
+        try
+        {
+            var p = NewPlayer();
+            race.AddPlayer(p);
+            p.MoveType = MoveType.Walk;
 
-        race.SetPenalty(p, 4f);
-        Assert.False(race.IsPenalized(p));            // no freeze in qualifying
-        Assert.Equal(MoveType.Walk, p.MoveType);
-        Assert.Equal(4f, race.PenaltyAccumulatorOf(p));
+            race.SetPenalty(p, 4f);
+            Assert.False(race.IsPenalized(p));            // no freeze in qualifying
+            Assert.Equal(MoveType.Walk, p.MoveType);
+            Assert.Equal(4f, race.PenaltyAccumulatorOf(p));
+        }
+        finally
+        {
+            race.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -95,30 +113,39 @@ public class RaceOvertimePenaltyTests
     [Fact]
     public void Overtime_LapLimitWithUnfinished_StartsSuddenDeath()
     {
+        var previous = Api.Services;
         var es = Facade(); // laps_limit = 2
         var race = new Race();
         race.Activate();
-        var fast = NewPlayer();
-        var slow = NewPlayer();
-        race.AddPlayer(fast);
-        race.AddPlayer(slow);
+        try
+        {
+            var fast = NewPlayer();
+            var slow = NewPlayer();
+            race.AddPlayer(fast);
+            race.AddPlayer(slow);
 
-        // fast racer completes 2 laps (crossing the finish line three times: start, lap1, lap2). The first
-        // crossing must be at t>0 so the lap timer (race_movetime baseline) is non-zero.
-        SetTime(es, 1f); race.CrossCheckpoint(fast, 0, true);  // start lap 1
-        SetTime(es, 11f); race.CrossCheckpoint(fast, 0, true); // close lap 1
-        SetTime(es, 21f); race.CrossCheckpoint(fast, 0, true); // close lap 2 → hits the limit (FinishRacer)
+            // fast racer completes 2 laps (crossing the finish line three times: start, lap1, lap2). The first
+            // crossing must be at t>0 so the lap timer (race_movetime baseline) is non-zero.
+            SetTime(es, 1f); race.CrossCheckpoint(fast, 0, true);  // start lap 1
+            SetTime(es, 11f); race.CrossCheckpoint(fast, 0, true); // close lap 1
+            SetTime(es, 21f); race.CrossCheckpoint(fast, 0, true); // close lap 2 → hits the limit (FinishRacer)
 
-        race.CheckWinningCondition();
-        Assert.False(race.MatchEnded);   // not everyone finished → run on
-        Assert.True(race.SuddenDeath);   // sudden-death overtime latched
+            race.CheckWinningCondition();
+            Assert.False(race.MatchEnded);   // not everyone finished → run on
+            Assert.True(race.SuddenDeath);   // sudden-death overtime latched
 
-        // The slow racer eventually finishes too → now the match ends.
-        SetTime(es, 31f); race.CrossCheckpoint(slow, 0, true);
-        SetTime(es, 41f); race.CrossCheckpoint(slow, 0, true);
-        SetTime(es, 51f); race.CrossCheckpoint(slow, 0, true);
-        race.CheckWinningCondition();
-        Assert.True(race.MatchEnded);
+            // The slow racer eventually finishes too → now the match ends.
+            SetTime(es, 31f); race.CrossCheckpoint(slow, 0, true);
+            SetTime(es, 41f); race.CrossCheckpoint(slow, 0, true);
+            SetTime(es, 51f); race.CrossCheckpoint(slow, 0, true);
+            race.CheckWinningCondition();
+            Assert.True(race.MatchEnded);
+        }
+        finally
+        {
+            race.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     /// <summary>
@@ -128,26 +155,35 @@ public class RaceOvertimePenaltyTests
     [Fact]
     public void TeamRace_LapsAddUpToTeam()
     {
+        var previous = Api.Services;
         var es = Facade();
         Api.Cvars.Set("g_race_teams", "2");
         Api.Cvars.Set("g_race_laps_limit", "0"); // no lap limit so nobody "finishes" early
         var race = new Race();
         race.Activate();
-        Assert.True(race.TeamGame);
+        try
+        {
+            Assert.True(race.TeamGame);
 
-        var r1 = NewPlayer(Teams.Red);
-        var r2 = NewPlayer(Teams.Red);
-        race.AddPlayer(r1);
-        race.AddPlayer(r2);
+            var r1 = NewPlayer(Teams.Red);
+            var r2 = NewPlayer(Teams.Red);
+            race.AddPlayer(r1);
+            race.AddPlayer(r2);
 
-        // r1 closes one lap (first crossing at t>0 so the lap timer baseline is non-zero).
-        SetTime(es, 1f); race.CrossCheckpoint(r1, 0, true);
-        SetTime(es, 11f); race.CrossCheckpoint(r1, 0, true);
-        // r2 closes one lap.
-        SetTime(es, 1f); race.CrossCheckpoint(r2, 0, true);
-        SetTime(es, 13f); race.CrossCheckpoint(r2, 0, true);
+            // r1 closes one lap (first crossing at t>0 so the lap timer baseline is non-zero).
+            SetTime(es, 1f); race.CrossCheckpoint(r1, 0, true);
+            SetTime(es, 11f); race.CrossCheckpoint(r1, 0, true);
+            // r2 closes one lap.
+            SetTime(es, 1f); race.CrossCheckpoint(r2, 0, true);
+            SetTime(es, 13f); race.CrossCheckpoint(r2, 0, true);
 
-        Assert.Equal(2, VortexArena.Common.Gameplay.Scoring.GameScores.TeamScore(
-            Teams.Red, VortexArena.Common.Gameplay.Scoring.GameScores.TeamSlotSecondary));
+            Assert.Equal(2, VortexArena.Common.Gameplay.Scoring.GameScores.TeamScore(
+                Teams.Red, VortexArena.Common.Gameplay.Scoring.GameScores.TeamSlotSecondary));
+        }
+        finally
+        {
+            race.Deactivate();
+            Api.Services = previous;
+        }
     }
 }

@@ -94,6 +94,21 @@ public static class ScoreboardBlock
         return h;
     }
 
+    /// <summary>
+    /// Resolve the scoreboard ping (ms) for a connected human from ENet's transport RTT and the server's
+    /// gameplay-measured RTT (<c>MeasuredRtt</c>, which includes client <c>net_fakelag</c> delay queues that sit
+    /// above ENet's UDP ping/pong). Returns -1 when neither estimate is available.
+    /// </summary>
+    public static int EffectivePingMs(int transportPingMs, bool hasMeasuredRtt, float measuredRttSeconds)
+    {
+        int measuredMs = hasMeasuredRtt && float.IsFinite(measuredRttSeconds)
+            ? System.Math.Max(0, (int)System.MathF.Round(measuredRttSeconds * 1000f))
+            : -1;
+        if (transportPingMs < 0)
+            return measuredMs;
+        return measuredMs > transportPingMs ? measuredMs : transportPingMs;
+    }
+
     /// <summary>Gather the wire rows for a set of players (server side), keyed by a caller-supplied net id. The
     /// row also captures the player's display name (<see cref="Entity.NetName"/>) + team for the client's entcs
     /// slice (see <see cref="ScoreRowWire"/>).</summary>

@@ -33,6 +33,26 @@ public class ServerClientCommandsTests
         => new() { NetName = name, Flags = EntFlags.Client, PlayerId = 1 };
 
     [Fact]
+    public void ServerConsole_CanTuneAndResetPushSpeed_ButAPlayerCannot()
+    {
+        const string name = "sv_player_softcollision_pushspeed";
+        var world = new GameWorld(new CollisionWorld())
+        {
+            ConfigReader = path => path == "vortex-common.cfg" ? "set sv_gravity 730" : null
+        };
+        world.Boot("dm", applyStartupOverrides: c => c.Set("sv_gravity", "600"));
+        Assert.Contains("250", world.Commands.Execute(name, isServerConsole: true).Output);
+        world.Commands.Execute($"{name} 100", isServerConsole: true);
+        world.Commands.Execute($"cvar_reset {name}", isServerConsole: false, caller: NewCaller());
+        Assert.Equal("100", Cvars.String(name));
+        world.Commands.Execute($"cvar_reset {name}", isServerConsole: true);
+        Assert.Equal("250", Cvars.String(name));
+        Assert.Equal("600", Cvars.String("sv_gravity"));
+        world.Commands.Execute("cvar_reset sv_gravity", isServerConsole: true);
+        Assert.Equal("730", Cvars.String("sv_gravity"));
+    }
+
+    [Fact]
     public void HereCrosshair_PublishesVisibleMarkerAndDirectedBotGoal()
     {
         var world = NewWorld();
@@ -875,5 +895,52 @@ public class ServerClientCommandsTests
         int after = Api.Entities.FindByClass("monster").Count(e => MonsterAI.StateOf(e) is not null);
         Assert.Contains("You can't spawn monsters while driving a vehicle", ctx.Output);
         Assert.Equal(before, after); // gated → nothing spawned
+    }
+
+    [Fact]
+    public void Exec_RunsConfigCvarsAndServerCommands_AndSupportsMissingCfgExtension()
+    {
+        var world = NewWorld();
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["physicsSamual.cfg"] = "sv_gravity 800\nsv_maxspeed 420\nsv_jumpvelocity 300\n",
+            ["custom.cfg"] = "exec physicsSamual\nset sv_gravity 730\ngametype ctf\n",
+        };
+        world.Commands.ExecConfigReader = p => files.TryGetValue(p, out string? txt) ? txt : null;
+
+        CommandContext ctx = world.Commands.Execute("exec custom", isServerConsole: true);
+        Assert.Contains("exec: ran custom.cfg", ctx.Output);
+        Assert.Equal(730f, world.Services.Cvars.GetFloat("sv_gravity"));
+        Assert.Equal(420f, world.Services.Cvars.GetFloat("sv_maxspeed"));
+        Assert.Equal(300f, world.Services.Cvars.GetFloat("sv_jumpvelocity"));
+        Assert.Equal("ctf", world.Services.Cvars.GetString("gametype"));
+    }
+
+    [Fact]
+    public void Exec_RejectsPlayersAndUnsafePaths()
+    {
+        var world = NewWorld();
+        world.Commands.ExecConfigReader = _ => "sv_gravity 100\n";
+
+        float beforeGravity = world.Services.Cvars.GetFloat("sv_gravity");
+        CommandContext playerCtx = world.Commands.Execute("exec physicsSamual.cfg", isServerConsole: false, caller: NewCaller());
+        Assert.Contains("Unknown command", playerCtx.Output);
+        Assert.Equal(beforeGravity, world.Services.Cvars.GetFloat("sv_gravity"));
+
+        foreach (string bad in new[] { "../secret.cfg", "/etc/passwd", @"C:\secret.cfg", "sub/../a.cfg" })
+        {
+            CommandContext badCtx = world.Commands.Execute($"exec {bad}", isServerConsole: true);
+            Assert.Contains("invalid config path", badCtx.Output);
+        }
+    }
+
+    [Fact]
+    public void ScoreboardBlock_EffectivePingMs_ReflectsMeasuredRttWhenHigherThanTransport()
+    {
+        Assert.Equal(-1, VortexArena.Net.ScoreboardBlock.EffectivePingMs(-1, hasMeasuredRtt: false, 0f));
+        Assert.Equal(32, VortexArena.Net.ScoreboardBlock.EffectivePingMs(32, hasMeasuredRtt: true, 0.025f));
+        Assert.Equal(135, VortexArena.Net.ScoreboardBlock.EffectivePingMs(32, hasMeasuredRtt: true, 0.135f));
+        Assert.Equal(80, VortexArena.Net.ScoreboardBlock.EffectivePingMs(-1, hasMeasuredRtt: true, 0.080f));
+        Assert.Equal(40, VortexArena.Net.ScoreboardBlock.EffectivePingMs(40, hasMeasuredRtt: true, float.NaN));
     }
 }

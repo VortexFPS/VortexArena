@@ -180,6 +180,13 @@ public sealed partial class Commands
     public Func<string>? ContentRescanHandler { get; set; }
 
     /// <summary>
+    /// Optional reader the host wires for server-console / rcon <c>exec &lt;file.cfg&gt;</c>: reads a safe relative
+    /// config path from the writable gamedir first, then the mounted VFS. Falls back to
+    /// <see cref="GameWorld.ConfigReader"/> when unwired.
+    /// </summary>
+    public Func<string, string?>? ExecConfigReader { get; set; }
+
+    /// <summary>
     /// E6: the authoritative editing session, when the editor gametype has one open. Set by the host; null in
     /// every other mode, which is what makes <c>editor_op</c> inert outside an editing session.
     /// </summary>
@@ -900,6 +907,7 @@ public sealed partial class Commands
         Register("set", "set <cvar> <value> — set a console variable", CmdSet);
         Register("seta", "seta <cvar> <value> — set + archive a console variable", CmdSet);
         Register("cvar", "cvar <name> [value] — get or set a console variable", CmdCvar);
+        Register("cvar_reset", "cvar_reset <name> — restore a server variable to its default", CmdCvarReset);
         Register("toggle", "toggle <cvar> [a b ...] — cycle a cvar through values (default 0/1)", CmdToggle);
 
         // ---- match flow (QC GameCommand restart/endmatch/reducematchtime/extendmatchtime) ----
@@ -949,6 +957,8 @@ public sealed partial class Commands
         // remote client asking a server to re-read its filesystem has no legitimate use.
         Register("fs_rescan", "fs_rescan — re-read the content search path (pick up newly added .pk3 packs)",
             CmdFsRescan);
+        Register("exec", "exec <file.cfg> — execute a config script on the server (server console / rcon only)",
+            CmdExec);
 
         // ---- match flow (QC GameCommand allready/resetmatch/gametype/cointoss) ----
         Register("allready", "allready — end warmup and start the match now", CmdAllReady);
@@ -1202,6 +1212,17 @@ public sealed partial class Commands
             return true;
         }
         ctx.Print($"\"{name}\" is \"{Cvars.String(name)}\"");
+        return true;
+    }
+
+    private bool CmdCvarReset(CommandContext ctx)
+    {
+        if (ctx.ArgCount != 2)
+            ctx.Print("usage: cvar_reset <name>");
+        else if (!_world.Services.CvarsImpl.Has(ctx.Arg(1)))
+            ctx.Print($"Unknown cvar \"{ctx.Arg(1)}\"");
+        else
+            _world.Services.CvarsImpl.ResetToDefault(ctx.Arg(1));
         return true;
     }
 
@@ -1639,6 +1660,101 @@ public sealed partial class Commands
             return true;
         }
         ctx.Print(ContentRescanHandler());
+        return true;
+    }
+
+    private static bool IsSafeExecPath(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return false;
+        if (raw.StartsWith('/') || raw.StartsWith('\\') || raw.Contains(':'))
+            return false;
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            if (c < 0x20 || c == '\0')
+                return false;
+        }
+        string[] parts = raw.Replace('\\', '/').Split('/');
+        for (int i = 0; i < parts.Length; i++)
+            if (parts[i] is ".." or ".")
+                return false;
+        return true;
+    }
+
+    private bool CmdExec(CommandContext ctx)
+    {
+        if (ctx.ArgCount < 2)
+        {
+            ctx.Print("usage: exec <file.cfg>");
+            return true;
+        }
+
+        string requested = ctx.Arg(1).Trim();
+        if (!IsSafeExecPath(requested))
+        {
+            ctx.Print($"exec: invalid config path '{requested}'");
+            return true;
+        }
+
+        Func<string, string?>? reader = ExecConfigReader ?? _world.ConfigReader;
+        if (reader is null)
+        {
+            ctx.Print("exec: no config filesystem is wired to this server.");
+            return true;
+        }
+
+        string? SafeRead(string path)
+        {
+            if (!IsSafeExecPath(path))
+                return null;
+            string norm = path.Replace('\\', '/');
+            string? text = reader(norm);
+            if (text is null && !norm.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                text = reader(norm + ".cfg");
+            return text;
+        }
+
+        string target = requested.Replace('\\', '/');
+        if (reader(target) is null && !target.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) && reader(target + ".cfg") is not null)
+            target += ".cfg";
+
+        var interp = new VortexArena.Common.Config.ConfigInterpreter(_world.Services.Cvars, SafeRead);
+        VortexArena.Common.Config.ServerSlots.RegisterCommand(interp);
+        int commandsRun = 0;
+        interp.HostCommandHandler = (cmdName, fullLine) =>
+        {
+            if (cmdName.Equals("exec", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("set", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("seta", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("set_temp", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("seta_temp", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("setp", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("alias", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("unalias", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("unset", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("cvar_reset", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("reset", StringComparison.OrdinalIgnoreCase)
+                || cmdName.Equals("maxplayers", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!_commands.ContainsKey(cmdName))
+                return false;
+
+            CommandContext sub = Execute(fullLine, isServerConsole: true, caller: ctx.Caller);
+            if (!string.IsNullOrEmpty(sub.Output))
+                ctx.Print(sub.Output);
+            commandsRun++;
+            return true;
+        };
+
+        if (!interp.ExecuteFile(target))
+        {
+            ctx.Print($"exec: couldn't exec '{requested}'");
+            return true;
+        }
+
+        ctx.Print($"exec: ran {target} ({interp.CvarsAssigned} cvars, {commandsRun} commands)");
         return true;
     }
 

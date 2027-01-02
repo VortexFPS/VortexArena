@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using Conductor.Protocol;
 using Godot;
 using VortexArena.Common.Gameplay;
 using VortexArena.Common.Services;
@@ -87,6 +92,38 @@ public sealed class ServerEntry
 
     /// <summary>The build-parity hash the server reported, or 0 when it isn't a VortexArena server.</summary>
     public uint BuildParity;
+
+    /// <summary>Stable Conductor server identifier when listed by Conductor, or empty when unknown.</summary>
+    public string ServerId = "";
+
+    /// <summary>Secondary address for a row merged across LAN + WAN (e.g. the public WAN address when
+    /// <see cref="Address"/> holds the direct LAN endpoint), so bookmarks and last-server lookups match either.</summary>
+    public string AlternateAddress = "";
+
+    /// <summary>Normalized game slug reported by Conductor or inferred from UDP getinfo
+    /// (<c>"vortex"</c>, <c>"xonotic"</c>, <c>"rexuiz"</c>, <c>"nexuiz"</c>, or <c>""</c> when unknown).</summary>
+    public string Game = "";
+
+    /// <summary>Direct UDP <c>getinfo</c> ping port when distinct from the game port (0 = same as game port).</summary>
+    public int QueryPort;
+
+    /// <summary>GeoIP region hint from Conductor, or empty when unavailable.</summary>
+    public string Region = "";
+
+    /// <summary>True when this server is orchestrated by Conductor.</summary>
+    public bool Orchestrated;
+
+    /// <summary>True when joining requires a password.</summary>
+    public bool PasswordProtected;
+
+    /// <summary>Structured player roster from Conductor (empty when not reported).</summary>
+    public IReadOnlyList<ServerPlayer> Roster = Array.Empty<ServerPlayer>();
+
+    /// <summary>True when this server runs Rexuiz.</summary>
+    public bool IsRexuiz => string.Equals(Game, "rexuiz", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True for any queried non-Vortex Arena server (Xonotic, Rexuiz, Nexuiz).</summary>
+    public bool IsLegacyGame => Queried && !IsVortexArena;
 
     // --- [T80 F2] Relays (planning/specs/demo-replay-and-spectator.md §18). Carried as getinfo keys rather than a
     //     master-announce field: the modern master lane's wire (Conductor.Protocol) is vendored and must stay
@@ -226,6 +263,20 @@ public sealed class ServerBrowser : IDisposable
     /// </summary>
     private ServerBrowserLink? _link6;
 
+    /// <summary>Conductor HTTPS browser client (reused across refreshes for ETag caching).</summary>
+    private readonly ConductorBrowserClient _conductor = new();
+    private CancellationTokenSource? _fetchCts;
+    private readonly ConcurrentQueue<(int Generation, ConductorBrowserClient.FetchResult Result)> _conductorResults = new();
+    private int _refreshGeneration;
+
+    /// <summary>Maps direct UDP <c>getinfo</c> probe endpoints (e.g. port 26001) back to the connectable
+    /// game address key (<c>ip:26000</c>) for servers listed by Conductor.</summary>
+    private readonly Dictionary<IPEndPoint, string> _probeToGameAddress = new();
+
+    /// <summary>Addresses populated from Conductor in the current refresh, so late UDP <c>infoResponse</c>
+    /// ping probes enrich live fields without clobbering Conductor's structured metadata.</summary>
+    private readonly HashSet<string> _conductorPopulated = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>The current server rows (read-only view for the UI).</summary>
     public IReadOnlyList<ServerEntry> Servers => _servers;
 
@@ -240,7 +291,10 @@ public sealed class ServerBrowser : IDisposable
         if (string.IsNullOrEmpty(address))
             return null;
         string norm = NormalizeAddress(address);
-        return _servers.Find(s => s.Address == norm) ?? _servers.Find(s => s.Address == address);
+        return _servers.Find(s => s.Address == norm)
+               ?? _servers.Find(s => s.Address == address)
+               ?? _servers.Find(s => s.AlternateAddress == norm)
+               ?? _servers.Find(s => s.AlternateAddress == address);
     }
 
     /// <summary>
@@ -304,20 +358,67 @@ public sealed class ServerBrowser : IDisposable
     // -------------------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Ask each configured master for the Xonotic server list. Resolves every <c>host:port</c> in
-    /// <see cref="Masters"/> (skipping any that fail to resolve) and sends a <c>getservers</c> query.
-    /// Results arrive asynchronously: <see cref="ServerBrowserLink.ServerListReceived"/> adds placeholder
-    /// rows and probes each server, and <see cref="ServerBrowserLink.InfoReceived"/> fills the details —
-    /// both driven by <see cref="Poll"/>. Never throws.
+    /// Fetch the internet server list from Conductor over HTTPS (<c>cl_master_url</c>), or fall back to
+    /// classic dpmaster UDP queries when <c>cl_master_url</c> is explicitly empty or Conductor fails.
+    /// Always creates fresh UDP probe links so direct <c>getinfo</c> ping measurements stay isolated per
+    /// refresh. Non-blocking: results land in <see cref="Poll"/> on the main thread. Never throws.
     /// </summary>
     public void RefreshInternet()
     {
+        CancelConductorFetch();
+        _refreshGeneration++;
+        while (_conductorResults.TryDequeue(out _)) { }
+        _probeToGameAddress.Clear();
+        _conductorPopulated.Clear();
+
         // Use new reply ports so a late packet cannot be timed against the next refresh.
         CloseLinks();
         _link = TryCreateLink(System.Net.Sockets.AddressFamily.InterNetwork);
-        if (_link is null) return;
         if (System.Net.Sockets.Socket.OSSupportsIPv6)
             _link6 = TryCreateLink(System.Net.Sockets.AddressFamily.InterNetworkV6);
+
+        string masterUrl = MenuState.Cvars.Has("cl_master_url")
+            ? MenuState.Cvars.GetString("cl_master_url").Trim()
+            : AnnounceProtocol.DefaultMasterUrl;
+
+        if (masterUrl.Length == 0)
+        {
+            QueryClassicMasters();
+            return;
+        }
+
+        int generation = _refreshGeneration;
+        var cts = new CancellationTokenSource();
+        _fetchCts = cts;
+        CancellationToken token = cts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                ConductorBrowserClient.FetchResult result = await _conductor.FetchAsync(masterUrl, token)
+                    .ConfigureAwait(false);
+                if (!token.IsCancellationRequested)
+                    _conductorResults.Enqueue((generation, result));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (!token.IsCancellationRequested)
+                {
+                    _conductorResults.Enqueue((generation, new ConductorBrowserClient.FetchResult(
+                        Array.Empty<ServerListEntry>(), false, ex.Message)));
+                }
+            }
+        });
+    }
+
+    private void QueryClassicMasters()
+    {
+        if (_link is null)
+            return;
 
         foreach (string master in Masters)
         {
@@ -342,13 +443,19 @@ public sealed class ServerBrowser : IDisposable
     }
 
     /// <summary>
-    /// Pump the UDP link so async master/server replies land in the list. The menu calls this each frame;
+    /// Pump async Conductor results and UDP ping replies onto the list. The menu calls this each frame;
     /// rows appear and fill in over the following frames. No-op (and never throws) when no query is active.
     /// </summary>
     public void Poll()
     {
         try
         {
+            while (_conductorResults.TryDequeue(out var item))
+            {
+                if (item.Generation != _refreshGeneration)
+                    continue;
+                ApplyConductorResult(item.Result);
+            }
             _link?.Poll();
             _link6?.Poll();
         }
@@ -356,6 +463,138 @@ public sealed class ServerBrowser : IDisposable
         {
             GD.Print($"[Menu] server-browser poll error: {e.Message}");
         }
+    }
+
+    private void ApplyConductorResult(ConductorBrowserClient.FetchResult result)
+    {
+        if (!result.Success)
+        {
+            GD.Print($"[Menu] Conductor server list failed ({result.Error}); falling back to classic dpmaster UDP.");
+            QueryClassicMasters();
+            return;
+        }
+
+        foreach (ServerListEntry entry in result.Servers)
+        {
+            string gameAddress = FormatAddressPort(entry.Address, entry.Port);
+            ServerEntry? existing = _servers.Find(s => s.Address == gameAddress);
+            ServerEntry row = existing ?? new ServerEntry { Address = gameAddress };
+
+            row.ServerId = entry.ServerId ?? "";
+            row.Favorite |= _favoriteAddresses.Contains(gameAddress);
+
+            string game = string.IsNullOrEmpty(entry.Game) ? "vortex" : entry.Game;
+            bool isVortex = string.Equals(game, "vortex", StringComparison.OrdinalIgnoreCase);
+
+            row.Game = game;
+            row.IsVortexArena = isVortex;
+            row.BuildParity = isVortex ? unchecked((uint)entry.NetProtocol) : 0u;
+            row.QueryPort = entry.QueryPort ?? 0;
+            row.Name = string.IsNullOrEmpty(entry.Hostname) ? gameAddress : entry.Hostname;
+            row.Map = entry.Map;
+            row.Gametype = entry.Gametype;
+            row.Players = entry.Players + entry.Bots;
+            row.Bots = entry.Bots;
+            row.MaxPlayers = entry.MaxPlayers;
+            row.Version = entry.GameVersion;
+            row.ModName = entry.ModName?.ToLowerInvariant() ?? "";
+            row.Pure = entry.Pure ?? false;
+            row.PureAvailable = entry.Pure.HasValue;
+            row.QcFreeSlots = entry.FreeSlots ?? -1;
+            row.ServerFlags = entry.ServerFlags ?? -1;
+            row.TermsOfServiceUrl = entry.TosUrl ?? "";
+            row.Region = entry.Region ?? "";
+            row.Orchestrated = entry.Orchestrated;
+            row.PasswordProtected = entry.PasswordProtected;
+            row.Roster = entry.PlayerList ?? Array.Empty<ServerPlayer>();
+            row.PlayerNames = row.Roster.Count > 0 ? string.Join('\n', row.Roster.Select(p => p.Name)) : "";
+            row.RelayAddress = entry.RelayAddress ?? "";
+            row.RelayOf = entry.RelayOf ?? "";
+            row.RelayDelaySeconds = entry.RelayDelaySeconds ?? -1;
+            if (row.IsRelay && row.RelayDelaySeconds > 0 && !row.Name.EndsWith(" delay", StringComparison.Ordinal))
+                row.Name = $"{row.Name} - {row.RelayDelaySeconds} s delay";
+            row.Queried = true;
+
+            if (!string.IsNullOrEmpty(entry.QcStatus))
+            {
+                ParseQcStatus(row, entry.QcStatus);
+                // Keep Conductor's structured fields whenever qcstatus omitted them.
+                if (string.IsNullOrEmpty(row.ModName) && !string.IsNullOrEmpty(entry.ModName))
+                    row.ModName = entry.ModName.ToLowerInvariant();
+                if (!row.PureAvailable && entry.Pure.HasValue)
+                {
+                    row.Pure = entry.Pure.Value;
+                    row.PureAvailable = true;
+                }
+                if (row.QcFreeSlots < 0 && entry.FreeSlots.HasValue)
+                    row.QcFreeSlots = entry.FreeSlots.Value;
+                if (row.ServerFlags < 0 && entry.ServerFlags.HasValue)
+                    row.ServerFlags = entry.ServerFlags.Value;
+                if (string.IsNullOrEmpty(row.TermsOfServiceUrl) && !string.IsNullOrEmpty(entry.TosUrl))
+                    row.TermsOfServiceUrl = entry.TosUrl;
+                if (string.IsNullOrEmpty(row.Version) && !string.IsNullOrEmpty(entry.GameVersion))
+                    row.Version = entry.GameVersion;
+                if (string.IsNullOrEmpty(row.Gametype) && !string.IsNullOrEmpty(entry.Gametype))
+                    row.Gametype = entry.Gametype;
+            }
+
+            ServerEntry effective = MergeDuplicateIntoList(row, alreadyInList: existing is not null);
+            _conductorPopulated.Add(effective.Address);
+
+            // When merged with a LAN row that already measured direct LAN ping, keep that local ping
+            // instead of issuing a redundant WAN probe over hairpin NAT.
+            if (!(effective.IsLan && effective.Ping >= 0))
+                ProbeConductorServer(entry, effective.Address);
+        }
+
+        Revision++;
+    }
+
+    private void ProbeConductorServer(ServerListEntry entry, string gameAddress)
+    {
+        string bareIp = entry.Address.Trim();
+        if (bareIp.StartsWith('[') && bareIp.EndsWith(']'))
+            bareIp = bareIp[1..^1];
+        if (!IPAddress.TryParse(bareIp, out IPAddress? ip))
+            return;
+        if (ip.IsIPv4MappedToIPv6)
+            ip = ip.MapToIPv4();
+
+        int probePort = entry.QueryPort is > 0 and <= 65535 ? entry.QueryPort.Value : entry.Port;
+        if (probePort is < 1 or > 65535)
+            return;
+
+        ServerBrowserLink? link = ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? _link6 : _link;
+        if (link is null)
+            return;
+
+        var probeEp = new IPEndPoint(ip, probePort);
+        _probeToGameAddress[probeEp] = gameAddress;
+        try
+        {
+            link.Probe(probeEp);
+        }
+        catch (Exception e)
+        {
+            GD.Print($"[Menu] ping probe to {probeEp} failed: {e.Message}");
+        }
+    }
+
+    private static string FormatAddressPort(string host, int port)
+    {
+        string trimmed = host.Trim();
+        if (trimmed.StartsWith('['))
+            return trimmed.Contains("]:") ? trimmed : $"{trimmed}:{port}";
+        return trimmed.Contains(':') ? $"[{trimmed}]:{port}" : $"{trimmed}:{port}";
+    }
+
+    private void CancelConductorFetch()
+    {
+        if (_fetchCts is null)
+            return;
+        try { _fetchCts.Cancel(); } catch (ObjectDisposedException) { }
+        _fetchCts.Dispose();
+        _fetchCts = null;
     }
 
     private ServerBrowserLink? TryCreateLink(System.Net.Sockets.AddressFamily family)
@@ -391,11 +630,16 @@ public sealed class ServerBrowser : IDisposable
         // A server answered our probe: find/create its row and populate it from the infostring.
         link.InfoReceived += (from, info, ping) =>
         {
-            string address = $"{from.Address}:{from.Port}";
+            string address = _probeToGameAddress.TryGetValue(from, out string? mapped)
+                ? mapped
+                : FormatAddressPort(from.Address.ToString(), from.Port);
             ServerEntry entry = _servers.Find(s => s.Address == address)
                                 ?? AddAndReturn(new ServerEntry { Address = address });
-            entry.Ping = ping;
-            PopulateFromInfo(entry, info);
+            entry.Ping = entry.IsLan && entry.Ping >= 0
+                ? ServerBrowserLogic.SelectPreferredPing(entry.Ping, ping)
+                : ping;
+            PopulateFromInfo(entry, info, fromConductor: _conductorPopulated.Contains(address));
+            MergeDuplicateIntoList(entry, alreadyInList: true);
         };
 
         return link;
@@ -441,18 +685,145 @@ public sealed class ServerBrowser : IDisposable
         existing.Queried = entry.Queried;
         existing.IsVortexArena = entry.IsVortexArena;
         existing.BuildParity = entry.BuildParity;
+        existing.ServerId = entry.ServerId;
+        existing.AlternateAddress = entry.AlternateAddress;
+        existing.Game = entry.Game;
+        existing.QueryPort = entry.QueryPort;
+        existing.Region = entry.Region;
+        existing.Orchestrated = entry.Orchestrated;
+        existing.PasswordProtected = entry.PasswordProtected;
+        existing.Roster = entry.Roster;
+        existing.RelayAddress = entry.RelayAddress;
+        existing.RelayOf = entry.RelayOf;
+        existing.RelayDelaySeconds = entry.RelayDelaySeconds;
         if (isLan) existing.IsLan = true;
         existing.Category = CategoryForEntry(existing);
         Revision++;
     }
 
     /// <summary>
+    /// Deduplicate <paramref name="candidate"/> against existing rows in <see cref="_servers"/> using
+    /// <see cref="ServerBrowserLogic.AreLanWanDuplicates"/>. When a LAN + WAN match is found, folds both
+    /// into the existing row (keeping direct LAN address/ping and rich Conductor metadata) and removes any
+    /// redundant row. Returns the surviving row.
+    /// </summary>
+    private ServerEntry MergeDuplicateIntoList(ServerEntry candidate, bool alreadyInList)
+    {
+        ServerDedupeEntry candSnap = ToDedupeEntry(candidate);
+        ServerEntry? match = null;
+        for (int i = 0; i < _servers.Count; i++)
+        {
+            ServerEntry other = _servers[i];
+            if (ReferenceEquals(other, candidate))
+                continue;
+            if (ServerBrowserLogic.AreLanWanDuplicates(ToDedupeEntry(other), candSnap))
+            {
+                match = other;
+                break;
+            }
+        }
+
+        if (match is not null)
+        {
+            string oldMatchAddress = match.Address;
+            ServerDedupeEntry merged = ServerBrowserLogic.MergeEntries(ToDedupeEntry(match), candSnap);
+            ApplyDedupeEntry(match, merged);
+            match.Category = CategoryForEntry(match);
+            if (alreadyInList)
+                _servers.Remove(candidate);
+            if (_conductorPopulated.Contains(candidate.Address) || _conductorPopulated.Contains(oldMatchAddress))
+                _conductorPopulated.Add(match.Address);
+            Revision++;
+            return match;
+        }
+
+        if (!alreadyInList)
+            _servers.Add(candidate);
+        candidate.Category = CategoryForEntry(candidate);
+        return candidate;
+    }
+
+    private static ServerDedupeEntry ToDedupeEntry(ServerEntry e) => new(
+        Address: e.Address,
+        AlternateAddress: e.AlternateAddress,
+        ServerId: e.ServerId,
+        IsLan: e.IsLan,
+        Favorite: e.Favorite,
+        Queried: e.Queried,
+        Game: e.Game,
+        IsVortexArena: e.IsVortexArena,
+        BuildParity: e.BuildParity,
+        Name: e.Name,
+        Map: e.Map,
+        Gametype: e.Gametype,
+        Players: e.Players,
+        Bots: e.Bots,
+        MaxPlayers: e.MaxPlayers,
+        Ping: e.Ping,
+        QueryPort: e.QueryPort,
+        Region: e.Region,
+        Orchestrated: e.Orchestrated,
+        PasswordProtected: e.PasswordProtected,
+        ModName: e.ModName,
+        Pure: e.Pure,
+        PureAvailable: e.PureAvailable,
+        QcFreeSlots: e.QcFreeSlots,
+        ServerFlags: e.ServerFlags,
+        QcStatus: e.QcStatus,
+        Version: e.Version,
+        TermsOfServiceUrl: e.TermsOfServiceUrl,
+        PlayerNames: e.PlayerNames,
+        Roster: e.Roster,
+        RelayAddress: e.RelayAddress,
+        RelayOf: e.RelayOf,
+        RelayDelaySeconds: e.RelayDelaySeconds);
+
+    private static void ApplyDedupeEntry(ServerEntry target, in ServerDedupeEntry merged)
+    {
+        target.Address = merged.Address;
+        target.AlternateAddress = merged.AlternateAddress;
+        target.ServerId = merged.ServerId;
+        target.IsLan = merged.IsLan;
+        target.Favorite = merged.Favorite;
+        target.Queried = merged.Queried;
+        target.Game = merged.Game;
+        target.IsVortexArena = merged.IsVortexArena;
+        target.BuildParity = merged.BuildParity;
+        target.Name = merged.Name;
+        target.Map = merged.Map;
+        target.Gametype = merged.Gametype;
+        target.Players = merged.Players;
+        target.Bots = merged.Bots;
+        target.MaxPlayers = merged.MaxPlayers;
+        target.Ping = merged.Ping;
+        target.QueryPort = merged.QueryPort;
+        target.Region = merged.Region;
+        target.Orchestrated = merged.Orchestrated;
+        target.PasswordProtected = merged.PasswordProtected;
+        target.ModName = merged.ModName;
+        target.Pure = merged.Pure;
+        target.PureAvailable = merged.PureAvailable;
+        target.QcFreeSlots = merged.QcFreeSlots;
+        target.ServerFlags = merged.ServerFlags;
+        target.QcStatus = merged.QcStatus;
+        target.Version = merged.Version;
+        target.TermsOfServiceUrl = merged.TermsOfServiceUrl;
+        target.PlayerNames = merged.PlayerNames;
+        target.Roster = merged.Roster;
+        target.RelayAddress = merged.RelayAddress;
+        target.RelayOf = merged.RelayOf;
+        target.RelayDelaySeconds = merged.RelayDelaySeconds;
+    }
+
+    /// <summary>
     /// Copy the DP <c>infoResponse</c> key/values (the dict from
     /// <see cref="MasterServerProtocol.ParseInfoResponse"/>) onto a row: <c>hostname</c>, <c>mapname</c>,
     /// <c>gametype</c>, <c>clients</c>, <c>sv_maxclients</c>. Missing keys leave the field at its default.
+    /// When <paramref name="fromConductor"/> is true, updates live ping/map/hostname/parity without wiping
+    /// Conductor-provided roster, game slug, bot count (if omitted), region, orchestration, or password state.
     /// Bumps <see cref="Revision"/> since the row's visible fields changed.
     /// </summary>
-    private void PopulateFromInfo(ServerEntry entry, IReadOnlyDictionary<string, string> info)
+    private void PopulateFromInfo(ServerEntry entry, IReadOnlyDictionary<string, string> info, bool fromConductor = false)
     {
         if (info.TryGetValue("hostname", out string? host) && host.Length > 0)
             entry.Name = host;
@@ -461,33 +832,80 @@ public sealed class ServerBrowser : IDisposable
 
         // This IS a real reply, so the row can now be judged joinable or not (see IsIncompatibleXonotic).
         entry.Queried = true;
-        entry.IsVortexArena = info.TryGetValue(Net.ServerNet.VortexServerKey, out string? parity);
-        entry.BuildParity = entry.IsVortexArena && uint.TryParse(parity, out uint reported) ? reported : 0u;
+        bool hasVortexKey = info.TryGetValue(Net.ServerNet.VortexServerKey, out string? parity);
+        if (!fromConductor || hasVortexKey)
+        {
+            entry.IsVortexArena = hasVortexKey;
+            entry.BuildParity = hasVortexKey && uint.TryParse(parity, out uint reported) ? reported : (fromConductor ? entry.BuildParity : 0u);
+        }
 
-        if (info.TryGetValue("mapname", out string? map)) entry.Map = map;
+        if (!fromConductor)
+        {
+            if (entry.IsVortexArena)
+                entry.Game = "vortex";
+            else if (info.TryGetValue("gamename", out string? gn) && gn.Length > 0)
+            {
+                if (gn.Contains("rexuiz", StringComparison.OrdinalIgnoreCase)) entry.Game = "rexuiz";
+                else if (gn.Contains("nexuiz", StringComparison.OrdinalIgnoreCase)) entry.Game = "nexuiz";
+                else entry.Game = "xonotic";
+            }
+            else if (string.IsNullOrEmpty(entry.Game))
+                entry.Game = "xonotic";
+        }
+        else if (hasVortexKey && string.IsNullOrEmpty(entry.Game))
+        {
+            entry.Game = "vortex";
+        }
+
+        if (info.TryGetValue("mapname", out string? map) && map.Length > 0) entry.Map = map;
         if (info.TryGetValue("qcstatus", out string? qc) && qc.Length > 0)
+        {
+            string prevMod = entry.ModName;
+            bool prevPure = entry.Pure, prevPureAvail = entry.PureAvailable;
+            int prevFree = entry.QcFreeSlots, prevFlags = entry.ServerFlags;
+            string prevTos = entry.TermsOfServiceUrl, prevVer = entry.Version, prevGt = entry.Gametype;
             ParseQcStatus(entry, qc);
-        if (info.TryGetValue("players", out string? pl))
+            if (fromConductor)
+            {
+                if (string.IsNullOrEmpty(entry.ModName) && prevMod.Length > 0) entry.ModName = prevMod;
+                if (!entry.PureAvailable && prevPureAvail) { entry.Pure = prevPure; entry.PureAvailable = true; }
+                if (entry.QcFreeSlots < 0 && prevFree >= 0) entry.QcFreeSlots = prevFree;
+                if (entry.ServerFlags < 0 && prevFlags >= 0) entry.ServerFlags = prevFlags;
+                if (string.IsNullOrEmpty(entry.TermsOfServiceUrl) && prevTos.Length > 0) entry.TermsOfServiceUrl = prevTos;
+                if (string.IsNullOrEmpty(entry.Version) && prevVer.Length > 0) entry.Version = prevVer;
+                if (string.IsNullOrEmpty(entry.Gametype) && prevGt.Length > 0) entry.Gametype = prevGt;
+            }
+        }
+        if (info.TryGetValue("players", out string? pl) && (!fromConductor || (pl.Length > 0 && entry.Roster.Count == 0)))
             entry.PlayerNames = pl;
         if (info.TryGetValue("gametype", out string? gt) && gt.Length > 0)
             entry.Gametype = gt;
-        if (info.TryGetValue("clients", out string? c) && int.TryParse(c, out int players))
+
+        int players = 0, bots = 0;
+        bool hasClients = info.TryGetValue("clients", out string? c) && int.TryParse(c, out players);
+        bool hasBots = info.TryGetValue("bots", out string? b) && int.TryParse(b, out bots);
+        if (hasClients && (!fromConductor || hasBots || entry.Bots == 0))
             entry.Players = players;
-        if (info.TryGetValue("bots", out string? b) && int.TryParse(b, out int bots))
+        if (hasBots)
             entry.Bots = bots;
         if (info.TryGetValue("sv_maxclients", out string? m) && int.TryParse(m, out int max))
             entry.MaxPlayers = max;
+
         // [T80] relay keys: a relay's name says what it shows and how far behind ("Duel Final (relay) - 30 s delay").
-        entry.RelayAddress = info.TryGetValue("vx_relay", out string? relay) ? relay : "";
-        entry.RelayOf = info.TryGetValue("vx_relay_of", out string? relayOf) ? relayOf : "";
-        entry.RelayDelaySeconds = info.TryGetValue("vx_relay_delay", out string? rd) && int.TryParse(rd, out int delay) && delay >= 0
-            ? delay : -1;
+        if (!fromConductor || info.ContainsKey("vx_relay"))
+            entry.RelayAddress = info.TryGetValue("vx_relay", out string? relay) ? relay : "";
+        if (!fromConductor || info.ContainsKey("vx_relay_of"))
+            entry.RelayOf = info.TryGetValue("vx_relay_of", out string? relayOf) ? relayOf : "";
+        if (!fromConductor || info.ContainsKey("vx_relay_delay"))
+            entry.RelayDelaySeconds = info.TryGetValue("vx_relay_delay", out string? rd) && int.TryParse(rd, out int delay) && delay >= 0
+                ? delay : -1;
         if (entry.IsRelay && entry.RelayDelaySeconds > 0 && !entry.Name.EndsWith(" delay", System.StringComparison.Ordinal))
             entry.Name = $"{entry.Name} - {entry.RelayDelaySeconds} s delay";
 
         // A VortexArena server answers getinfo on a SIDE socket and reports its real game port in the
         // infostring ("port") — re-key the row to the connectable address (and fold any duplicate row).
-        if (info.TryGetValue("port", out string? p) && int.TryParse(p, out int gamePort) && gamePort > 0)
+        // Skip when already keyed via Conductor's _probeToGameAddress mapping.
+        if (!fromConductor && info.TryGetValue("port", out string? p) && int.TryParse(p, out int gamePort) && gamePort > 0)
         {
             int colonAt = entry.Address.LastIndexOf(':');
             string ip = colonAt > 0 ? entry.Address[..colonAt] : entry.Address;
@@ -596,6 +1014,11 @@ public sealed class ServerBrowser : IDisposable
             {
                 var entry = new ServerEntry { Address = from.ToString(), IsLan = true, Ping = ping };
                 PopulateFromInfo(entry, info);
+                if (entry.QueryPort == 0 && ServerBrowserLogic.TrySplitAddressPort(entry.Address, out _, out int gamePort)
+                    && gamePort > 0 && from.Port != gamePort)
+                {
+                    entry.QueryPort = from.Port;
+                }
                 found.Add(entry);
             };
             for (int port = LanDiscoveryPort; port < LanDiscoveryPort + LanSweepRange; port++)
@@ -684,16 +1107,28 @@ public sealed class ServerBrowser : IDisposable
     /// </summary>
     public void ToggleFavorite(string address)
     {
-        if (IsFavorite(address)) RemoveFavorite(address);
-        else AddFavorite(address);
+        string norm = NormalizeAddress(address);
+        ServerEntry? row = FindByAddress(norm);
+        string alt = row is not null && row.AlternateAddress.Length > 0 ? NormalizeAddress(row.AlternateAddress) : "";
+        bool wasFav = IsFavorite(norm) || (alt.Length > 0 && IsFavorite(alt));
+
+        if (wasFav)
+        {
+            RemoveFavorite(norm);
+            if (alt.Length > 0) RemoveFavorite(alt);
+        }
+        else
+        {
+            AddFavorite(norm);
+        }
 
         // Recategorise in place rather than re-querying: the star changed, not the server.
-        string norm = NormalizeAddress(address);
         foreach (ServerEntry s in _servers)
         {
-            if (s.Address != norm)
+            if (s.Address != norm && s.AlternateAddress != norm && (alt.Length == 0 || (s.Address != alt && s.AlternateAddress != alt)))
                 continue;
-            s.Favorite = _favoriteAddresses.Contains(norm);
+            s.Favorite = _favoriteAddresses.Contains(s.Address)
+                         || (s.AlternateAddress.Length > 0 && _favoriteAddresses.Contains(s.AlternateAddress));
             s.Category = CategoryForEntry(s);
         }
         Revision++;
@@ -751,8 +1186,13 @@ public sealed class ServerBrowser : IDisposable
     //  Teardown — release the UDP socket.
     // -------------------------------------------------------------------------------------------------
 
-    /// <summary>Release the master-server UDP socket. Idempotent; safe to call when no query ever ran.</summary>
-    public void Dispose() => CloseLinks();
+    /// <summary>Release the master-server UDP socket and Conductor HTTP client. Idempotent; safe to call when no query ever ran.</summary>
+    public void Dispose()
+    {
+        CancelConductorFetch();
+        CloseLinks();
+        _conductor.Dispose();
+    }
 
     private void CloseLinks()
     {

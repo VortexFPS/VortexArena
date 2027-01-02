@@ -73,7 +73,8 @@ public sealed class SimulationLoop
     public float CatchupWallBudgetSeconds { get; set; }
 
     /// <summary>Accumulated sim seconds shed by <see cref="BacklogDropSeconds"/> (DP <c>sv.perf_acc_lost</c>) +
-    /// spiral-guard drops. Diagnostic only — read by hitch dumps / perf tooling.</summary>
+    /// spiral-guard drops and the part of a stall that <see cref="Advance"/> does not count. The clients lived
+    /// through this time, so limits on what they send must include it.</summary>
     public double TimeLostSeconds { get; private set; }
 
     /// <summary>Wall-clock source (monotonic seconds) for <see cref="CatchupWallBudgetSeconds"/> — HOST-INJECTED
@@ -205,7 +206,11 @@ public sealed class SimulationLoop
     {
         if (realDelta < 0f) realDelta = 0f;
         // clamp a single huge delta (DP caps the per-call timer at 100ms before sub-stepping)
-        if (realDelta > 0.25f) realDelta = 0.25f;
+        if (realDelta > 0.25f)
+        {
+            TimeLostSeconds += (realDelta - 0.25f) * MathF.Max(0f, TimeScale);
+            realDelta = 0.25f;
+        }
 
         // slowmo / host_timescale: scale REAL time into SIM time before accumulating (fewer/more fixed ticks per
         // real second; each tick is still TicRate of sim time). Clamp negatives to 0 (paused). The client scales

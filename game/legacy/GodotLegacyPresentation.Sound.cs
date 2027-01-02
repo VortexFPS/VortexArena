@@ -34,7 +34,7 @@ public sealed partial class GodotLegacyPresentation
         public AudioStreamPlayer3D Player = null!;
         /// <summary>The owner (see <see cref="ProgramEntityBase"/>), 0 for the world, and the entity channel.</summary>
         public int Owner, Channel;
-        public bool InUse, Loop, Static;
+        public bool InUse, Loop, Static, Muted;
         public float Volume, Attenuation, DistanceFade;
         public Vector3 Origin;
         public ulong Started;
@@ -118,7 +118,9 @@ public sealed partial class GodotLegacyPresentation
         if (_soundsThisFrame >= MaxSoundsPerFrame || !Finite(origin)) return false;
         if (!isStatic && _audioFocusGuard.ShouldSuppress(sample, _audioWallTime, loop)) return false;
         long t0 = LegacyPerfLog.Stamp();
-        if (!(volume > 0) || LoadSample(sample) is not { } stream) return false;
+        if (!(volume > 0)) return false;
+        if (!loop && !isStatic && LegacySoundGain.IsSilent(LegacySoundGain.Linear(_cvars, volume, channel, isStatic: false))) return false;
+        if (LoadSample(sample) is not { } stream) return false;
         stream = Decoded(stream, loop);
         long t1 = LegacyPerfLog.Stamp();
         _soundsThisFrame++;
@@ -137,6 +139,7 @@ public sealed partial class GodotLegacyPresentation
         long t3 = LegacyPerfLog.Stamp();
         voice.InUse = true;
         voice.Static = isStatic;
+        voice.Muted = false;
         voice.Owner = owner;
         voice.Channel = channel;
         voice.Loop = loop;
@@ -154,7 +157,8 @@ public sealed partial class GodotLegacyPresentation
         long t5 = LegacyPerfLog.Stamp();
         double length = stream.GetLength();
         long t6 = LegacyPerfLog.Stamp();
-        player.Play(startPosition > 0 && startPosition < length ? startPosition : 0f);
+        if (voice.InUse && !voice.Muted)
+            player.Play(startPosition > 0 && startPosition < length ? startPosition : 0f);
         if (LegacyPerfLog.Enabled)
         {
             long t7 = LegacyPerfLog.Stamp();
@@ -315,7 +319,19 @@ public sealed partial class GodotLegacyPresentation
             voice.Player.Position = voice.Origin;
         }
         else voice.Player.Position = ear;
+        if (LegacySoundGain.IsSilent(gain))
+        {
+            if (voice.Player.Playing) voice.Player.Stop();
+            if (voice.Loop || voice.Static) voice.Muted = true;
+            else voice.InUse = false;
+            return;
+        }
         voice.Player.VolumeDb = LegacySoundGain.Decibels(gain);
+        if (voice.Muted)
+        {
+            voice.Muted = false;
+            if (!voice.Player.Playing) voice.Player.Play();
+        }
     }
 
     /// <summary>#177 localsound: not positioned, not tied to an entity; as loud as the volume cvars say, like any other sound.</summary>
@@ -323,6 +339,8 @@ public sealed partial class GodotLegacyPresentation
     {
         if (_dpSound) return DpLocal(sample, channel, volume);
         if (_audioFocusGuard.ShouldSuppress(sample, _audioWallTime, isLooping: false)) return false;
+        float gain = LegacySoundGain.Linear(_cvars, volume, channel);
+        if (LegacySoundGain.IsSilent(gain)) return false;
         if (_soundsThisFrame >= MaxSoundsPerFrame || LoadSample(sample) is not { } stream) return false;
         _soundsThisFrame++;
         AudioStreamPlayer? free = null;
@@ -339,7 +357,7 @@ public sealed partial class GodotLegacyPresentation
             }
         }
         free.Stream = stream;
-        free.VolumeDb = LegacySoundGain.Decibels(LegacySoundGain.Linear(_cvars, volume, channel));
+        free.VolumeDb = LegacySoundGain.Decibels(gain);
         free.Play();
         SoundsStarted++;
         return true;
@@ -398,7 +416,7 @@ public sealed partial class GodotLegacyPresentation
         foreach (Voice voice in _voices)
         {
             if (!voice.InUse) continue;
-            if (!voice.Player.Playing)
+            if (!voice.Muted && !voice.Player.Playing)
             {
                 if (voice.Loop) voice.Player.Play();
                 else
@@ -456,6 +474,7 @@ public sealed partial class GodotLegacyPresentation
             voice.InUse = false;
             voice.Static = false;
             voice.Loop = false;
+            voice.Muted = false;
         }
         foreach (AudioStreamPlayer local in _localVoices) local.Stop();
         _staticVoices = 0;
@@ -498,6 +517,7 @@ public sealed partial class GodotLegacyPresentation
                 voice.Player.Stop();
                 voice.InUse = false;
                 voice.Loop = false;
+                voice.Muted = false;
             }
     }
 

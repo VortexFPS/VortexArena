@@ -611,6 +611,12 @@ public sealed class PhysicsAndMapBugBatchTests
         using VirtualFileSystem? vfs = TryMountMap("space-elevator");
         if (vfs is null)
             return;
+        var previousServices = Api.Services;
+        var previousQ3Compat = CompatRemaps.Q3CompatProvider;
+        Api.Services = null!;
+        CompatRemaps.Q3CompatProvider = null;
+        try
+        {
         var bsp = BspReader.Read(vfs.ReadBytes("maps/space-elevator.bsp"));
         var ents = EntityLumpParser.Parse(bsp.EntitiesText);
 
@@ -666,12 +672,25 @@ public sealed class PhysicsAndMapBugBatchTests
         }
 
         Assert.Equal(22, padCount);
+        }
+        finally
+        {
+            CompatRemaps.Q3CompatProvider = previousQ3Compat;
+            Api.Services = previousServices;
+        }
     }
 
     [Fact]
     public void Jumppads_CalculateVelocity_NegativeDiscriminantRoundoffLandsAtTarget()
     {
         // Specifically construct (org, target) pairs with ht==0 where float sqrt(2*g*zdist)^2 < 2*g*zdist (disc < 0).
+        // Isolate ambient services and Q3-compat gravity scaling so earlier tests that load sv_gravity 730/400 cannot skew grav.
+        var previousServices = Api.Services;
+        var previousQ3Compat = CompatRemaps.Q3CompatProvider;
+        Api.Services = null!;
+        CompatRemaps.Q3CompatProvider = null;
+        try
+        {
         var pushed = new Entity();
         int negativeDiscHits = 0;
         for (int i = 0; i < 500; i++)
@@ -695,5 +714,11 @@ public sealed class PhysicsAndMapBugBatchTests
         }
 
         Assert.True(negativeDiscHits > 50, "Test should exercise many 1-ULP negative-discriminant heights.");
+        }
+        finally
+        {
+            CompatRemaps.Q3CompatProvider = previousQ3Compat;
+            Api.Services = previousServices;
+        }
     }
 }

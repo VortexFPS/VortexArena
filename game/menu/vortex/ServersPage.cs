@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using Conductor.Protocol;
 using Godot;
 using VortexArena.Common.Gameplay;
+using VortexArena.Net;
 
 namespace VortexArena.Game.Menu.Vortex;
 
@@ -18,6 +21,14 @@ public sealed partial class ServersPage : VxPage
     private const string FullCvar = "menu_slist_showfull", EmptyCvar = "menu_slist_showempty", PingCvar = "menu_slist_maxping";
     private const float PingTop = 400f;
 
+    private static readonly ServerGameFilter[] GameFilters =
+    {
+        ServerGameFilter.All,
+        ServerGameFilter.VortexArena,
+        ServerGameFilter.Xonotic,
+        ServerGameFilter.Rexuiz,
+    };
+
     public override string Shot => "servers";
     // An empty set filters nothing: ticking a box narrows the list to it.
     private readonly HashSet<string> _modes = new(StringComparer.OrdinalIgnoreCase), _mods = new(StringComparer.OrdinalIgnoreCase);
@@ -25,9 +36,12 @@ public sealed partial class ServersPage : VxPage
     private readonly List<ServerEntry> _list = new();
     // What the table shows: a server, or for null the heading of the part that follows.
     private readonly List<ServerEntry?> _lines = new();
-    private int _busy;
+    private readonly Dictionary<int, (string Title, int Count, bool Accent)> _headings = new();
+    private readonly List<VxItem> _gamePills = new();
+    private readonly int[] _gameCounts = new int[GameFilters.Length];
+    private ServerGameFilter _gameFilter = ServerGameFilter.All;
     private string _search = "", _selected = "", _shownDetail = "";
-    private bool _favorites, _peopled, _allModes;
+    private bool _favorites, _peopled, _allModes, _customSort;
     private int _sort = ByPlayers, _servers = -1;
     private bool _down = true;
     private double _since;
@@ -61,13 +75,102 @@ public sealed partial class ServersPage : VxPage
             OnSort = SortBy,
         };
         First = _table;
+        Control gameBar = BuildGameBar();
         _foot = Vx.Data("", Vx.Face.Body, 18f, Vx.Muted);
-        Area(Vx.Col(0f, _table, Vx.Pad(_foot, 16f, 10f, 0f, 12f)), 300f, Top, SideW, Bottom);
+        Area(Vx.Col(0f, gameBar, _table, Vx.Pad(_foot, 16f, 10f, 0f, 12f)), 300f, Top, SideW, Bottom);
         Area(_detail = new Control { MouseFilter = MouseFilterEnum.Ignore }, null, Top, 0f, Bottom, w: SideW, fill: Vx.Side);
 
         _servers = -1;
         _filterShape = _shownDetail = "";
         Refill();
+    }
+
+    private Control BuildGameBar()
+    {
+        _gamePills.Clear();
+        HBoxContainer row = Vx.Row(6f);
+        for (int i = 0; i < GameFilters.Length; i++)
+        {
+            int idx = i;
+            ServerGameFilter filter = GameFilters[i];
+            string label = Localization.Tr(VxServers.GameFilterLabel(filter));
+            string iconSlug = VxServers.GameFilterIconSlug(filter);
+            var pill = new VxItem(0f, 36f, x => PaintGamePill(x, idx, label, iconSlug), () => SelectGameFilter(filter))
+            {
+                Selected = filter == _gameFilter,
+                SizeFlagsVertical = SizeFlags.ShrinkCenter,
+            };
+            pill.CustomMinimumSize = new Vector2(MeasureGamePill(idx, label, iconSlug), Vx.F(36f));
+            _gamePills.Add(pill);
+            row.AddChild(pill);
+        }
+        return Vx.Pad(row, 16f, 10f, 16f, 10f);
+    }
+
+    private float MeasureGamePill(int idx, string label, string iconSlug)
+    {
+        float w = Vx.F(28f) + Vx.Width(label, Vx.Face.Semi, 18f);
+        if (iconSlug.Length > 0 && Vx.GameIcon(iconSlug) is not null)
+            w += Vx.F(26f);
+        if (_gameCounts[0] > 0)
+            w += Vx.F(8f) + Vx.Width(_gameCounts[idx].ToString(CultureInfo.InvariantCulture), Vx.Face.Medium, 17f);
+        return w;
+    }
+
+    private void PaintGamePill(VxItem x, int idx, string label, string iconSlug)
+    {
+        x.DrawRect(x.Box, x.Selected ? (Vx.Look == Vx.Finish.Slipstream ? Vx.Frost : Vx.Blue) : Vx.Light(x.Hot ? 0.2f : 0.09f));
+        float cy = x.Size.Y * 0.5f;
+        Texture2D? icon = iconSlug.Length > 0 ? Vx.GameIcon(iconSlug) : null;
+        string count = _gameCounts[0] > 0 ? _gameCounts[idx].ToString(CultureInfo.InvariantCulture) : "";
+        float iconW = icon is not null ? Vx.F(26f) : 0f;
+        float labelW = Vx.Width(label, Vx.Face.Semi, 18f);
+        float countW = count.Length > 0 ? Vx.F(8f) + Vx.Width(count, Vx.Face.Medium, 17f) : 0f;
+        float left = Mathf.Round((x.Size.X - (iconW + labelW + countW)) * 0.5f);
+        if (icon is not null)
+        {
+            float s = Vx.F(18f);
+            x.DrawTextureRect(icon, new Rect2(left, Mathf.Round(cy - s * 0.5f), s, s), false, Colors.White);
+            left += iconW;
+        }
+        left += x.Put(left, cy, label, Vx.Face.Semi, 18f);
+        if (count.Length > 0)
+            x.Put(left + Vx.F(8f), cy, count, Vx.Face.Medium, 17f, x.Dim);
+    }
+
+    private void SelectGameFilter(ServerGameFilter filter)
+    {
+        if (_gameFilter == filter) return;
+        _gameFilter = filter;
+        for (int i = 0; i < _gamePills.Count; i++)
+            _gamePills[i].Selected = GameFilters[i] == _gameFilter;
+        Refill();
+    }
+
+    private void UpdateGamePillCounts()
+    {
+        int all = 0, vortex = 0, xonotic = 0, rexuiz = 0;
+        foreach (ServerEntry s in VxServers.Known())
+        {
+            all++;
+            if (VxServers.MatchesGameFilter(s, ServerGameFilter.VortexArena)) vortex++;
+            else if (VxServers.MatchesGameFilter(s, ServerGameFilter.Xonotic)) xonotic++;
+            else if (VxServers.MatchesGameFilter(s, ServerGameFilter.Rexuiz)) rexuiz++;
+        }
+        int[] next = { all, vortex, xonotic, rexuiz };
+        bool changed = false;
+        for (int i = 0; i < next.Length; i++)
+        {
+            if (_gameCounts[i] != next[i]) { _gameCounts[i] = next[i]; changed = true; }
+        }
+        if (!changed) return;
+        for (int i = 0; i < _gamePills.Count; i++)
+        {
+            string label = Localization.Tr(VxServers.GameFilterLabel(GameFilters[i]));
+            string iconSlug = VxServers.GameFilterIconSlug(GameFilters[i]);
+            _gamePills[i].CustomMinimumSize = new Vector2(MeasureGamePill(i, label, iconSlug), Vx.F(36f));
+            _gamePills[i].QueueRedraw();
+        }
     }
 
     public override Control BarTools()
@@ -85,11 +188,14 @@ public sealed partial class ServersPage : VxPage
         SelectNext = null;
         // The server asked for has to be in the list, whatever the filters were left on.
         _modes.Clear(); _mods.Clear(); _codes.Clear();
+        _gameFilter = ServerGameFilter.All;
+        for (int i = 0; i < _gamePills.Count; i++)
+            _gamePills[i].Selected = GameFilters[i] == _gameFilter;
         (_favorites, _peopled, _search, _selected, _filterShape) = (false, false, "", at, "");
         Host.RefreshBar();
         if (_box is not null) _box.Text = "";
         Refill();
-        int row = _lines.FindIndex(s => s?.Address == at);
+        int row = _lines.FindIndex(s => s is not null && (s.Address == at || s.AlternateAddress == at));
         if (row >= 0) _table.Select(row);
     }
 
@@ -110,6 +216,7 @@ public sealed partial class ServersPage : VxPage
 
     private bool Fits(ServerEntry s)
     {
+        if (!VxServers.MatchesGameFilter(s, _gameFilter)) return false;
         if (_favorites && !s.Favorite || _peopled && s.Humans < 1) return false;
         if (_modes.Count > 0 && !_modes.Contains(Mode(s))) return false;
         if (_codes.Count > 0 && !_codes.Contains(VxServers.CodeOf(s))) return false;
@@ -119,42 +226,67 @@ public sealed partial class ServersPage : VxPage
         if (!keep && s.FreeSlots < 1 && MenuState.Cvars.GetFloat(FullCvar) == 0f) return false;
         float most = MenuState.Cvars.GetFloat(PingCvar);
         if (!keep && most > 0f && s.Ping > most) return false;
-        return _search.Length == 0 || Has(s.Name) || Has(s.Map) || Has(VxServers.MapTitle(s.Map)) || Has(VxServers.ModeName(s.Gametype)) || Has(s.PlayerNames) || Has(s.Address);
-        bool Has(string text) => MenuColorCodes.Strip(text).Contains(_search, StringComparison.OrdinalIgnoreCase);
+        return _search.Length == 0 || Has(s.Name) || Has(s.Map) || Has(VxServers.MapTitle(s.Map)) || Has(VxServers.ModeName(s.Gametype)) || Has(s.PlayerNames) || Has(s.Address) || Has(s.AlternateAddress);
+        bool Has(string text) => text.Length > 0 && MenuColorCodes.Strip(text).Contains(_search, StringComparison.OrdinalIgnoreCase);
     }
+
+    private static ServerSortColumn SortColumnOf(int key) => key switch
+    {
+        ByName => ServerSortColumn.Name,
+        ByRules => ServerSortColumn.Rules,
+        ByMap => ServerSortColumn.Map,
+        ByPing => ServerSortColumn.Ping,
+        _ => ServerSortColumn.Players,
+    };
 
     private void Refill()
     {
         _servers = VxServers.Revision;
+        UpdateGamePillCounts();
         BuildFilters();
         _list.Clear();
         foreach (ServerEntry s in VxServers.Known()) if (Fits(s)) _list.Add(s);
-        int dir = _down ? -1 : 1;
-        _list.Sort((a, b) =>
-        {
-            int c = _sort switch
-            {
-                ByName => string.Compare(VxServers.Name(a), VxServers.Name(b), StringComparison.OrdinalIgnoreCase),
-                ByRules => string.Compare(Rules(a), Rules(b), StringComparison.OrdinalIgnoreCase),
-                ByMap => string.Compare(VxServers.MapTitle(a.Map), VxServers.MapTitle(b.Map), StringComparison.OrdinalIgnoreCase),
-                ByPing => 0,
-                _ => a.Humans.CompareTo(b.Humans),
-            } * dir;
-            // Ties, and the ping column itself, go by ping; a server that never answered is always last.
-            if (c != 0) return c;
-            c = (a.Ping < 0 ? 1 : 0) - (b.Ping < 0 ? 1 : 0);
-            if (c != 0) return c;
-            c = a.Ping.CompareTo(b.Ping) * (_sort == ByPing ? dir : 1);
-            return c != 0 ? c : string.CompareOrdinal(a.Address, b.Address);
-        });
+
+        ServerSortColumn sortCol = SortColumnOf(_sort);
+        bool vortexFirst = !_customSort;
+        _list.Sort((a, b) => VxServers.CompareServers(a, b, sortCol, _down, vortexFirst));
+
         _lines.Clear();
-        List<ServerEntry> busy = _list.Where(Lively).ToList(), quiet = _list.Where(s => !Lively(s)).ToList();
-        _busy = busy.Count;
-        if (busy.Count > 0) { _lines.Add(null); _lines.AddRange(busy); }
-        if (quiet.Count > 0) { _lines.Add(null); _lines.AddRange(quiet); }
+        _headings.Clear();
+        void AddSection(string title, List<ServerEntry> rows, bool accent)
+        {
+            if (rows.Count == 0) return;
+            _headings[_lines.Count] = (title, rows.Count, accent);
+            _lines.Add(null);
+            _lines.AddRange(rows);
+        }
+
+        if (vortexFirst && _gameFilter == ServerGameFilter.All)
+        {
+            List<ServerEntry> vortex = _list.Where(VxServers.IsVortex).ToList();
+            List<ServerEntry> other = _list.Where(s => !VxServers.IsVortex(s)).ToList();
+            if (vortex.Count > 0 && other.Count > 0)
+            {
+                AddSection("Vortex Arena", vortex, accent: true);
+                AddSection("People playing", other.Where(Lively).ToList(), accent: true);
+                AddSection("Waiting for players", other.Where(s => !Lively(s)).ToList(), accent: false);
+            }
+            else
+            {
+                AddSection("People playing", _list.Where(Lively).ToList(), accent: true);
+                AddSection("Waiting for players", _list.Where(s => !Lively(s)).ToList(), accent: false);
+            }
+        }
+        else
+        {
+            AddSection("People playing", _list.Where(Lively).ToList(), accent: true);
+            AddSection("Waiting for players", _list.Where(s => !Lively(s)).ToList(), accent: false);
+        }
+
         _table.Count = _lines.Count;
-        int at = _lines.FindIndex(s => s is not null && s.Address == _selected);
-        if (at < 0 && _lines.Count > 1) { at = 1; _selected = _lines[1]!.Address; }
+        int at = _lines.FindIndex(s => s is not null && (s.Address == _selected || s.AlternateAddress == _selected));
+        if (at >= 0) _selected = _lines[at]!.Address;
+        else if (_lines.Count > 1) { at = 1; _selected = _lines[1]!.Address; }
         _table.Selected = at;
         _table.Empty = _list.Count > 0 ? "" : LooksLikeAddress ? Localization.Tr("Press Enter to join this address") : VxServers.Totals().Servers == 0 ? VxServers.TotalsText()
             : _favorites ? Localization.Tr("No favorites yet. Click a star, or press F on a server.")
@@ -165,8 +297,6 @@ public sealed partial class ServersPage : VxPage
 
     /// <summary>Somebody is there: worth a picture and a row of its own size.</summary>
     private static bool Lively(ServerEntry s) => s.Queried && s.Humans > 0;
-
-    private static string Rules(ServerEntry s) { foreach ((string t, _) in VxServers.Chips(s)) return t; return ""; }
 
     private void Foot()
     {
@@ -179,7 +309,9 @@ public sealed partial class ServersPage : VxPage
 
     private void SortBy(int key)
     {
-        if (_sort == key) _down = !_down; else (_sort, _down) = (key, key == ByPlayers);
+        if (_customSort && _sort == key) _down = !_down;
+        else if (!_customSort && key == ByPlayers) (_customSort, _down) = (true, false);
+        else (_customSort, _sort, _down) = (true, key, key == ByPlayers);
         (_table.SortKey, _table.SortDown) = (_sort, _down);
         Refill();
     }
@@ -202,7 +334,7 @@ public sealed partial class ServersPage : VxPage
         int full = 0, empty = 0;
         foreach (ServerEntry s in VxServers.Known())
         {
-            if (!s.Queried) continue;
+            if (!s.Queried || !VxServers.MatchesGameFilter(s, _gameFilter)) continue;
             modes[Mode(s)] = modes.GetValueOrDefault(Mode(s)) + 1;
             VxServers.Code c = VxServers.CodeOf(s);
             codes[c] = codes.GetValueOrDefault(c) + 1;
@@ -289,7 +421,7 @@ public sealed partial class ServersPage : VxPage
     private void ShowDetail()
     {
         ServerEntry? s = _list.Find(e => e.Address == _selected);
-        string now = s is null ? "-" : $"{s.Address}|{s.Name}|{s.Map}|{s.Gametype}|{s.Players}|{s.Bots}|{s.MaxPlayers}|{s.Ping / 5}|{s.Favorite}|{s.PlayerNames}|{s.Queried}";
+        string now = s is null ? "-" : $"{s.Address}|{s.Name}|{s.Map}|{s.Gametype}|{s.Players}|{s.Bots}|{s.MaxPlayers}|{s.Ping / 5}|{s.Favorite}|{s.PlayerNames}|{s.Roster.Count}|{s.Region}|{s.PasswordProtected}|{s.Game}|{s.Queried}";
         if (now == _shownDetail) return;
         _shownDetail = now;
         foreach (Node n in _detail.GetChildren()) { _detail.RemoveChild(n); n.QueueFree(); }
@@ -335,6 +467,8 @@ public sealed partial class ServersPage : VxPage
         if (s.Queried)
         {
             facts.Add(("Ping", s.Ping < 0 ? Localization.Tr("No answer") : $"{s.Ping} ms"));
+            if (s.Region.Length > 0) facts.Add(("Region", s.Region));
+            if (s.PasswordProtected) facts.Add(("Password", Localization.Tr("Required")));
             if (s.HasPlayerStats) facts.Add(("Player stats", Localization.Tr("Recorded")));
             if (s.IsVortexArena && s.Version.Length > 0) facts.Add(("Version", s.Version));
             if (s.Map.Length > 0)
@@ -357,7 +491,8 @@ public sealed partial class ServersPage : VxPage
             }));
         }
 
-        string rules = s.IsIncompatibleXonotic ? "This server runs Xonotic's own code. The game joins it through its Xonotic mode, which needs Xonotic's data files."
+        string rules = s.IsRexuiz ? "This server runs Rexuiz. The game joins it through legacy compatibility mode."
+            : s.IsIncompatibleXonotic ? "This server runs Xonotic's own code. The game joins it through its Xonotic mode, which needs Xonotic's data files."
             : VxServers.ModOf(s).Length > 0 ? "This server plays by its own rules, so weapons, movement and scoring can differ from the normal game."
             : s.PureAvailable && !s.Pure ? "The server's owner has changed some of the normal settings." : "";
         List<(string Text, VxPaint.Tone Tone)> chips = VxServers.Chips(s).ToList();
@@ -372,22 +507,54 @@ public sealed partial class ServersPage : VxPage
             }));
             if (rules.Length > 0) col.AddChild(Vx.Pad(Vx.T(rules, Vx.Face.Body, 18f, Vx.ChipText, wrap: true), 0f, 12f, 0f, 0f));
         }
-        string[] names = MenuColorCodes.Strip(s.PlayerNames).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (names.Length > 0)
+        if (s.Roster.Count > 0)
         {
             col.AddChild(Vx.Gap(h: 22f));
-            col.AddChild(VxPanel.Heading("Playing now", names.Length.ToString(), out _, 19f));
+            col.AddChild(VxPanel.Heading("Playing now", s.Roster.Count.ToString(CultureInfo.InvariantCulture), out _, 19f));
             var grid = new GridContainer { Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
             grid.AddThemeConstantOverride("h_separation", Vx.P(18));
             grid.AddThemeConstantOverride("v_separation", 0);
-            foreach (string n in names.Take(32))
+            foreach (ServerPlayer p in s.Roster.Take(32))
             {
-                Control cell = Line(n, Vx.Face.Semi, 20f, 34f, Vx.Frost);
-                cell.SizeFlagsHorizontal = SizeFlags.ExpandFill;
-                cell.Draw += () => cell.DrawRect(new Rect2(0f, cell.Size.Y - 1f, cell.Size.X, 1f), Vx.Light(0.1f));
+                string cleanName = MenuColorCodes.Strip(p.Name).Trim();
+                if (cleanName.Length == 0) cleanName = p.Name;
+                bool isBot = p.Bot == true;
+                string label = isBot ? $"{cleanName} ({Localization.Tr("bot")})" : cleanName;
+                string scoreText = p.Score.HasValue ? p.Score.Value.ToString(CultureInfo.InvariantCulture) : "";
+                Color nameColor = isBot ? Vx.Muted : Vx.Frost;
+                Control cell = new Control { CustomMinimumSize = new Vector2(0f, Vx.F(34f)), MouseFilter = MouseFilterEnum.Ignore, SizeFlagsHorizontal = SizeFlags.ExpandFill }
+                    .With(l => l.Draw += () =>
+                    {
+                        float cy = l.Size.Y * 0.5f;
+                        float scoreW = scoreText.Length > 0 ? Vx.Width(scoreText, Vx.Face.Semi, 18f) + Vx.F(10f) : 0f;
+                        Vx.Text(l, 0f, cy, label, Vx.Face.Semi, 19f, nameColor, Math.Max(0f, l.Size.X - scoreW));
+                        if (scoreText.Length > 0)
+                            Vx.Text(l, 0f, cy, scoreText, Vx.Face.Semi, 18f, Vx.Muted, l.Size.X, 1);
+                        l.DrawRect(new Rect2(0f, l.Size.Y - 1f, l.Size.X, 1f), Vx.Light(0.1f));
+                    });
                 grid.AddChild(cell);
             }
             col.AddChild(grid);
+        }
+        else
+        {
+            string[] names = MenuColorCodes.Strip(s.PlayerNames).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (names.Length > 0)
+            {
+                col.AddChild(Vx.Gap(h: 22f));
+                col.AddChild(VxPanel.Heading("Playing now", names.Length.ToString(), out _, 19f));
+                var grid = new GridContainer { Columns = 2, MouseFilter = MouseFilterEnum.Ignore };
+                grid.AddThemeConstantOverride("h_separation", Vx.P(18));
+                grid.AddThemeConstantOverride("v_separation", 0);
+                foreach (string n in names.Take(32))
+                {
+                    Control cell = Line(n, Vx.Face.Semi, 20f, 34f, Vx.Frost);
+                    cell.SizeFlagsHorizontal = SizeFlags.ExpandFill;
+                    cell.Draw += () => cell.DrawRect(new Rect2(0f, cell.Size.Y - 1f, cell.Size.X, 1f), Vx.Light(0.1f));
+                    grid.AddChild(cell);
+                }
+                col.AddChild(grid);
+            }
         }
         _detail.AddChild(Vx.Scroll(col).At(pad, 150f, pad, 54f + 26f + 20f));
 
@@ -407,12 +574,11 @@ public sealed partial class ServersPage : VxPage
 
     private void PaintHeading(VxTable t, int row, Rect2 r)
     {
-        bool busy = row == 0 && _busy > 0;
-        int n = busy ? _busy : _list.Count - _busy;
+        if (!_headings.TryGetValue(row, out var h)) return;
         float cy = r.End.Y - Vx.F(22), x = r.Position.X + Vx.F(20);
-        x += Vx.Text(t, x, cy, Localization.Tr(busy ? "People playing" : "Waiting for players"), Vx.Face.Display, 20f, busy ? Vx.Frost : Vx.ChipText) + Vx.F(12);
-        x += Vx.Text(t, x, cy, n.ToString(), Vx.Face.Semi, 19f, Vx.Muted) + Vx.F(16);
-        t.DrawRect(new Rect2(x, Mathf.Round(cy), Mathf.Max(0f, r.End.X - x), 1f), busy ? Vx.A(Vx.Blue, 0.55f) : Vx.Light(0.12f));
+        x += Vx.Text(t, x, cy, Localization.Tr(h.Title), Vx.Face.Display, 20f, h.Accent ? Vx.Frost : Vx.ChipText) + Vx.F(12);
+        x += Vx.Text(t, x, cy, h.Count.ToString(), Vx.Face.Semi, 19f, Vx.Muted) + Vx.F(16);
+        t.DrawRect(new Rect2(x, Mathf.Round(cy), Mathf.Max(0f, r.End.X - x), 1f), h.Accent ? Vx.A(Vx.Blue, 0.55f) : Vx.Light(0.12f));
     }
 
     /// <summary>One block for every place, or for every few on a large server: people, then bots, then free places.</summary>
@@ -475,9 +641,25 @@ public sealed partial class ServersPage : VxPage
                 t.DrawTextureRect(icon, tab.Grow(-Vx.F(5)), false, Vx.Frost);
                 break;
             case 2:
-                Vx.Text(t, x, big ? up : cy, VxServers.Name(s), big ? Vx.Face.Bold : Vx.Face.Semi, big ? 23f : 20f, plain, w);
-                if (big) Vx.Text(t, x, down, VxServers.ModeName(s.Gametype), Vx.Face.Semi, 19f, dim, w);
+            {
+                // TODO: Revisit richer game differentiation (Vortex Arena vs Xonotic vs Rexuiz) in the server list later.
+                float nameX = x, nameW = w;
+                Texture2D? gameIcon = s.Queried
+                    ? Vx.GameIcon(s.Game.Length > 0 ? s.Game : (s.IsVortexArena ? "vortex" : "xonotic"))
+                    : null;
+                if (gameIcon is not null)
+                {
+                    float iconSize = Vx.F(big ? 24f : 22f);
+                    float iconCy = big ? up : cy;
+                    t.DrawTextureRect(gameIcon, new Rect2(Mathf.Round(x), Mathf.Round(iconCy - iconSize * 0.5f), iconSize, iconSize), false, Colors.White);
+                    float shift = iconSize + Vx.F(8f);
+                    nameX += shift;
+                    nameW = Math.Max(0f, nameW - shift);
+                }
+                Vx.Text(t, nameX, big ? up : cy, VxServers.Name(s), big ? Vx.Face.Bold : Vx.Face.Semi, big ? 23f : 20f, plain, nameW);
+                if (big) Vx.Text(t, nameX, down, VxServers.ModeName(s.Gametype), Vx.Face.Semi, 19f, dim, nameW);
                 break;
+            }
             case 3:
                 foreach ((string text, VxPaint.Tone tone) in VxServers.Chips(s))
                 {

@@ -164,6 +164,8 @@ public interface ICvarService
 {
     float GetFloat(string name);
     string GetString(string name);
+    /// <summary>Reset target for a registered or configured cvar. Minimal stores may have no baseline.</summary>
+    string GetDefault(string name) => "";
     void Set(string name, string value);
     void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None);
     void Register(string name, string defaultValue, CvarFlags flags, string? description)
@@ -247,6 +249,15 @@ public interface ISoundService
     /// non-audio implementations (tests) ignore it; the real <c>SoundService</c> tags <c>SoundEvent.Recipient</c>.
     /// </summary>
     void PlayAtFor(Entity recipient, Vector3 point, SoundChannel channel, string sample, float volume = 1f, float attenuation = 1f) { }
+
+    /// <summary>
+    /// QC <c>play2(recipient, …)</c>: play a 2D non-positional sound for a single client (<paramref name="recipient"/>)
+    /// only. The real <c>SoundService</c> tags <c>SoundEvent.Recipient</c> so <c>ServerNet.FlushSounds</c> unicasts it
+    /// to that client (and their spectators). Default falls back to <see cref="Play"/> so recording test doubles keep
+    /// observing single-client cues without needing a separate override.
+    /// </summary>
+    void PlayFor(Entity recipient, SoundChannel channel, string sample, float volume = 1f, float attenuation = 0f)
+        => Play(recipient, channel, sample, volume, attenuation);
 
     /// <summary>
     /// Stop the sound on <c>(e, channel)</c> — DP <c>sound(e, channel, SND_Null)</c>. Ends a looping sound

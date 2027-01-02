@@ -122,9 +122,10 @@ public partial class DialogMutators : MenuScreen, IQcDialog
             me.TD(1, 1.6f, s);
         me.TR();
             me.TDempty(0.2f);
-            // valueDigits 0, valueDisplayMultiplier 0.125: gravity shown in percent (no format string).
-            s = QcLook.Slider(Widgets.Slider("sv_gravity", 80, 400, 8, gravityTooltip, v => QcFormat.Decimals(v * 0.125f, 0)));
-            me.TD(1, 1.8f, new QcSliderCheckBox(800, true, s, "Low gravity", savedDefault: 200)); // good on silvercity
+            float normalGravity = float.TryParse(MenuState.Cvars.GetDefault("sv_gravity"), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out float defG) && defG > 0f ? defG : 730f;
+            s = QcLook.Slider(Widgets.Slider("sv_gravity", 80, 400, 8, gravityTooltip, v => QcFormat.Decimals(v * (100f / normalGravity), 0)));
+            me.TD(1, 1.8f, new QcSliderCheckBox(normalGravity, true, s, "Low gravity", savedDefault: 200)); // good on silvercity
         me.TR();
             me.TDempty(0.4f);
             me.TD(1, 1.6f, s);

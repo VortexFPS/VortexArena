@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using VortexArena.Common.Physics;
+using VortexArena.Engine.Collision;
+using VortexArena.Engine.Simulation;
 using VortexArena.Net;
 using Xunit;
 
@@ -195,5 +197,58 @@ public class MovementTimeBudgetTests
         // Long pause (> 2 s) clamps back to InitialReserve instead of banking minutes of speed-hack credit.
         budget.Refill(120.0);
         Assert.Equal(MovementTimeBudget.InitialReserve, budget.Allowance, precision: 6);
+    }
+
+    [Fact]
+    public void HonestClient_OnAServerThatDropsTime_IsNeverThrottled()
+    {
+        // A busy server, as at the start of a match: every step takes 125 ms and it sheds what it owes beyond
+        // 100 ms (sv_overload_timedrop), so its world runs at about 80% of real time. The client keeps real time.
+        const float step = 0.125f;
+        const float frame = 1f / 128f;
+        var sim = new SimulationLoop(new CollisionWorld())
+        {
+            BacklogDropSeconds = 0.1f,
+        };
+        var byWorldTime = new MovementTimeBudget();
+        var byRealTime = new MovementTimeBudget();
+        double real = 0;
+        for (int i = 0; i < 80; i++)
+        {
+            real += step;
+            sim.Advance(step);
+            byWorldTime.Refill(sim.Time);
+            byRealTime.Refill(real);
+            for (float sent = 0f; sent < step - 1e-4f; sent += frame)
+            {
+                byWorldTime.TryConsume(frame);
+                Assert.True(byRealTime.TryConsume(frame), $"throttled after {real:F2}s");
+            }
+        }
+
+        Assert.True(sim.Time < real * 0.9, $"the world lost no time: {sim.Time:F2} of {real:F2}s");
+        Assert.True(byWorldTime.ThrottledCommands > 50); // what players felt as being pulled back all the time
+        Assert.Equal(0, byRealTime.ThrottledCommands);
+    }
+
+    [Fact]
+    public void AfterTheServerStoodStill_TheWholeBacklogIsAccepted()
+    {
+        var budget = new MovementTimeBudget();
+        double now = 0;
+        for (int t = 0; t < 64; t++)
+        {
+            budget.Refill(now += ServerTick);
+            budget.TryConsume(ServerTick);
+        }
+
+        now += 0.8;
+        budget.Refill(now);
+        for (int i = 0; i < 48; i++) // 0.8 s at 60 fps, drained over several ticks
+        {
+            if (i % 15 == 14)
+                budget.Refill(now += ServerTick);
+            Assert.True(budget.TryConsume(1f / 60f), $"command {i} was throttled");
+        }
     }
 }

@@ -29,13 +29,15 @@ public static class MenuSounds
 
     private static void Play(string sound)
     {
+        int busIdx = AudioServer.GetBusIndex(VortexArena.Engine.Audio.AudioBusVolumes.MenuBus);
+        if (busIdx >= 0 && AudioServer.IsBusMute(busIdx)) return;
         if (MenuState.SharedAssets?.LoadSound("menu/" + sound) is not { } stream) return;
         if (_player is null || !GodotObject.IsInstanceValid(_player))
         {
             if (Godot.Engine.GetMainLoop() is not SceneTree tree) return;
             _player = new AudioStreamPlayer
             {
-                Name = "MenuSounds", Bus = "SFX", ProcessMode = Node.ProcessModeEnum.Always,
+                Name = "MenuSounds", Bus = VortexArena.Engine.Audio.AudioBusVolumes.MenuBus, ProcessMode = Node.ProcessModeEnum.Always,
                 Stream = new AudioStreamPolyphonic { Polyphony = 4 },
             };
             tree.Root.AddChild(_player);

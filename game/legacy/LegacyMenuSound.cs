@@ -97,6 +97,8 @@ public sealed class LegacyMenuSound : ILegacySound
             LastSound = sample;
             return true;
         }
+        float gain = Math.Clamp(volume, 0, 1) * Cvar("volume", 1) * Cvar("mastervolume", 1);
+        if (gain <= 0.0001f) return false;
         if (LoadSample(sample) is not { } stream) return false;
         AudioStreamPlayer? free = null;
         foreach (AudioStreamPlayer candidate in _voices)
@@ -111,9 +113,8 @@ public sealed class LegacyMenuSound : ILegacySound
                 _voices.Add(free);
             }
         }
-        float gain = Math.Clamp(volume, 0, 1) * Cvar("volume", 1) * Cvar("mastervolume", 1);
         free.Stream = stream;
-        free.VolumeDb = Mathf.LinearToDb(Math.Max(gain, 0.0001f));
+        free.VolumeDb = Mathf.LinearToDb(gain);
         free.Play();
         SoundsStarted++;
         LastSound = sample;
@@ -209,8 +210,12 @@ public sealed class LegacyMenuSound : ILegacySound
         _music.StreamPaused = false;
         _musicPaused = false;
         _track = name;
-        UpdateMusicVolume();
-        _music.Play();
+        float gain = Cvar("bgmvolume", 1) * Cvar("mastervolume", 1);
+        if (gain > 0.0001f)
+        {
+            _music.VolumeDb = Mathf.LinearToDb(gain);
+            _music.Play();
+        }
         _log($"cd: playing \"{name}\"{(loop ? " (looping)" : "")}");
     }
 
@@ -252,7 +257,17 @@ public sealed class LegacyMenuSound : ILegacySound
         }
         if (_music is null) return;
         float gain = Cvar("bgmvolume", 1) * Cvar("mastervolume", 1);
-        _music.VolumeDb = Mathf.LinearToDb(Math.Max(gain, 0.0001f));
+        if (gain <= 0.0001f)
+        {
+            if (_music.Playing) _music.StreamPaused = true;
+            return;
+        }
+        _music.VolumeDb = Mathf.LinearToDb(gain);
+        if (!_musicPaused)
+        {
+            if (_music.StreamPaused) _music.StreamPaused = false;
+            else if (!_music.Playing && _track.Length > 0) _music.Play();
+        }
     }
 
     public void Shutdown()

@@ -717,10 +717,23 @@ public sealed partial class GameWorld
     public float Time => Simulation.Time;
 
     /// <summary>
+    /// <see cref="Time"/> plus what an overloaded server left out of it: how much time the clients lived through,
+    /// and so the time to hold the lengths of their commands against.
+    /// </summary>
+    public double ClientTime => Time + Simulation.TimeLostSeconds;
+
+    /// <summary>
     /// Absolute sim time the match begins (QC <c>game_starttime</c>) — before this, the world runs but the
     /// match is in pre-game. Default 0 (start immediately). The host can set a countdown by raising this.
     /// </summary>
     public float GameStartTime { get; set; }
+
+    /// <summary>
+    /// The countdown to the match does not hold the players. Race qualifying goes on through the countdown to the
+    /// race when <c>sv_ready_restart_after_countdown</c> delays the reset to its end. Clients are told, because they
+    /// hold their own prediction through every other countdown.
+    /// </summary>
+    public bool PlayersMoveBeforeStart => GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
 
     /// <summary>
     /// How many map entities the spawn loop successfully handed to a registered spawnfunc (QC the count of
@@ -887,6 +900,9 @@ public sealed partial class GameWorld
             LoadedConfig = PreloadedServerConfig is not null
                 ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
                 : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            // Match the menu's reset baseline. A private server must reset to the shipped physics
+            // (e.g. gravity 730), before operator overrides, even if code registered a fallback first.
+            Services.CvarsImpl.LockDefaults();
             loadedTree = true;
         }
 
@@ -3142,14 +3158,13 @@ public sealed partial class GameWorld
                 continue;
             }
 
-            // QC: countdown bangs — play2(this, SND(TALK2)) once per whole second while in the countdown window.
-            // QC play2 is a MSG_ONE, non-positional (ATTEN_NONE) 2D cue heard ONLY by the idle client — route it
-            // through SoundSystem.Play2 (the port's play2 idiom), NOT Api.Sound.Play (that is SV_StartSound, which
-            // emits a 3D positional sound from the player's box to EVERYONE).
+            // Countdown audio cue: gentle blip on first warning and the final 5 seconds, unicast to the idle
+            // client only. Replaces Base's per-second TALK2 (1.5s full-scale ring overlapping across the whole
+            // countdown window) with a brief, lower-volume misc/talk cue.
             if (timeLeft <= countdownTime && p.WantsJoin == 0)
             {
-                if (timeLeft != st.IdleKickLastTimeLeft)
-                    SoundSystem.Play2(p, "TALK2");
+                if (timeLeft != st.IdleKickLastTimeLeft && (st.IdleKickLastTimeLeft == 0f || timeLeft <= 5f))
+                    SoundSystem.Play2Raw(p, "misc/talk", SoundLevels.VolBase * 0.5f);
                 st.IdleKickLastTimeLeft = timeLeft;
             }
         }
@@ -3450,8 +3465,7 @@ public sealed partial class GameWorld
         // Dead players skip command-driven movement. Their toss physics runs below. The
         // pre-match countdown freezes players (QC: time < game_starttime) — but WARMUP is freely playable, so
         // movement is allowed during warmup even though scoring/creature-damage are off.
-        bool qualifyingUntilDeferredReset = GameType is Race { QualifyingThenRace: true } && Warmup.HasDeferredReset;
-        bool preMatchFreeze = Time < GameStartTime && !Warmup.WarmupStage && !qualifyingUntilDeferredReset;
+        bool preMatchFreeze = Time < GameStartTime && !Warmup.WarmupStage && !PlayersMoveBeforeStart;
         // QC: an un-joined observer/spectator never runs PM_Main — its hull isn't simulated (no gravity).
         // (The connect-as-observer lifecycle sets MOVETYPE_NONE too, but gate movement explicitly.)
         // [T44] spectator free-flight: a free-fly spectator (MOVETYPE_NOCLIP/FLY, as QC PutSpectatorInServer)
@@ -3642,7 +3656,8 @@ public sealed partial class GameWorld
                     Movement.Move(p, command, Warpzones);
                     float ft = batch[i].FrameTime > 0f ? batch[i].FrameTime : Simulation.FrameTime;
                     acc += ft;
-                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale);
+                    AntiCheat.Physics(p, command, Time - total + acc, ft, ft, Simulation.TimeScale,
+                        Simulation.TimeLostSeconds);
 
                     if (weaponsPerCommand)
                     {
@@ -3651,7 +3666,7 @@ public sealed partial class GameWorld
                             p.ViewAngles = p.Angles = command.ViewAngles;
                         using (Prof.Sample("mp.weapon"))
                         {
-                            WeaponCommandStep.Begin(p, command.CommandSeq, ft, Time);
+                            WeaponCommandStep.Begin(p, command.CommandSeq, ft, ClientTime);
                             DispatchWeaponImpulse(p, command);
                             WeaponCommandStep.Run(p, command);
                             if (WeaponShot.Fired.Count != 0)
@@ -3682,7 +3697,8 @@ public sealed partial class GameWorld
                 // stay correct under slowmo.
                 Movement.Move(p, input, Warpzones);
                 if (!p.IsBot)
-                    AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale);
+                    AntiCheat.Physics(p, input, Time, Simulation.FrameTime, Simulation.FrameTime, Simulation.TimeScale,
+                        Simulation.TimeLostSeconds);
             }
         }
 
@@ -6346,6 +6362,7 @@ public sealed partial class GameWorld
 
     private void ResetMap(bool fakeRoundStart, bool clearScores)
     {
+        VortexArena.Common.Physics.PlayerSeparation.Reset();
         if (clearScores && !fakeRoundStart)
         {
             Scores.ClearAll();                       // QC Score_ClearAll precedes reset_map_global

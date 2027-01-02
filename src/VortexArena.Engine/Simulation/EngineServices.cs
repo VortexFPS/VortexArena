@@ -774,13 +774,18 @@ public sealed class CvarService : ICvarService
     /// registers is simply never surfaced: every reader walks <see cref="Names"/> and looks the description up,
     /// not the other way round).
     ///
-    /// <para>Three sources, in the order they land: the shipped cfg tree's <c>set name value "description"</c>
+    /// <para>Three sources, in priority order: the shipped cfg tree's <c>set name value "description"</c>
     /// third argument (the bulk — ~3000 Xonotic cvars), the packaged DP engine help table for the engine cvars
     /// those cfgs assign bare (<c>cl_maxfps</c>, <c>vid_*</c>, <c>r_*</c>…), and a C# <see cref="Register"/> that
     /// passes one. Concurrent because a threaded listen server may <see cref="Register"/> off the main thread
     /// while the console reads; it is never touched per-frame, so the dictionary's cost is irrelevant here.</para>
     /// </summary>
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _descriptions =
+        new(StringComparer.Ordinal);
+
+    // Server defaults register before cfg loading. Keep their help as a fallback so registration order
+    // cannot hide a more specific description supplied by the shipped configs or engine help table.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _registeredHelp =
         new(StringComparer.Ordinal);
 
     // WS1 stage 3 (sv_threaded): DUAL-MODE backing. Default = a plain Dictionary — the tick's hot path does
@@ -940,8 +945,8 @@ public sealed class CvarService : ICvarService
     /// </summary>
     public void Register(string name, string defaultValue, CvarFlags flags, string? description)
     {
-        if (!string.IsNullOrEmpty(description))
-            SetDescription(name, description!);
+        if (!string.IsNullOrWhiteSpace(description))
+            _registeredHelp.TryAdd(name, description);
         if (TryGetVar(name, out var existing))
         {
             // Idempotent for the VALUE (keep whatever a cfg/user already set), but a Register DECLARES the cvar:
@@ -1033,22 +1038,30 @@ public sealed class CvarService : ICvarService
     }
 
     /// <summary>
-    /// Attach DP's help string to a cvar name (see <see cref="_descriptions"/>). First writer wins for a given
-    /// name and a blank never overwrites: the cfg tree's own <c>set … "description"</c> is the authority for
-    /// Xonotic cvars, and the packaged engine table — loaded after it — only fills the gaps. Safe to call for a
-    /// cvar that does not exist (or never will); nothing reads a description except through a live cvar name.
+    /// Attach DP's help string to a cvar name (see <see cref="_descriptions"/>). By default first writer wins and
+    /// a blank never overwrites: the cfg tree's own <c>set … "description"</c> is the authority for Xonotic cvars,
+    /// and the packaged engine table — loaded after it — only fills the gaps. Pass <paramref name="overwrite"/> =
+    /// true when a higher-priority config layer (such as <c>vortex-*.cfg</c>) intentionally replaces an earlier
+    /// config description. Safe to call for a cvar that does not exist (or never will); nothing reads a
+    /// description except through a live cvar name.
     /// </summary>
     public void SetDescription(string name, string description)
+        => SetDescription(name, description, overwrite: false);
+
+    public void SetDescription(string name, string description, bool overwrite)
     {
         if (string.IsNullOrEmpty(name) || string.IsNullOrWhiteSpace(description))
             return;
-        _descriptions.TryAdd(name, description);
+        if (overwrite)
+            _descriptions[name] = description;
+        else
+            _descriptions.TryAdd(name, description);
     }
 
     /// <summary>The cvar's one-line help string, or "" when nothing has described it (DP prints it after the
     /// value in <c>Cvar_PrintHelp</c>; <c>search</c> matches keywords against it).</summary>
     public string GetDescription(string name)
-        => _descriptions.TryGetValue(name, out string? d) ? d : "";
+        => _descriptions.TryGetValue(name, out string? d) || _registeredHelp.TryGetValue(name, out d) ? d : "";
 
     /// <summary>True when the cvar's current value differs from its default (the reset dialogs flag these).</summary>
     public bool IsModified(string name)
@@ -1269,6 +1282,14 @@ public sealed class SoundService : ISoundService
     {
         if (recipient is null) return;
         Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point, Recipient: recipient));
+    }
+
+    public void PlayFor(Entity recipient, SoundChannel channel, string sample, float volume = 1f, float attenuation = 0f)
+    {
+        if (recipient is null) return;
+        sample = VortexArena.Common.Gameplay.GameHooks.ResolveAsset(recipient, sample, true);
+        using (Prof.Sample("snd.play"))
+            Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, Vector3.Zero, Recipient: recipient));
     }
 
     public void Stop(Entity e, SoundChannel channel)

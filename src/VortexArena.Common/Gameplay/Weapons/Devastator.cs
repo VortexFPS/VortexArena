@@ -530,7 +530,7 @@ public sealed class Devastator : Weapon
     // the owner is still wielding the Devastator and the rocket resource is now depleted (and not IT_UNLIMITED_AMMO),
     // force a switch to the best other owned weapon. QC: `cnt = WEP_DEVASTATOR.m_id; ATTACK_FINISHED(actor) = time;
     // actor.(weaponentity).m_switchweapon = w_getbestweapon(actor)`. SwitchToOtherWeapon (WeaponFireGate) ports
-    // w_getbestweapon + the ATTACK_FINISHED/m_switchweapon assignment; the rocket carries no slot, so locate the
+    // w_getbestweapon + the m_switchweapon assignment; the rocket carries no slot, so locate the
     // slot currently holding the Devastator on the owner. Mirrors Minelayer.ForceSwitchIfOutOfAmmo.
     private void ForceSwitchIfOutOfAmmo(Entity? owner)
     {
@@ -541,8 +541,10 @@ public sealed class Devastator : Weapon
         for (int i = 0; i < MutatorConstants.MaxWeaponSlots; ++i)
         {
             var slot = new WeaponSlot(i);
-            if (owner.WeaponState(slot).CurrentWeaponId == RegistryId)
+            WeaponSlotState st = owner.WeaponState(slot);
+            if (st.CurrentWeaponId == RegistryId)
             {
+                st.AttackFinished = WeaponTime.Now(owner);
                 SwitchToOtherWeapon(owner, slot);
                 return;
             }

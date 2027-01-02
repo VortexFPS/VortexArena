@@ -10,9 +10,16 @@ namespace VortexArena.Net;
 /// cleanly. Without a cross-tick allowance compared against real server time, a modified client could send
 /// multiple seconds of command time every real second and move proportionally faster than honest players.</para>
 ///
-/// <para>This token bucket refills with elapsed server time at <see cref="RefillRate"/> (1.01× to tolerate minor
+/// <para>The clock it is measured against must be the time that really passed (times <c>slowmo</c>, which the
+/// client's commands follow too), not the world's own time. A server that cannot keep up drops time it owes
+/// (<c>sv_overload_timedrop</c>), so its world runs slower than its clients do. Measured against the world, every
+/// honest client would then be sending too much, and the server would keep pulling them back.</para>
+///
+/// <para>This token bucket refills with elapsed real time at <see cref="RefillRate"/> (1.01× to tolerate minor
 /// client crystal skew) up to <see cref="MaxReserve"/> (0.45 s, enough for packet-loss / jitter bursts and brief
-/// hitches). A command is accepted whenever the allowance is positive (allowing one command's debt at most so
+/// hitches). When the server itself stood still for longer, the reserve grows to match, up to
+/// <see cref="MaxStallReserve"/>: the commands of that time are all waiting and are all honest. A
+/// command is accepted whenever the allowance is positive (allowing one command's debt at most so
 /// healthy low-fps frames are never sliced mid-command) and rejected once the allowance is exhausted — the caller
 /// still acks the rejected command's sequence so client prediction reconciles back instead of replaying speed-hack
 /// moves.</para>
@@ -25,8 +32,11 @@ public struct MovementTimeBudget
     /// <summary>Maximum burst reserve held for network jitter, packet loss, and brief client hitches.</summary>
     public const double MaxReserve = 0.45;
 
+    /// <summary>The most that one gap between two refills can add up to, when the server itself stood still.</summary>
+    public const double MaxStallReserve = 1.0;
+
     /// <summary>
-    /// Allowance refilled per second of server time. A 1% margin accommodates real-world crystal oscillator skew
+    /// Allowance refilled per second of real time. A 1% margin accommodates real-world crystal oscillator skew
     /// and sub-millisecond rounding across high-fps clients without offering any meaningful speed advantage.
     /// </summary>
     public const double RefillRate = 1.01;
@@ -44,20 +54,23 @@ public struct MovementTimeBudget
     /// <summary>Current remaining allowance in seconds (for diagnostics and tests).</summary>
     public readonly double Allowance => _allowance;
 
-    /// <summary>Advance the bucket to <paramref name="serverTime"/> (in seconds).</summary>
-    public void Refill(double serverTime)
+    /// <summary>Advance the bucket to <paramref name="now"/>, in seconds of real time scaled by <c>slowmo</c>.</summary>
+    public void Refill(double now)
     {
-        if (!_started || serverTime < _lastTime || serverTime - _lastTime > 2.0)
+        if (!_started || now < _lastTime || now - _lastTime > 2.0)
         {
             _started = true;
-            _lastTime = serverTime;
+            _lastTime = now;
             _allowance = InitialReserve;
             return;
         }
-        double elapsed = serverTime - _lastTime;
-        _lastTime = serverTime;
-        if (elapsed > 0.0)
-            _allowance = Math.Min(MaxReserve, _allowance + elapsed * RefillRate);
+        double refill = (now - _lastTime) * RefillRate;
+        _lastTime = now;
+        if (refill <= 0.0)
+            return;
+        // What a stall added above the usual reserve is kept until it is spent, as the backlog takes several ticks.
+        double most = Math.Max(_allowance, Math.Clamp(refill, MaxReserve, MaxStallReserve));
+        _allowance = Math.Min(most, _allowance + refill);
     }
 
     /// <summary>

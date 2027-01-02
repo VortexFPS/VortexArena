@@ -57,6 +57,10 @@ public static class MoveVarsBlock
         //      replicated so a remote client's prediction picks the same movement clip filter (players
         //      pass-through vs stock solid) as the authority. Unset default is ON (see AbsentDefaults). ----
         "sv_player_softcollision",         // players pass through each other; server pushes overlaps apart — default 1
+        "sv_uphill_recovery",              // fraction recovered along the ramp on landing, default 0
+        "sv_ramp_boost_max",               // upward ramp carry at takeoff, default 0 (off)
+        "sv_jump_stepheight",
+        "sv_ledge_climb_height",
         // Deliberately NOT replicated: MOVEVARS_TICRATE/TIMESCALE (the port advertises the tick rate at
         // handshake and ships dt per InputCommand), MOVEVARS_ENTGRAVITY (per-entity, not a cvar),
         // MOVEVARS_CL_TRACK_CANJUMP (a client→server cvar loopback — rides the sentcvar channel instead).
@@ -205,6 +209,18 @@ public static class MoveVarsBlock
         int n = System.Math.Min(values.Length, MovementCvars.Length);
         for (int i = 0; i < n; i++)
             cvars.Set(MovementCvars[i], values[i].ToString(System.Globalization.CultureInfo.InvariantCulture));
+        // Clear optional ramp settings left over from a local game or a newer server.
+        if (n < MovementCvars.Length)
+        {
+            if (n <= System.Array.IndexOf(MovementCvars, "sv_uphill_recovery"))
+                cvars.Set("sv_uphill_recovery", "0");
+            if (n <= System.Array.IndexOf(MovementCvars, "sv_ramp_boost_max"))
+                cvars.Set("sv_ramp_boost_max", "0");
+            if (n <= System.Array.IndexOf(MovementCvars, "sv_jump_stepheight"))
+                cvars.Set("sv_jump_stepheight", "0");
+            if (n <= System.Array.IndexOf(MovementCvars, "sv_ledge_climb_height"))
+                cvars.Set("sv_ledge_climb_height", "0");
+        }
     }
 
     /// <summary>Write the positional float block.</summary>

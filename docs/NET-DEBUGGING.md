@@ -47,7 +47,7 @@ Read the counters left to right; the stage where numbers stop tracking identifie
 
 - **`send` lags far behind `push`:** Client transmit is throttled—check `cl_netfps` and `InputSendInterval`.
 - **`recv` grows far slower than `send`:** Packets are being dropped in transit—inspect `enet throttle` (low throttle drops unreliable datagrams) and `loss`.
-- **`recv` is roughly 3× `enq`:** Normal redundancy (each datagram carries ~3 recent commands). An extreme ratio points to sequence-number wrap or desync.
+- **`recv` is roughly 3× `enq`:** Normal redundancy. Each datagram repeats the commands of the two datagrams before it (at least 3 commands, at most 40 in all), so two lost in a row lose no movement at any frame rate. An extreme ratio points to sequence-number wrap or desync.
 - **`enq` grows ahead of `batch`:** The server is receiving inputs but not draining its movement queue fast enough (server tick budget issue).
 - **`send − enq` is constant and non-zero, `recon ≈ 0`:** Normal network latency backlog—prediction hides it cleanly as long as reconciliation stays near zero.
 - **`pred` pulls ahead of `srvOrg`, then `recon` spikes repeatedly:** Classic rubberbanding—either `recv`/`enq` collapsed in transport, or the server intentionally froze player movement (countdown/intermission).

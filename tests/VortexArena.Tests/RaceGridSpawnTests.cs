@@ -58,6 +58,7 @@ public sealed class RaceGridSpawnTests
 
             Assert.InRange(world.GameStartTime - world.Time, 9.9f, 10f);
             Assert.Equal(deferred, race.Qualifying);
+            Assert.Equal(deferred, world.PlayersMoveBeforeStart);
             if (deferred)
             {
                 Assert.Equal(-400f, faster.Origin.X);
@@ -67,6 +68,7 @@ public sealed class RaceGridSpawnTests
                 Assert.Equal(-300f, faster.Origin.X);
             StepUntil(world, () => world.Time >= world.GameStartTime && !race.Qualifying);
 
+            Assert.False(world.PlayersMoveBeforeStart);
             Assert.False(world.Intermission.Running);
             Assert.Equal(0, GameScores.Get(faster, fastest));
             Assert.Equal(0f, race.FastestLapOf(faster));

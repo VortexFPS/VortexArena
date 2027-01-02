@@ -100,52 +100,68 @@ public class BotHuntPassDenyTests
     [Fact]
     public void DyingCarrier_PassesToNearbyTeammate()
     {
+        var previous = Api.Services;
         Facade();
         var ctf = new Ctf();
         ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 0));
         var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 0));
         ctf.Activate();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
+            var mate = NewPlayer(Teams.Red, new Vector3(-700, 0, 0)); // inside g_ctf_pass_radius (500)
+            var brain = new BotBrain(bot, skill: 6f) { GameType = ctf, GameTypeNetName = "ctf" };
+            brain.PlayerProvider = () => new List<Player> { bot, mate };
 
-        var bot = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
-        var mate = NewPlayer(Teams.Red, new Vector3(-700, 0, 0)); // inside g_ctf_pass_radius (500)
-        var brain = new BotBrain(bot, skill: 6f) { GameType = ctf, GameTypeNetName = "ctf" };
-        brain.PlayerProvider = () => new List<Player> { bot, mate };
+            ctf.FlagTouch(blue.Entity!, bot);
+            Assert.Same(blue, ctf.CarriedBy(bot));
 
-        ctf.FlagTouch(blue.Entity!, bot);
-        Assert.Same(blue, ctf.CarriedBy(bot));
+            bot.Health = 25f; // about to die → hand the flag off
+            var rater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        bot.Health = 25f; // about to die → hand the flag off
-        var rater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(brain, rater);
-
-        Assert.Null(ctf.CarriedBy(bot));                 // no longer carrying
-        Assert.Equal(FlagStatus.Passing, blue.Status);   // the flag is in flight
-        Assert.Same(mate, blue.PassTarget);              // toward the escort
-        Assert.NotEqual(CtfBotRole.Carrier, brain.CtfRole); // role re-balanced off carrier
+            Assert.Null(ctf.CarriedBy(bot));                 // no longer carrying
+            Assert.Equal(FlagStatus.Passing, blue.Status);   // the flag is in flight
+            Assert.Same(mate, blue.PassTarget);              // toward the escort
+            Assert.NotEqual(CtfBotRole.Carrier, brain.CtfRole); // role re-balanced off carrier
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]
     public void HealthyCarrier_DoesNotPass()
     {
+        var previous = Api.Services;
         Facade();
         var ctf = new Ctf();
         var red = ctf.SpawnFlag(Teams.Red, new Vector3(1000, 0, 0));
         var blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-1000, 0, 0));
         ctf.Activate();
+        try
+        {
+            var bot = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
+            var mate = NewPlayer(Teams.Red, new Vector3(-700, 0, 0));
+            var brain = new BotBrain(bot, skill: 6f) { GameType = ctf, GameTypeNetName = "ctf" };
+            brain.PlayerProvider = () => new List<Player> { bot, mate };
 
-        var bot = NewPlayer(Teams.Red, new Vector3(-900, 0, 0));
-        var mate = NewPlayer(Teams.Red, new Vector3(-700, 0, 0));
-        var brain = new BotBrain(bot, skill: 6f) { GameType = ctf, GameTypeNetName = "ctf" };
-        brain.PlayerProvider = () => new List<Player> { bot, mate };
+            ctf.FlagTouch(blue.Entity!, bot);
+            var rater = new GoalRater();
+            BotObjectiveRoles.RoleCtf(brain, rater);
 
-        ctf.FlagTouch(blue.Entity!, bot);
-        var rater = new GoalRater();
-        BotObjectiveRoles.RoleCtf(brain, rater);
-
-        Assert.Same(blue, ctf.CarriedBy(bot)); // healthy carrier keeps running it home
-        Assert.Equal(CtfBotRole.Carrier, brain.CtfRole);
-        Assert.True(rater.HasGoal);
-        Assert.Equal(red.HomeOrigin, rater.Best.Position);
+            Assert.Same(blue, ctf.CarriedBy(bot)); // healthy carrier keeps running it home
+            Assert.Equal(CtfBotRole.Carrier, brain.CtfRole);
+            Assert.True(rater.HasGoal);
+            Assert.Equal(red.HomeOrigin, rater.Best.Position);
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]

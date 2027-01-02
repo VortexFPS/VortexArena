@@ -708,7 +708,7 @@ public sealed class Wave14PerceptionAndWaterTests
     // Component 1: 8-map HeldOut lock in MapCourseSource
     // =============================================================================================
 
-    [Fact]
+    [NeedsMapsFact("stormkeep", "catharsis")]
     public void Wave14_HeldOutLock_BlocksAll8FromTraining_And_AllowsEvalHeldOut()
     {
         string[] expectedHeldOut =
@@ -1061,7 +1061,7 @@ public sealed class Wave14PerceptionAndWaterTests
         }
     }
 
-    [Fact]
+    [NeedsMapsFact("stormkeep", "solarium")]
     public void Wave14_F2_StormkeepToSolarium_WaterCacheNeverPoisoned()
     {
         string? dataRoot = ResolveRealMapDataRoot();

@@ -153,6 +153,77 @@ public class MasterAnnounceWireTests : IDisposable
     }
 
     [Fact]
+    public void The_Announce_Carries_AddressOverride_And_Additive_Metadata()
+    {
+        var snap = new MasterAnnounce.AnnounceSnapshot(
+            MasterUrl: _url, Port: 26000, Hostname: "Vortex Official", Map: "stormkeep", Gametype: "ctf",
+            Players: 1, Bots: 1, MaxPlayers: 16, GameVersion: "0.9.0", NetProtocol: 777,
+            Mutators: Array.Empty<string>(), SvPublic: 1, PasswordProtected: false,
+            AvailableForControl: false, ControlKeyFingerprint: null, ReportCatalog: false,
+            PackagePaths: Array.Empty<string>(), CatalogDownloadUrl: null, QueryPort: 26001,
+            AddressOverride: "203.0.113.42",
+            Game: "vortex",
+            ModName: "Vortex",
+            Pure: true,
+            FreeSlots: 14,
+            ServerFlags: 4,
+            QcStatus: "ctf:0.9.0:P0:S14:F4:MVortex::",
+            PlayerList: new[]
+            {
+                new Conductor.Protocol.ServerPlayer { Name = "Bryan", Score = 15, Team = 1, Ping = 18, Bot = false },
+                new Conductor.Protocol.ServerPlayer { Name = "[BOT]Aria", Score = 4, Team = 2, Bot = true },
+            },
+            RelayAddress: "203.0.113.43:26010");
+
+        _announce = new MasterAnnounce(() => snap, _log.Enqueue);
+        _announce.Tick();
+        Assert.True(WaitFor(() => !_bodies.IsEmpty), "the announce never reached the master");
+        JsonObject body = JsonNode.Parse(_bodies.First())!.AsObject();
+
+        Assert.Equal("203.0.113.42", (string)body["address_override"]!);
+        Assert.Equal("vortex", (string)body["game"]!);
+        Assert.Equal("Vortex", (string)body["mod_name"]!);
+        Assert.True((bool)body["pure"]!);
+        Assert.Equal(14, (int)body["free_slots"]!);
+        Assert.Equal(4, (int)body["server_flags"]!);
+        Assert.Equal("ctf:0.9.0:P0:S14:F4:MVortex::", (string)body["qc_status"]!);
+        Assert.Equal("203.0.113.43:26010", (string)body["relay_address"]!);
+        JsonArray players = body["player_list"]!.AsArray();
+        Assert.Equal(2, players.Count);
+        Assert.Equal("Bryan", (string)players[0]!["name"]!);
+        Assert.Equal(15, (int)players[0]!["score"]!);
+        Assert.False((bool)players[0]!["bot"]!);
+        Assert.True((bool)players[1]!["bot"]!);
+    }
+
+    [Fact]
+    public void State_Transitions_Are_Logged_Once_Without_Repeating_Steady_State()
+    {
+        _reply = (200, "application/json", """{"protocol_version":1,"state":"pending_challenge","server_id":"01LOG"}""");
+        _announce = new MasterAnnounce(() => Snapshot(queryPort: 26001), _log.Enqueue);
+
+        // 1) Initial PendingChallenge transition logs once.
+        _announce.Tick();
+        Assert.True(WaitFor(() => _log.Any(l => l.Contains("pending UDP challenge") && l.Contains("01LOG"))),
+            "expected PendingChallenge log: " + string.Join(" | ", _log));
+
+        // 2) Transition to Listed logs once.
+        _reply = (200, "application/json", """{"protocol_version":1,"state":"listed","server_id":"01LOG"}""");
+        _announce.OnMapChanged();
+        _announce.Tick();
+        Assert.True(WaitFor(() => _log.Any(l => l.Contains("listed on master") && l.Contains("01LOG"))),
+            "expected Listed log: " + string.Join(" | ", _log));
+
+        // 3) Repeating Listed does not emit a second Listed line.
+        int bodiesBefore = _bodies.Count;
+        _announce.OnMapChanged();
+        _announce.Tick();
+        Assert.True(WaitFor(() => _bodies.Count > bodiesBefore), "third announce did not arrive");
+        Thread.Sleep(150);
+        Assert.Equal(1, _log.Count(l => l.Contains("listed on master")));
+    }
+
+    [Fact]
     public void ResolveRetryDelay_HandlesDelta_HttpDate_AndClamping()
     {
         var now = new DateTimeOffset(2026, 12, 26, 12, 0, 0, TimeSpan.Zero);

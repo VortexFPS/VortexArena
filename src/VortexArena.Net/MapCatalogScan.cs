@@ -83,8 +83,17 @@ public static class MapCatalogScan
             try
             {
                 file = new FileInfo(path);
-                if (!file.Exists || file.Length <= 0)
+                if (!file.Exists)
                     continue;
+                if (file.LinkTarget is not null && file.ResolveLinkTarget(returnFinalTarget: true) is FileInfo target)
+                {
+                    if (!target.Exists || target.Length <= 0)
+                        continue;
+                }
+                else if (file.Length <= 0)
+                {
+                    continue;
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
             {
@@ -93,9 +102,12 @@ public static class MapCatalogScan
             }
 
             string sha;
+            long sizeBytes;
             try
             {
-                sha = HashFile(path);
+                (sha, sizeBytes) = HashFile(path);
+                if (sizeBytes <= 0)
+                    continue;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -113,7 +125,7 @@ public static class MapCatalogScan
             {
                 PackageSha256 = sha,
                 Name = Truncate(file.Name, MapCatalogProtocol.PackageNameMaxLength),
-                SizeBytes = file.Length,
+                SizeBytes = sizeBytes,
             });
 
             packages[sha] = Describe(sha, path, DownloadUrlFor(downloadBase, file.Name), log);
@@ -144,12 +156,16 @@ public static class MapCatalogScan
     }
 
     /// <summary>Streamed, because a content tree ships packs in the hundreds of megabytes and reading
-    /// one into memory to hash it would be a spike this can trivially avoid.</summary>
-    private static string HashFile(string path)
+    /// one into memory to hash it would be a spike this can trivially avoid. Returns <c>stream.Length</c>
+    /// (the resolved target byte length) rather than <c>FileInfo.Length</c>, because on Linux a symlink's
+    /// <c>lstat</c> length is the link target string length rather than the file size.</summary>
+    private static (string Sha256, long Length) HashFile(string path)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: 1 << 16, FileOptions.SequentialScan);
-        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        long length = stream.Length;
+        string sha = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        return (sha, length);
     }
 
     /// <summary>Read one package's metadata out of the archive. Only the hash is required (§4), so every

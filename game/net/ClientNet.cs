@@ -80,6 +80,7 @@ public sealed partial class ClientNet : IDisposable
         public readonly InterpolationBuffer Interp = new();
         public float LastServerTime;     // serverprevtime for the next Note()
         public NetEntityState State;     // latest decoded properties (model/frame/health/team) for the renderer
+        public StairSmoother? Stairs;    // players only
     }
 
     /// <summary>The client's own network entity id (assigned by the server at handshake). 0 until accepted.</summary>
@@ -180,6 +181,7 @@ public sealed partial class ClientNet : IDisposable
     /// state, seeded from the owner block's onground bool) — feeds the HUD mirror's OnGround flag so the
     /// physics/strafehud panels take the same ground branches on a pure client as on the listen host.</summary>
     public bool PredictedOnGround => _reconciler.Predicted.OnGround;
+    public VortexArena.Common.Physics.LedgeMotion PredictedLedge => _reconciler.Predicted.Ledge;
 
     /// <summary>QC view punch (<c>punchangle</c>): the weapon-recoil view kick the server applies on firing and
     /// decays (PM_check_punch). Added to the rendered view angles ONLY (not the aim), so the gun kicks the
@@ -528,25 +530,8 @@ public sealed partial class ClientNet : IDisposable
     public bool ImmediateButtons { get; set; } = true;
     private int _lastSentButtons; // last transmitted button bits (for the ImmediateButtons change-detect)
 
-    /// <summary>
-    /// Input commands pushed since the last datagram actually went out. The redundant tail is sized to cover ALL
-    /// of them — see <see cref="SendInput"/>'s "no command is ever stranded" note.
-    /// </summary>
-    private int _pushedSinceSend;
-
-    /// <summary>
-    /// Ceiling on commands per input datagram, so the redundant tail cannot exceed the MTU: one serialized
-    /// <see cref="InputCommand"/> is ~29 bytes, so 40 ≈ 1.2 KB of payload. When the frame rate would push past
-    /// this between two rate-gated sends, <see cref="SendInput"/> transmits early rather than dropping the
-    /// excess — the packet rate rises a little above ~2900 fps (at the default <c>cl_netfps</c> 72), which is a
-    /// far better trade than silently deleting simulated time. Also stays well inside
-    /// <see cref="PredictionBuffer.Capacity"/> (128), so every command in the tail is still resident.
-    /// </summary>
-    private const int MaxCommandsPerDatagram = 40;
-
-    /// <summary>Extra commands beyond the strictly-needed ones, so a single lost datagram doesn't strand an
-    /// input (the original redundancy's whole purpose).</summary>
-    private const int DropMargin = 3;
+    /// <summary>How many commands each input datagram repeats, so that lost datagrams lose no input.</summary>
+    private InputTail _inputTail;
 
     /// <summary>(Fix B) Set by the host each frame when the last render frame was a HITCH (dt &gt; threshold) — i.e. the
     /// shared listen-server thread stalled (GC / heavy map streaming). Arms the post-hitch stall hold in
@@ -634,6 +619,7 @@ public sealed partial class ClientNet : IDisposable
         _warpzoneCameras.Clear();
         MapPortals = new();
         ServerWarpzonePredictionKey = "";
+        ServerMapPackage = null;
         _radarLinks.Clear();
         _radarLinkSequence = null;
         // Reset the echoed snapshot clock so the first post-reconnect input frame doesn't carry a stale large
@@ -764,7 +750,8 @@ public sealed partial class ClientNet : IDisposable
         _writer.WriteUShort(pub.Length);
         _writer.WriteBytes(pub);
         HandshakeWire.WriteIntent(_writer, Intent); // [T80] tail: play or spectate
-        HandshakeWire.WriteClientFeatures(_writer, HandshakeWire.ClientFeatures.RelayTimeline); // [T80] tail: the relay control bar
+        HandshakeWire.WriteClientFeatures(_writer,
+            HandshakeWire.ClientFeatures.RelayTimeline | HandshakeWire.ClientFeatures.MapPackageInfo);
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -825,7 +812,7 @@ public sealed partial class ClientNet : IDisposable
         cmd.ViewTime = cmd.FireHeld ? PlayerRenderTime : 0f;
         uint seq = _inputBuffer.Push(cmd);
         DbgPush++; // net_input_trace diagnostic
-        _pushedSinceSend++;
+        _inputTail.Add();
 
         // Re-predict from the last authoritative state with the freshly-extended input history so the local
         // view reflects this tick immediately (client-side prediction). We reconcile against the last server
@@ -854,8 +841,8 @@ public sealed partial class ClientNet : IDisposable
         // cl_netfps. Button changes are infrequent (you don't toggle fire 144×/s), so this doesn't flood the link —
         // it just removes the up-to-one-interval (~13.9 ms) wait a fire would otherwise sit through.
         bool important = cmd.Impulse != 0 || (ImmediateButtons && cmd.Buttons != _lastSentButtons);
-        // Never let more commands pile up than one datagram can carry: transmit early instead of stranding them.
-        bool tailFull = _pushedSinceSend >= MaxCommandsPerDatagram - DropMargin;
+        // Never let more commands pile up than the datagrams can carry and repeat: transmit early instead.
+        bool tailFull = _inputTail.Full;
         if (important || tailFull || InputSendInterval <= 0f || now < _lastInputSend || now - _lastInputSend >= InputSendInterval)
         {
             // NO COMMAND IS EVER STRANDED. The tail must span every command pushed since the last datagram, not
@@ -869,7 +856,8 @@ public sealed partial class ClientNet : IDisposable
             // `cl.cmd.time - cl.movecmd[1].time` (cl_input.c:1840) and the queue only shifts once a move is
             // actually sent, so a suppressed frame's time rolls into the next delivered move. We keep per-frame
             // commands (Path A predicts every frame), so the equivalent guarantee is to carry them all.
-            int redundancy = Math.Min(MaxCommandsPerDatagram, _pushedSinceSend + DropMargin);
+            // A lost datagram must not strand any either, so the tail repeats the two datagrams before this one.
+            int redundancy = _inputTail.Take();
             _writer.Reset();
             _writer.WriteByte((byte)NetControl.InputFrame);
             _writer.WriteUShort(_snapHistory.LastDecodedSeq);
@@ -891,7 +879,6 @@ public sealed partial class ClientNet : IDisposable
             _transport.Flush();
             _lastInputSend = now;
             _lastSentButtons = cmd.Buttons; // for the cl_netimmediatebuttons change-detect above
-            _pushedSinceSend = 0;
         }
         return seq;
     }
@@ -993,6 +980,13 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.DamageNumbers:
                 if (Accepted)
                     HandleDamageNumbers(ref r);
+                break;
+            case NetControl.MapPackageInfo:
+                if (Accepted && MapPackageWire.ReadBody(ref r) is { } mapPkg)
+                {
+                    ServerMapPackage = mapPkg;
+                    MapPackageReceived?.Invoke(mapPkg);
+                }
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
@@ -1115,6 +1109,15 @@ public sealed partial class ClientNet : IDisposable
 
     /// <summary>QC warmup_stage — true during the pre-match warmup phase.</summary>
     public bool MatchWarmup { get; private set; }
+    private bool _movesBeforeStart;
+
+    /// <summary>The server holds the players in place at <paramref name="serverTime"/> until the match starts, so the
+    /// client must not predict movement.</summary>
+    private bool HeldBeforeStart(float serverTime) =>
+        HasMatchState && !MatchWarmup && !_movesBeforeStart && serverTime < MatchStartTime;
+
+    /// <inheritdoc cref="HeldBeforeStart"/>
+    public bool IsHeldBeforeStart => HeldBeforeStart(LatestServerTime);
 
     /// <summary>QC warmup_limit — warmup duration in seconds (≤ 0 = until ready / no limit).</summary>
     public float MatchWarmupLimit { get; private set; }
@@ -1163,6 +1166,7 @@ public sealed partial class ClientNet : IDisposable
         MatchStartTime = m.GameStart;
         MatchTimeLimit = m.TimeLimitSeconds;
         MatchWarmup = m.Warmup;
+        _movesBeforeStart = m.MovesBeforeStart;
         MatchWarmupLimit = m.WarmupLimit;
         MatchIntermission = m.Intermission;
         NextMap = m.NextMap ?? "";
@@ -1310,12 +1314,13 @@ public sealed partial class ClientNet : IDisposable
 
     // ---- waypoint sprites (S2C NetControl.Waypoints; QC the networked ENT_CLIENT_WAYPOINT entities) ----
 
-    private readonly List<VortexArena.Common.Gameplay.Waypoints.WaypointNet> _waypoints = new();
+    private readonly WaypointInterpolator _waypoints = new();
 
     /// <summary>The live waypoint sprites for this client (gametype objectives + player pings), already
     /// team/rule-filtered by the server. Drives the 3D in-world sprite layer + the radar icons. Replaced
-    /// wholesale each <see cref="NetControl.Waypoints"/> message; empty in waypoint-less modes (plain DM).</summary>
-    public IReadOnlyList<VortexArena.Common.Gameplay.Waypoints.WaypointNet> Waypoints => _waypoints;
+    /// wholesale each <see cref="NetControl.Waypoints"/> message; empty in waypoint-less modes (plain DM).
+    /// Positions are those at <see cref="PlayerRenderTime"/>, so a marker stays on the player or flag it marks.</summary>
+    public IReadOnlyList<VortexArena.Common.Gameplay.Waypoints.WaypointNet> Waypoints => _waypoints.Sample(PlayerRenderTime);
 
     private sealed class RadarPingHistory
     {
@@ -1433,8 +1438,7 @@ public sealed partial class ClientNet : IDisposable
         (_radarPings, _nextRadarPings) = (_nextRadarPings, _radarPings);
         _nextRadarPings.Clear();
         _waypointSequence = snapshotSequence;
-        _waypoints.Clear();
-        _waypoints.AddRange(tmp);
+        _waypoints.Note(tmp, packetTime, LatestServerTime);
     }
 
     // ---- items-time (S2C NetControl.ItemsTime; QC the CSQC itemstime net-temp message) ----
@@ -1806,6 +1810,13 @@ public sealed partial class ClientNet : IDisposable
     /// conditional map submodels the server did, so its rendered world + prediction collision match authority.</summary>
     public string ServerGametype { get; private set; } = "";
 
+    /// <summary>Optional active-map <c>.pk3</c> download metadata sent by the server via
+    /// <see cref="NetControl.MapPackageInfo"/>, or null if the server did not advertise one.</summary>
+    public MapPackageInfo? ServerMapPackage { get; private set; }
+
+    /// <summary>Raised on the client poll thread whenever the server delivers <see cref="NetControl.MapPackageInfo"/>.</summary>
+    public event Action<MapPackageInfo>? MapPackageReceived;
+
     /// <summary>The reason string from a server <c>HandshakeReject</c>, or null if we were never rejected. The host
     /// reads this to surface a graceful "couldn't join" notice instead of leaving the loading screen hung — a reject
     /// keeps <see cref="Accepted"/> false forever, which is otherwise indistinguishable from "still connecting".</summary>
@@ -1997,6 +2008,7 @@ public sealed partial class ClientNet : IDisposable
         // Reconstruct brush poses before replaying input. A missing baseline must not
         // erase the last good scene. Never feed inline models to the alias-model renderer.
         Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        var ledge = entities is null ? default : LedgeMotionWire.Read(ref r);
         if (entities is not null)
         {
             DemoTap?.RecordSnapshot(serverTime, entities);
@@ -2076,6 +2088,7 @@ public sealed partial class ClientNet : IDisposable
                 Origin = origin,
                 Velocity = velocity,
                 OnGround = onGround,
+                Ledge = ledge,
                 OnGroundMover = onGround && localMoveCarry.GroundBrushNetId != 0 && localMoveCarry.GroundVelocity != NVec3.Zero,
                 MoverCarryOffset = NVec3.Zero,
             };
@@ -2118,7 +2131,7 @@ public sealed partial class ClientNet : IDisposable
         // user saw lingering ~5s into live play. Clearing it every frozen snapshot makes go-live instant + clean.
         // The match-end hold is the same shape (#92): the server stops moving the player at intermission and the
         // predictor is frozen with it, so clear any residual instead of gliding it across the scoreboard.
-        if ((!MatchWarmup && MatchStartTime > 0f && serverTime < MatchStartTime) || MatchIntermission)
+        if (HeldBeforeStart(serverTime) || MatchIntermission)
             _reconciler.ResetError();
 
         if (entities is null)
@@ -2148,6 +2161,8 @@ public sealed partial class ClientNet : IDisposable
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
             var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
+            if (s.Kind == NetEntityKind.Player)
+                snap.StairOffset = StairOffsetOf(re, s, serverTime, teleported || respawned);
             re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager,
                 respawned);
             re.LastServerTime = serverTime;
@@ -2179,6 +2194,35 @@ public sealed partial class ClientNet : IDisposable
 
         HasEntitySnapshot = true;
         SnapshotRevision++;
+    }
+
+    /// <summary>Sees the stairs other players are on. Null draws them at the height the server says.</summary>
+    public StairProbe? PlayerStairs;
+    /// <summary>Seconds another player's body takes to glide over a single step.</summary>
+    public float PlayerStairTime;
+    public float PlayerJumpStepHeight;
+
+    // Smoothed from snapshot to snapshot, where a step is whole, and blended between them with the origin.
+    private float StairOffsetOf(RemoteEntity re, in NetEntityState s, float serverTime, bool snapped)
+    {
+        if (PlayerStairs is null)
+        {
+            re.Stairs = null;
+            return 0f;
+        }
+        // A server tick holds whole commands of the player, so the origin may be most of a tick off the clock.
+        StairSmoother stairs = re.Stairs ??= new StairSmoother { ClockSlack = 1f / 72f };
+        stairs.Probe = PlayerStairs;
+        stairs.StepHeight = PlayerStairs.StepHeight;
+        stairs.JumpStepHeight = PlayerJumpStepHeight;
+        stairs.EaseTime = PlayerStairTime;
+        float passed = serverTime - re.LastServerTime;
+        return stairs.Advance(new(s.Origin, s.Velocity, passed, (s.Flags & NetEntityFlags.OnGround) != 0)
+        {
+            // Out of sight for a while, or a replay that was wound back: what happened between is not known.
+            Snap = snapped || passed < 0f || passed >= InterpolationBuffer.MaxInterval || s.VehicleView.VehKind != 0
+                || (s.Flags & NetEntityFlags.Climbing) != 0,
+        });
     }
 
     private RemoteEntity GetOrCreateRemote(int netId)
@@ -2237,6 +2281,17 @@ public sealed partial class ClientNet : IDisposable
         into.Sort();
     }
 
+    /// <summary>As <see cref="SampleRemote(int, float, out NVec3, out NVec3)"/>, but where the player's hull is,
+    /// for what collides or is hit: on stairs the drawn body is up to a step above or below it.</summary>
+    public bool SampleRemoteHull(int netId, float now, out NVec3 origin)
+    {
+        origin = default;
+        if (NoLerp || !_remotes.TryGetValue(netId, out RemoteEntity? re) || !re.Interp.HasData)
+            return false;
+        origin = re.Interp.Sample(now).Origin;
+        return true;
+    }
+
     /// <summary>
     /// The interpolated render pose of remote entity <paramref name="netId"/> at client time
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
@@ -2261,7 +2316,7 @@ public sealed partial class ClientNet : IDisposable
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
         {
             Snapshot s = re.Interp.Sample(now);
-            origin = s.Origin;
+            origin = s.Origin + new NVec3(0f, 0f, s.StairOffset);
             angles = s.Angles;
             lean = s.Lean;
             return true;
@@ -2295,7 +2350,7 @@ public sealed partial class ClientNet : IDisposable
             if (!NoLerp && _remotes.TryGetValue(followId, out RemoteEntity? re) && re.Interp.HasData)
             {
                 Snapshot s = re.Interp.Sample(PlayerRenderTime);
-                origin = s.Origin;
+                origin = s.Origin + new NVec3(0f, 0f, s.StairOffset);
                 angles = s.Angles;
                 velocity = s.Velocity;
                 return true;

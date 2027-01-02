@@ -60,6 +60,50 @@ public static class ConfigLoader
     /// </summary>
     public const string VortexCommonEntry = "vortex-common.cfg";
 
+    // Character classes from data/core.pk3dir/commands.cfg:309-325 used by sv_vote_command_restriction_*
+    // (notably `set sv_vote_command_restriction_votemode "1;$_isgraph;$_isgraph"` in vortex-server.cfg).
+    // Seeded into private server config loads so vote argument validation matches the menu/client path
+    // without executing unrelated menu aliases from commands.cfg.
+    public const string VoteIsCntrl = "";
+    public const string VoteIsBlank = " ";
+    public const string VoteIsPunct = "!#%&'()*+,-./:<=>?@[]_`{|}~";
+    public const string VoteIsDigit = "0123456789";
+    public const string VoteIsUpper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    public const string VoteIsLower = "abcdefghijklmnopqrstuvwxyz";
+    public const string VoteIsXDigit = "0123456789abcdefABCDEF";
+    public const string VoteIsAlpha = VoteIsUpper + VoteIsLower;
+    public const string VoteIsAlnum = VoteIsAlpha + VoteIsDigit;
+    public const string VoteIsGraph = VoteIsPunct + VoteIsAlnum;
+    public const string VoteIsAscii = VoteIsGraph + VoteIsBlank;
+    public const string VoteIsPrint = VoteIsGraph + VoteIsBlank;
+    public const string VoteIsSpace = VoteIsBlank;
+
+    /// <summary>Seed the vote argument character-class cvars (<c>_isgraph</c>, <c>_isdigit</c>, …) matching
+    /// <c>commands.cfg</c> when not already present, so server-only config loads expand
+    /// <c>$_isgraph</c> identically to the full menu config pass.</summary>
+    public static void SeedVoteCharacterClasses(ICvarService cvars)
+    {
+        static void Seed(ICvarService c, string name, string value)
+        {
+            if (!c.Has(name))
+                c.Set(name, value);
+        }
+
+        Seed(cvars, "_iscntrl", VoteIsCntrl);
+        Seed(cvars, "_isblank", VoteIsBlank);
+        Seed(cvars, "_ispunct", VoteIsPunct);
+        Seed(cvars, "_isdigit", VoteIsDigit);
+        Seed(cvars, "_isupper", VoteIsUpper);
+        Seed(cvars, "_islower", VoteIsLower);
+        Seed(cvars, "_isxdigit", VoteIsXDigit);
+        Seed(cvars, "_isalpha", VoteIsAlpha);
+        Seed(cvars, "_isalnum", VoteIsAlnum);
+        Seed(cvars, "_isgraph", VoteIsGraph);
+        Seed(cvars, "_isascii", VoteIsAscii);
+        Seed(cvars, "_isprint", VoteIsPrint);
+        Seed(cvars, "_isspace", VoteIsSpace);
+    }
+
     /// <summary>
     /// Build an interpreter, pre-seed the conditional-exec aliases (so any stray <c>if_client</c>/<c>if_dedicated</c>
     /// directive runs its arguments rather than being misread), and execute each entry file in order. Later files
@@ -118,7 +162,10 @@ public static class ConfigLoader
     /// <see cref="VortexCommonEntry"/> comes last so the Vortex layer overrides the upstream chain.
     /// </remarks>
     public static ConfigInterpreter LoadServerConfig(ICvarService cvars, Func<string, string?> readFile)
-        => Load(cvars, readFile, ServerEntry, NotificationsEntry, VortexCommonEntry);
+    {
+        SeedVoteCharacterClasses(cvars);
+        return Load(cvars, readFile, ServerEntry, NotificationsEntry, VortexCommonEntry);
+    }
 
     /// <summary>
     /// Immutable pre-parsed snapshot of <see cref="LoadServerConfig"/> produced off-thread (or cached across
@@ -163,6 +210,7 @@ public static class ConfigLoader
         {
             var store = new SnapshotCvarStore();
             seedDefaults?.Invoke(store);
+            SeedVoteCharacterClasses(store);
 
             var maxPlayersCmds = new List<string[]>(4);
             var interp = new ConfigInterpreter(store, readFile);
@@ -225,31 +273,33 @@ public static class ConfigLoader
 
         private sealed class SnapshotCvarStore : ICvarService
         {
-            private readonly Dictionary<string, string> _all = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, string> _defaults = new(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Assigned = new(StringComparer.Ordinal);
             public readonly HashSet<string> Private = new(StringComparer.Ordinal);
 
             public float GetFloat(string name)
-                => _all.TryGetValue(name, out string? s) && float.TryParse(s, System.Globalization.NumberStyles.Float,
+                => float.TryParse(GetString(name), System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out float f) ? f : 0f;
 
             public string GetString(string name)
-                => _all.TryGetValue(name, out string? s) ? s : "";
+                => Assigned.TryGetValue(name, out string? s) ? s : GetDefault(name);
+
+            public string GetDefault(string name)
+                => _defaults.TryGetValue(name, out string? s) ? s : "";
 
             public void Set(string name, string value)
             {
-                _all[name] = value;
+                _defaults.TryAdd(name, value);
                 Assigned[name] = value;
             }
 
             public void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None)
             {
-                if (!_all.ContainsKey(name))
-                    _all[name] = defaultValue;
+                _defaults[name] = defaultValue;
             }
 
             public void MarkPrivate(string name) => Private.Add(name);
-            public bool Has(string name) => _all.ContainsKey(name);
+            public bool Has(string name) => _defaults.ContainsKey(name);
         }
     }
 }

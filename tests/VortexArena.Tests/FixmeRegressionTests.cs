@@ -109,20 +109,28 @@ public class FixmeRegressionTests
     [Fact]
     public void CarriedFlag_RidesTheCarrier_OnTick()
     {
+        var previous = Api.Services;
         var ctf = BuildCtf();
         FlagState blue = ctf.SpawnFlag(Teams.Blue, new Vector3(-100f, 0f, 0f));
         ctf.SpawnFlag(Teams.Red, new Vector3(100f, 0f, 0f));
         ctf.Activate();
+        try
+        {
+            var redPlayer = NewPlayer(Teams.Red);
+            redPlayer.Origin = new Vector3(-100f, 0f, 0f);
+            Assert.True(ctf.Pickup(redPlayer, blue));        // red carries the blue flag
 
-        var redPlayer = NewPlayer(Teams.Red);
-        redPlayer.Origin = new Vector3(-100f, 0f, 0f);
-        Assert.True(ctf.Pickup(redPlayer, blue));        // red carries the blue flag
+            redPlayer.Origin = new Vector3(500f, 0f, 200f);  // carrier runs off
+            ctf.Tick();                                       // QC setattachment follow
 
-        redPlayer.Origin = new Vector3(500f, 0f, 200f);  // carrier runs off
-        ctf.Tick();                                       // QC setattachment follow
-
-        Assert.NotNull(blue.Entity);
-        Assert.True((blue.Entity!.Origin - redPlayer.Origin).Length() < 64f,
-            "a carried flag must track its carrier, not stay at the pickup spot");
+            Assert.NotNull(blue.Entity);
+            Assert.True((blue.Entity!.Origin - redPlayer.Origin).Length() < 64f,
+                "a carried flag must track its carrier, not stay at the pickup spot");
+        }
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 }

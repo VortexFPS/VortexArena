@@ -81,6 +81,8 @@ public static class ClientSettings
         c.Register("chase_aim_converge", "1", save, "in third person, shots go to the point under the crosshair in the middle of the screen; 0 moves the crosshair to where the shot goes instead, as in Xonotic");
         c.Register("chase_muzzle_indicator", "1", save, "in third person, move the crosshair to where a wall you can see past would stop your shot (needs chase_aim_converge)");
         c.Register("chase_smart_fade", "1", save, "in third person, fade your character to crosshair_chase_playeralpha when a wall pushes the camera against it");
+        c.Register("chase_overhead", "0", save, "third-person overhead camera mode (0 = off, 1 = look down from above)");
+        c.Register("chase_pitchangle", "55", save, "camera pitch angle in degrees when chase_overhead is enabled");
         c.Register("r_drawexteriormodel", "0", save, "your own body in first person: 0 is not there, 1 throws a shadow, 2 is drawn in full (it will cover part of the view)");
     }
 
@@ -360,6 +362,14 @@ public static class ClientSettings
         c.Register("r_pvs_cull", "1");
         c.Register("r_bsp_pvs_index", "1", CvarFlags.None,
             "consolidate opaque world surfaces per material/megabatch and stream per-leaf PVS + frustum-culled front-to-back index buffers (0 = legacy 1024-unit cell grid; takes effect at next map load)");
+        c.Register("r_world_megabatch", "1", CvarFlags.None,
+            "combine compatible atlas-lightmapped world materials into Texture2DArray mega-batches (0 = off, 1 = on; takes effect at next map load)");
+        c.Register("r_pvs_frustum_cull", "", CvarFlags.None,
+            "per-frame CPU frustum culling on PVS world index buffers (empty = automatic: on for software GPUs, off for hardware GPUs; 0 = off, 1 = on)");
+        c.Register("r_dlight_tier_split", "", CvarFlags.None,
+            "split zero-dlight and packed-dlight world shaders at runtime (empty = automatic: on for software GPUs, off for hardware GPUs; 0 = off, 1 = on)");
+        c.Register("r_shadow_dlight_unshaded", "1", CvarFlags.None,
+            "allow the unshaded packed-light fast path for world and model dynamic lights (0 = force standard lit path, 1 = allow fast path)");
         c.Register("r_hud_cache", "-1", CvarFlags.None,
             "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport (-1 = auto: software GPUs only, 0 = off, 1 = force on)");
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to r_pvs_cull, OFF by default (PVS is the
@@ -436,6 +446,27 @@ public static class ClientSettings
         c.Register("in_pitch_max", "90");
         // Server-browser auto-refresh pause toggle (DP default 0).
         c.Register("net_slist_pause", "0");
+        c.Register("cl_master_url", Conductor.Protocol.AnnounceProtocol.DefaultMasterUrl, save,
+            "base URL of the Conductor master server the server browser fetches from (empty = classic dpmaster UDP fallback)");
+        c.Register("cl_curl_enabled", "1", save,
+            "automatically download missing map .pk3 packages over HTTPS when joining a server (0 = disabled)");
+        c.Register("cl_curl_maxspeed", "0", save,
+            "maximum map download speed in KB/s (0 = unlimited)");
+        // View bobbing, strafe roll, and crosshair trueaim rate (DarkPlaces engine defaults + Vortex trueaim throttle).
+        c.Register("cl_bob2smooth", "0.05", save,
+            "how fast view bobbing settles back after leaving the ground");
+        c.Register("cl_bob_limit", "7", save,
+            "maximum view bobbing distance from view offset in game units");
+        c.Register("cl_bob_velocity_limit", "400", save,
+            "maximum horizontal speed used to drive view bobbing");
+        c.Register("cl_bobup", "0.5", save,
+            "fraction of the bob cycle spent rising versus falling");
+        c.Register("cl_rollspeed", "200", save,
+            "horizontal strafe speed at which view roll reaches cl_rollangle");
+        c.Register("cl_crosshair_trueaim_rate", "30", CvarFlags.None,
+            "trueaim crosshair trace refresh rate in Hz (default 30; 0 = trace every frame)");
+        c.Register("cl_idle_warmup", "1", CvarFlags.None,
+            "warm remaining sounds and player models on a background thread during a match (0 = disabled)");
         // The bookmarked servers, as a space-separated list of addresses / public-key fingerprints. A cvar in
         // Base too (commands.cfg's addfav/delfav aliases append to and remove from exactly this one), which is
         // why the browser keeps its favourites here rather than in a file of its own. Archived, so a bookmark
@@ -751,9 +782,18 @@ public static class ClientSettings
     ///   <item><c>cl_stairsmooth_catchuptime</c> (0.1): close a step-sized lag within this time so a fast climb stays
     ///         inside the one-step clamp and never yanks the camera. 0 = fixed-speed (old) behaviour.</item>
     /// </list>
+    /// Both belong to the older smoothers, which are used with <c>cl_stairsmooth_predict 0</c>. With 1, the default,
+    /// <see cref="VortexArena.Net.StairSmoother"/> looks for the next step and climbs at the angle of the stairs.
+    /// <c>cl_stairsmoothspeed 0</c> turns either off.
     /// </summary>
     private static void RegisterStairSmoothDefaults(CvarService c)
     {
+        c.Register("cl_stairsmooth_predict", "1", CvarFlags.None,
+            "look for the next step and climb at the angle of the stairs; 0 = the older smoothing at cl_stairsmoothspeed");
+        c.Register("cl_stairsmooth_time", "0.22", CvarFlags.None,
+            "seconds the view takes to glide over a single step of 16 units");
+        c.Register("cl_stairsmooth_players", "1", CvarFlags.None,
+            "smooth the bodies of other players on stairs as well");
         c.Register("cl_stairsmoothspeed", "200");
         c.Register("cl_stairsmooth_snapspeed", "30");
         c.Register("cl_stairsmooth_catchuptime", "0.1");
@@ -1252,20 +1292,20 @@ public static class ClientSettings
     {
         // The mixer's own copy: a match refreshes it every frame (ClientWorld.DpFrame), but nothing does at the menu.
         VortexArena.Game.Audio.DpNative.ReadSettings();
-        float master = ChannelVol(c, "mastervolume");
-        float fold = VortexArena.Game.Audio.DpNative.Active ? master : 1f;
-        SetBusVolume("Master", VortexArena.Game.Audio.DpNative.Active ? 1f : master);
-        SetBusVolume("Music", ChannelVol(c, "bgmvolume") * fold);
-        // The "effects" bus stands in for the weapon/voice/item channels; use the loudest typical channel.
-        SetBusVolume("SFX", ChannelVol(c, "snd_channel0volume") * fold);
+        bool dpActive = VortexArena.Game.Audio.DpNative.Active;
+        if (dpActive && !VortexArena.Game.Audio.DpAudio.Instance.GameIsUpdating)
+            VortexArena.Game.Audio.DpAudio.Instance.Sound.RefreshVolumes();
 
-        // Per-channel buses (DP snd_channel<N>volume cvars → dedicated buses).
-        // Default to 1.0 (full volume) when the cvar is unset (Xonotic's stock default.cfg sets these to 1).
-        SetBusVolume("Weapon", ChannelVol(c, "snd_channel1volume") * fold);
-        SetBusVolume("Voice", ChannelVol(c, "snd_channel2volume") * fold);
-        SetBusVolume("Player", ChannelVol(c, "snd_channel7volume") * fold);
-        // Ambient inherits from the general effects channel (snd_channel0volume).
-        SetBusVolume("Ambient", ChannelVol(c, "snd_channel0volume") * fold);
+        VortexArena.Engine.Audio.AudioBusVolumes.BusGains gains =
+            VortexArena.Engine.Audio.AudioBusVolumes.Compute(c, dpActive);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.MasterBus, gains.Master);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.MusicBus, gains.Music);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.MenuBus, gains.Menu);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.SfxBus, gains.Sfx);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.WeaponBus, gains.Weapon);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.VoiceBus, gains.Voice);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.PlayerBus, gains.Player);
+        SetBusVolume(VortexArena.Engine.Audio.AudioBusVolumes.AmbientBus, gains.Ambient);
     }
 
     /// <summary>
@@ -1283,13 +1323,9 @@ public static class ClientSettings
         };
     }
 
-    /// <summary>True for a cvar DarkPlaces reads as a volume: mastervolume, volume, bgmvolume, snd_*volume.</summary>
+    /// <summary>True for a cvar that affects audio bus or mixer volume: mastervolume, volume, bgmvolume, r_weather_sound, snd_*volume.</summary>
     public static bool IsVolumeCvar(string name) =>
-        string.Equals(name, "mastervolume", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(name, "volume", StringComparison.OrdinalIgnoreCase)
-        || string.Equals(name, "bgmvolume", StringComparison.OrdinalIgnoreCase)
-        || (name.StartsWith("snd_", StringComparison.OrdinalIgnoreCase)
-            && name.EndsWith("volume", StringComparison.OrdinalIgnoreCase));
+        VortexArena.Engine.Audio.AudioBusVolumes.IsVolumeCvar(name);
 
     /// <summary>
     /// The stock Darkplaces audio-cvar defaults (snd_main.c). These are ENGINE cvars — Darkplaces registers them
@@ -1305,6 +1341,7 @@ public static class ClientSettings
         c.Register("mastervolume", "0.7", save);   // master volume
         c.Register("volume", "0.7", save);         // sound-effects volume
         c.Register("bgmvolume", "1", save);        // background-music volume
+        c.Register("snd_menuvolume", "1", save, "volume of menu click and focus sounds");
         c.Register("snd_staticvolume", "1", save); // ambient/static sounds
         // Per-entity-channel multipliers snd_channel0volume..snd_channel9volume (8/9 are QC music/ambient).
         for (int ch = 0; ch <= 9; ch++)
@@ -1358,15 +1395,12 @@ public static class ClientSettings
     private static void EnsureChannelBuses()
     {
         // The Godot project ships no bus layout (.tres), so only the default "Master" bus exists — every other
-        // bus this client routes to (MusicPlayer → "Music"; BusForChannel → "SFX"/"Weapon"/"Voice"/"Player"/
-        // "Ambient") must be created here. Without "Music"/"SFX" their volume sliders silently no-op and those
-        // players route to Master with a Godot "invalid bus" warning, so create the full set, all under Master.
-        EnsureBus("Music", "Master");
-        EnsureBus("SFX", "Master");
-        EnsureBus("Weapon", "Master");
-        EnsureBus("Voice", "Master");
-        EnsureBus("Player", "Master");
-        EnsureBus("Ambient", "Master");
+        // bus this client routes to (MusicPlayer → "Music"; MenuSounds → "Menu"; BusForChannel → "SFX"/
+        // "Weapon"/"Voice"/"Player"/"Ambient") must be created here. Without them their volume sliders silently
+        // no-op and those players route to Master with a Godot "invalid bus" warning, so create the full set
+        // under Master.
+        foreach (string bus in VortexArena.Engine.Audio.AudioBusVolumes.ChildBuses)
+            EnsureBus(bus, VortexArena.Engine.Audio.AudioBusVolumes.MasterBus);
     }
 
     /// <summary>Create a bus with the given name as a child of <paramref name="parentBus"/>, if it doesn't already exist.</summary>
@@ -1380,25 +1414,13 @@ public static class ClientSettings
         AudioServer.SetBusSend(count, parentBus);
     }
 
-    /// <summary>Read a per-channel volume cvar, defaulting to 1.0 (full) when unset (Xonotic stock default).</summary>
-    private static float ChannelVol(CvarService c, string cvarName)
-    {
-        float v = c.GetFloat(cvarName);
-        // If the cvar was never set (returns 0 from an empty store), treat as full volume (DP default = 1).
-        // A user who explicitly set 0 gets mute via SetBusVolume's mute logic — but the cvar string would be
-        // "0" not "", so we check for a truly absent cvar (GetString returns "").
-        if (v <= 0f && string.IsNullOrEmpty(c.GetString(cvarName)))
-            return 1f;
-        return v;
-    }
-
     /// <summary>Convert a linear 0..1 volume to dB and set it on the named bus, if that bus exists (0 = mute).</summary>
     private static void SetBusVolume(string busName, float linear)
     {
         int idx = AudioServer.GetBusIndex(busName);
         if (idx < 0)
             return;
-        bool mute = linear <= 0.0001f;
+        bool mute = VortexArena.Engine.Audio.AudioBusVolumes.IsMuted(linear);
         AudioServer.SetBusMute(idx, mute);
         if (!mute)
             AudioServer.SetBusVolumeDb(idx, Mathf.LinearToDb(Mathf.Clamp(linear, 0f, 1f)));

@@ -1256,7 +1256,7 @@ public sealed class Wave11ReliabilityTests
     // R1 / R3 / R5 / R6 / R7 — Training-only curriculum mixes, BenchMode isolation & held-out exclusion
     // =============================================================================================
 
-    [Fact]
+    [NeedsMapsFact("stormkeep", "go")]
     public void Wave11Curricula_R1_R3_R5_R6_R7_TrainingOnlyIsolation_BenchModeUntouched_HeldOutExcluded()
     {
         string? dataRoot = ResolveRealMapDataRoot();

@@ -242,6 +242,7 @@ public sealed partial class NetGame : Node3D
     private ViewEffects _viewEffects = null!;   // SEAM: T4's reusable screen-effects layer, on the net play path
     private AssetLoader? _assets;
     private AssetLoader? _injectedAssets;        // shared process-lifetime loader from MenuState — persists model/sound/material/texture/shader caches across maps & servers; null (or cl_persist_asset_cache 0) → build a fresh per-match loader
+    private LedgeHand _ledgeHand = null!;
     private ViewModel _viewModel = null!;       // first-person weapon view-model (CSQC viewmodel / wepent)
     private int _equippedWeaponId = int.MinValue; // weapon id currently in the viewmodel; rebuild only on a change
     private string _equippedVmOverride = "";       // per-weapon wr_viewmodel override (Tuba note model); rebuild on change
@@ -286,7 +287,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>Sub-stages of the post-_Ready handshake/spawn phase, used by <see cref="_Process"/> to drive
     /// the loading bar to BeginStage on each transition (not every frame).</summary>
-    private enum HandshakeStage { None, Connecting, WaitingForServer, Joining, Spawned }
+    private enum HandshakeStage { None, Connecting, DownloadingMap, WaitingForServer, Joining, Spawned }
     private MapBgmModels? _bgmModels;
     private MusicPlayer? _musicPlayer;          // client-side map music (cdtrack / target_music / trigger_music)
 
@@ -301,6 +302,9 @@ public sealed partial class NetGame : Node3D
     // matches stock Xonotic exactly. The port's adaptive stair offset + error-comp glide is the alternative
     // (faithful 0). Reset on respawn/teleport via the same path that clears the reconciler smoothing.
     private readonly VortexArena.Net.FaithfulViewSmoothing _faithfulSmoothing = new();
+    // One for the own view and body, one for all other players: they live on different clocks.
+    private readonly VortexArena.Net.StairSmoother _stairs = new();
+    private readonly VortexArena.Net.StairProbe _stairProbe = new(Client.PlayerGround.SweepHull);
 
     // The zoom scope reticle overlay (QC crosshair.qc DrawReticle), fed each frame in _Process from the networked
     // active weapon (ClientNet.ActiveWeaponId) + the zoom/button state — the net-path twin of PlayerController's.
@@ -755,6 +759,9 @@ public sealed partial class NetGame : Node3D
     // Standing player hull (Xonotic sv_player_mins/maxs), Quake units — same as PlayerController.HullMins/Maxs.
     private static readonly NVec3 HullMins = new(-16f, -16f, -24f);
     private static readonly NVec3 HullMaxs = new(16f, 16f, 45f);
+
+    // What blocks the predicted player: the mask a SOLID_SLIDEBOX player has on the server.
+    private const int CarrierHitMask = SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip;
 
     // Observer hull — QC PL_CROUCH_MIN/MAX, the size PutObserverInServer gives a free-flying spectator. Must
     // match the server's ApplyObserverHull or prediction and authority integrate different collisions.
@@ -1969,10 +1976,10 @@ public sealed partial class NetGame : Node3D
         // cl_bench_spectate (demo/benchmark captures) rides this cleanly: the host must stay an OBSERVER camera,
         // so BenchSpectateActive gates the [#44] host-join off and BenchSpectateThink glues the observer to a bot.
         //
-        // [#47] Port-default divergence: no idle auto-spectate by default. This now lives in the shipped cfg tree
-        // (xonotic-server.cfg sets sv_maxidle_playertospectator 0, was 60) instead of a post-load code Set — so an
-        // operator's config.cfg/console value actually wins and survives map changes, rather than being clobbered
-        // on every StartListenServer. The Base-faithful machinery in PlayerFrameIdleAll is intact either way.
+        // [#47] sv_maxidle_playertospectator lives in Cvars.cs / vortex-server.cfg (Vortex default 120, Base 60)
+        // instead of a post-load code Set — so an operator's config.cfg/console value actually wins and survives
+        // map changes, rather than being clobbered on every StartListenServer. The PlayerFrameIdleAll machinery
+        // runs from that live cvar either way.
 
         // A single-player campaign is "host AND play" too: g_campaign arms its own spectator-hold, so opt the
         // local host out (CampaignHostAutojoin) AND let the [#44] host-join block above spawn it — at the shipped
@@ -2121,6 +2128,7 @@ public sealed partial class NetGame : Node3D
             }
             _server = server;
             server.ContentVfs = _vfs;
+            server.BeginResolveActiveMapPackage();
             if (bsp is not null)
             {
                 string advertisedGametype = _serverWorld.GameType?.RegistryName ?? "dm";
@@ -2262,6 +2270,16 @@ public sealed partial class NetGame : Node3D
             string report = Menu.MenuState.RescanContent();
             _serverWorld?.VoteMenu.Reload();   // it lists the maps
             return report;
+        };
+        cmd.ExecConfigReader = path =>
+        {
+            if (!VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(path))
+                return null;
+            string local = System.IO.Path.Combine(VortexArena.Game.UserPaths.BaseDir,
+                VortexArena.Game.UserPaths.GameDirFolderName, path);
+            if (System.IO.File.Exists(local))
+                return System.IO.File.ReadAllText(local);
+            return _vfs?.ReadBaseText(path);
         };
 
         // Resolve map commands and rotation against the host's mounted content and cvars.
@@ -3185,7 +3203,7 @@ public sealed partial class NetGame : Node3D
         // the default mask let the rocket/orb block (and detonate on) the firer anyway. Match the server player's
         // mask via the DP dphitcontentsmask override so prediction and authority stay in lockstep. (See
         // Projectiles.MakeTrigger / TraceService.GenericHitMask.)
-        e.DpHitContentsMask = SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip;
+        e.DpHitContentsMask = CarrierHitMask;
         e.Flags |= EntFlags.Client | EntFlags.JumpReleased;
         e.Mins = HullMins;
         e.Maxs = HullMaxs;
@@ -4035,6 +4053,8 @@ public sealed partial class NetGame : Node3D
         _viewModel.FireOutside = FireOutside;
         _render.OwnShotStart = StartShotAtGun;
         _camera.AddChild(_viewModel);
+        _ledgeHand = new LedgeHand { Name = "LedgeHand" };
+        _camera.AddChild(_ledgeHand);
         _render.ViewModel = _viewModel;
         _render.Muzzles.Source = TryGetMuzzlePose;
         _render.Projectiles.ShooterOf = ShooterOfProjectile;
@@ -4151,10 +4171,14 @@ public sealed partial class NetGame : Node3D
             : (NVec3?)_viewAngles;
 
         // [T51] Floating damage-number layer (QC cl_damagetext). Full-rect overlay; fed each frame in _Process
-        // from the server-side DamagetextMutator's drained events, projected via the first-person _camera.
+        // from the server-side DamagetextMutator's drained events, projected via the first-person _camera. It has a
+        // layer of its own: the HUD's layer moves with damage shake and hud_dynamic_follow, which would pull the
+        // numbers off the players they belong to.
+        var damageTextLayer = new CanvasLayer { Name = "DamageTextLayer", Layer = 3 };
+        AddChild(damageTextLayer);
         _damageText = new VortexArena.Game.Client.DamageTextLayer { Name = "DamageText" };
         _damageText.SetAnchorsPreset(Control.LayoutPreset.FullRect);
-        _fullHud.AddChild(_damageText);
+        damageTextLayer.AddChild(_damageText);
 
         // Hit/typehit/kill feedback sounds (QC HitSound): non-positional, SFX bus. misc/hit is the pitched
         // damage-confirm beep (cl_hitsound modes 0-3); misc/typehit the team/chat-hit dink; misc/kill the
@@ -4453,11 +4477,12 @@ public sealed partial class NetGame : Node3D
                 Crouched = FollowedPlayerCrouched,
             };
         }
+        (NVec3 velocity, bool onGround) = DrawnMotion(_client?.PredictedVelocity ?? default, _carrier?.OnGround ?? false);
         return new ViewModel.ViewState
         {
-            VelocityQuake = _client?.PredictedVelocity ?? default,
+            VelocityQuake = velocity,
             ViewAnglesQuake = _viewAngles,
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = onGround,
             Crouched = _carrier?.IsDucked ?? false,
         };
     }
@@ -4549,6 +4574,8 @@ public sealed partial class NetGame : Node3D
     private bool _gunAppears;  // replay: the next installed gun is simply there instead of being raised
     private int _rlMirrorWeaponId = -1;
 
+    private readonly BindTable.EmptySwitchRelease _emptySwitch = new();
+
     private void EquipNetworkedWeapon()
     {
         if (_viewModel is null || !GodotObject.IsInstanceValid(_viewModel) || _client is not { Accepted: true })
@@ -4558,6 +4585,9 @@ public sealed partial class NetGame : Node3D
         // The owner now receives the physically held weapon, not the selection target.
         // The already-networked own-entity phase supplies its real drop/raise timing.
         byte? phase = _client.LocalState is { } own && own.Weapon == id ? own.WepPhase : null;
+        bool switching = _client.PredictedWeapons is { } mine ? mine.ActiveWeaponId != mine.HeldWeaponId
+            : _client.LocalState is { SwitchWeapon: >= 0 } me && me.SwitchWeapon != me.Weapon;
+        _emptySwitch.Watch(switching || id != _equippedWeaponId, VisualClock.Seconds);
         // Hide the gun when holstered (id<0), dead (Health<=0), the event/death chase camera is active — QC
         // view.qc viewmodel_draw masks the viewmodel when STAT(HEALTH)<=0 || chase_active (the shared view tracks
         // ChaseActive after UpdateCamera ran this frame), so the third-person death-cam doesn't show a floating gun.
@@ -4696,14 +4726,16 @@ public sealed partial class NetGame : Node3D
                 // cvar localcmds) until a physical re-press — but ONLY when the outgoing weapon is genuinely dry
                 // (the forced-switch signature; ClientHasWeapon(andAmmo) is the server's own W_SwitchToOtherWeapon
                 // dry test, so the Devastator's ammo>=4 floor counts as dry). A held trigger through a MANUAL
-                // switch (old weapon still usable) keeps firing, and a non-dry forced cycle (NIX) is untouched.
+                // switch keeps firing, and a non-dry forced cycle (NIX) is untouched. So does a trigger pressed again
+                // since the switch began (EmptySwitchRelease).
                 if ((BindTable.AttackHeld || BindTable.Attack2Held) && outgoing is not null
                     && MenuState.Cvars.GetString("cl_unpress_attack_on_empty_switch") != "0"
                     && (LocalServerPlayer ?? _hudMirror) is { } fireActor
                     && !VortexArena.Common.Gameplay.Inventory.ClientHasWeapon(fireActor, outgoing, andAmmo: true, complain: false))
                 {
-                    BindTable.ReleaseAttack();
-                    _attackLatch = _attack2Latch = false; // pending sub-tick taps die with the release
+                    (bool attack, bool attack2) = _emptySwitch.Release(VisualClock.Seconds);
+                    _attackLatch &= !attack; // pending sub-tick taps die with the release
+                    _attack2Latch &= !attack2;
                 }
             }
             _switchDropLeft -= (float)GetProcessDeltaTime();
@@ -5118,6 +5150,12 @@ public sealed partial class NetGame : Node3D
             float af = st.AttackFinished;
             // The refire timer follows the player's weapon clock, or the server's time while it has none.
             float weaponNow = p.HasWeaponClock ? WeaponTime.Now(p) : _serverWorld?.Time ?? 0f;
+            // Each weapon has its own timer: one that is still running when its weapon is taken up again is no new shot.
+            if (st.CurrentWeaponId != _viewmodelAttackWeapon)
+            {
+                _viewmodelAttackWeapon = st.CurrentWeaponId;
+                _viewmodelLastAttackFinished = af;
+            }
             if (!reloading && st.CurrentWeaponId == _equippedWeaponId && af > _viewmodelLastAttackFinished
                 && af > weaponNow)
             {
@@ -5143,9 +5181,9 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>Last seen slot-0 ATTACK_FINISHED — the per-shot fire-anim edge for the listen host (see
-    /// <see cref="UpdateViewModelReloadAnim"/>). Reset on equip is unnecessary: a stale higher value only
-    /// suppresses until the first shot pushes past it.</summary>
+    /// <see cref="UpdateViewModelReloadAnim"/>), and the weapon it belongs to.</summary>
     private float _viewmodelLastAttackFinished;
+    private int _viewmodelAttackWeapon = -1;
 
     /// <summary>
     /// (#41, upgraded r14 B/C) Sample the map's baked lightgrid at the camera and drive the viewmodel's
@@ -6435,6 +6473,7 @@ public sealed partial class NetGame : Node3D
         _demoPlayback = null;
         DisposeCampath(); // [T75] the camera-path sampler's private reader of the same demo
 
+        CancelClientMapDownload();
         if (_client is not null)
         {
             _client.EffectReceived -= OnEffectReceived;
@@ -6986,6 +7025,8 @@ public sealed partial class NetGame : Node3D
         if (_connectFailed)
             return; // Shell may already have torn down this match. Do not dispatch pending UI.
 
+        PumpClientMapDownload();
+
         // Advance the render clock: free-run by this frame's elapsed time with a BOUNDED RATE SLEW toward
         // server time (r16 rubberband fix). The previous design free-ran then corrected 20% of the error
         // as a STEP on each fresh snapshot — every step jolted the interpolation sampling clock, visibly
@@ -7128,23 +7169,29 @@ public sealed partial class NetGame : Node3D
 
                 // Match the server's observer state so the predicted leg runs the SAME branch as authority:
                 // the fly branch is selected by movetype, and the hull/eye must agree or the two integrate
-                // different collisions. QC PutObserverInServer: crouch hull, MOVETYPE_NOCLIP for free-fly.
+                // different collisions. QC PutObserverInServer: crouch hull; cl_clippedspectating (default 1)
+                // decides whether walls stop the observer.
                 if (IsLocalObserving)
                 {
-                    _carrier.MoveType = MoveType.Noclip;
+                    _carrier.MoveType = ClientManager.ObserverMoveType(
+                        (_sharedCvars?.GetFloat("cl_clippedspectating") ?? 0f) != 0f, IsEditorGametype);
+                    _carrier.DpHitContentsMask = 0; // the server's observer is SOLID_NOT: player clips don't stop it
                     _carrier.Mins = ObserverHullMins;
                     _carrier.Maxs = ObserverHullMaxs;
                 }
-                else if (_carrier.MoveType == MoveType.Noclip)
+                else if (_carrier.MoveType is MoveType.Noclip or MoveType.FlyWorldOnly)
                 {
                     _carrier.MoveType = MoveType.Walk;
+                    _carrier.DpHitContentsMask = CarrierHitMask;
                     _carrier.Mins = HullMins;
                     _carrier.Maxs = HullMaxs;
                 }
 
                 // Mirror the server-resolved per-player speed multiplier (Speed powerup / speed·disability buffs /
                 // entrap nade) and per-player gravity multiplier (trigger_gravity) onto the prediction carrier.
-                _carrier.SpeedMultiplierPredicted = _client.LocalSpeedMultiplier;
+                // For an observer the same field is its flight speed (ServerNet.WriteOwnerState).
+                _carrier.SpeedMultiplierPredicted = IsLocalObserving ? 0f : _client.LocalSpeedMultiplier;
+                _carrier.SpectatorSpeed = IsLocalObserving ? _client.LocalSpeedMultiplier : 0f;
                 _carrier.Gravity = _client.LocalGravity;
                 _carrier.ConveyorMoveDir = _client.LocalConveyorMoveDir;
 
@@ -7163,8 +7210,7 @@ public sealed partial class NetGame : Node3D
                 if (_movementStep is not null)
                     _movementStep.Frozen = _client.MatchIntermission
                         || _client.SpectatingNetId != 0
-                        || (_client.HasMatchState && !_client.MatchWarmup
-                            && _client.LatestServerTime < _client.MatchStartTime);
+                        || _client.IsHeldBeforeStart;
             }
 
             // NET-INPUT DIAGNOSTIC (dormant; `set net_input_trace 1`). Logs the full input→movement pipeline every
@@ -7328,8 +7374,10 @@ public sealed partial class NetGame : Node3D
         // DismissLoadingScreen when the player spawns. Final dismiss uses UpdateProgress to snap to 1.
         if (LoadingScreen is not null || _fallbackOverlay is not null)
         {
-            // What the server sends before the match can start: its client mod and the packages that go with it.
-            if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
+            // What the server sends before the match can start: a missing map .pk3 download, or its client mod.
+            if (_mapDownloadProgress is { } mapDownload)
+                LoadingScreen?.SetDownloadProgress(mapDownload);
+            else if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
                 LoadingScreen?.SetDownloadProgress(download);
             else
                 LoadingScreen?.ClearDownloadProgress();
@@ -7337,7 +7385,8 @@ public sealed partial class NetGame : Node3D
             // [T63] A replay viewer never spawns (it stays a Health-0 observer forever), so treat the first
             // snapshot as "spawned" there — otherwise the loading screen would never dismiss.
             HandshakeStage stage =
-                clientSpawned || welcomeReady || _demoPlayback is not null ? HandshakeStage.Spawned
+                IsMapDownloadActive    ? HandshakeStage.DownloadingMap
+                : clientSpawned || welcomeReady || _demoPlayback is not null ? HandshakeStage.Spawned
                 : !_client.Accepted    ? HandshakeStage.Connecting
                 : !viewReady           ? HandshakeStage.WaitingForServer
                 : HandshakeStage.Joining;
@@ -7349,6 +7398,9 @@ public sealed partial class NetGame : Node3D
                 {
                     case HandshakeStage.Connecting:
                         LoadingScreen?.BeginStage(LoadingStage.Ready, "Connecting to the server", 0.94f, 1.0f);
+                        break;
+                    case HandshakeStage.DownloadingMap:
+                        LoadingScreen?.BeginStage(LoadingStage.Ready, $"Downloading map {_mapDownloadTargetMap}", 0.95f, 5.0f);
                         break;
                     case HandshakeStage.WaitingForServer:
                         LoadingScreen?.BeginStage(LoadingStage.Ready, "Waiting for the match", 0.97f, 0.5f);
@@ -9229,7 +9281,7 @@ public sealed partial class NetGame : Node3D
             else if (state.Kind != NetEntityKind.Generic || state.Health <= 0 || (state.TurFlags & 2) != 0
                 || !AimHulls.TryModelHull(state.Model, out mins, out maxs))
                 continue;
-            if (!_client.SampleRemote(id, time, out NVec3 origin, out _)) origin = state.Origin;
+            if (!_client.SampleRemoteHull(id, time, out NVec3 origin)) origin = state.Origin;
             _aimHulls.Add(new AimHull(origin + mins, origin + maxs));
         }
         return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_aimHulls);
@@ -10915,6 +10967,8 @@ public sealed partial class NetGame : Node3D
             return false;
         _pendingImpulse = imp; // edge-triggered: SampleInput consumes it on the next command, then clears it
         _pendingImpulseFromConsole |= fromConsole;
+        if (IsWeaponSwitchImpulse(imp))
+            _emptySwitch.Chose(VisualClock.Seconds);
         // Instant local feedback: begin lowering the gun the moment a weapon-SELECT key is pressed, so the
         // switch starts visibly the same frame instead of waiting for the server round-trip (EquipNetworkedWeapon
         // then raises the new gun when the change confirms). Only weapon-select impulses (group/next/prev/last/
@@ -17397,6 +17451,59 @@ public sealed partial class NetGame : Node3D
     // Ordinary teleporter smoothing pulse.
     private float _lastSmoothedTeleportTime = -1f;
 
+    private bool TeleportedSinceSmoothing()
+    {
+        if (_carrier is null) return false;
+        bool teleported = _carrier.FixAngle;
+        if (_carrier.LastTeleportTime != _lastSmoothedTeleportTime)
+        {
+            _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
+            teleported |= _carrier.LastTeleportTime > 0f;
+        }
+        return teleported;
+    }
+
+    private void ConfigureStairs(VortexArena.Common.Services.ICvarService cv)
+    {
+        float time = CvarOr(cv, "cl_stairsmoothspeed", 200f) > 0f ? CvarOr(cv, "cl_stairsmooth_time", 0.22f) : 0f;
+        _stairProbe.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
+        _stairs.Probe = _stairProbe;
+        _stairs.StepHeight = _stairProbe.StepHeight;
+        _client!.PlayerJumpStepHeight = CvarOr(cv, "sv_jump_stepheight", 0f);
+        _stairs.JumpStepHeight = MovementParameters.PredictionOverride?.JumpStepHeight ?? _client.PlayerJumpStepHeight;
+        _stairs.EaseTime = time;
+        _client!.PlayerStairs = time > 0f && CvarOr(cv, "cl_stairsmooth_players", 1f) != 0f ? _stairProbe : null;
+        _client.PlayerStairTime = time;
+    }
+
+    /// <summary>What to add to the height of the own view and body, so that stairs are a slope to them.</summary>
+    private float OwnStairOffset(VortexArena.Common.Services.ICvarService cv, NVec3 origin, float eye, NVec3 velocity,
+        float dt, bool dead)
+    {
+        using var scope = VortexArena.Common.Diagnostics.Prof.Sample("ng.stairs");
+        bool snap = TeleportedSinceSmoothing() || IsLocalObserving || _fullHud?.Vehicle.InVehicle == true;
+        // A corpse follows the server's steps, and the view stands still at the end of a match. Only finish the glide.
+        if (dead || _client!.MatchIntermission) _stairs.CrossWarp();
+        // Without a command for every frame, the height is that of the last tick.
+        _stairs.ClockSlack = _perFrameInput ? 0.002f : SimulationLoop.TicRate + 0.002f;
+        bool carried = _client!.PredictedOnGroundMover;
+        float offset = _stairs.Advance(new(origin, velocity, dt, _carrier?.OnGround ?? true)
+        {
+            GroundNormal = _carrier?.GroundNormal ?? default,
+            OnMover = carried || _client.LocalGroundBrushNetId != 0 || _carrier is { OnGround: true, GroundEntity.Solid: Solid.Bsp },
+            MoverRise = carried ? _client.LocalGroundVelocity.Z : 0f,
+            // The pull-up already moves continuously. A second stair glide would drag
+            // the eye and the local body below the hand planted on the lip.
+            Snap = snap || _client.PredictedLedge.Climbing,
+        });
+        return offset > 0f ? _stairProbe.UnderCeiling(origin + new NVec3(0f, 0f, eye), offset) : offset;
+    }
+
+    // The motion that goes with the drawn height. Hopping up stairs the view climbs evenly, so neither it nor the
+    // weapon may nod at every jump and landing on the way.
+    private (NVec3 Velocity, bool OnGround) DrawnMotion(NVec3 velocity, bool onGround)
+        => _stairs.Hopping ? (velocity with { Z = _stairs.DrawnRise }, false) : (velocity, onGround);
+
     private WarpFrame _viewFrame;
     private bool _levelPortalRoll;
 
@@ -17412,6 +17519,7 @@ public sealed partial class NetGame : Node3D
             && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
+        _stairs.CrossWarp();
         _view.NotifyTeleported();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
             _viewModel.NotifyTeleported();
@@ -17992,8 +18100,7 @@ public sealed partial class NetGame : Node3D
         // no movement cvar helped). Match the server (and Base, whose CSQC prediction freezes the same way): predict
         // NO movement while frozen — zero the move axes + clear jump/crouch. WARMUP is freely playable, so it is NOT
         // frozen (MatchWarmup). View angles + fire are kept (look around; the weapon think is server-owned).
-        if (_client is not null && _client.HasMatchState && !_client.MatchWarmup
-            && _client.LatestServerTime < _client.MatchStartTime)
+        if (_client is { IsHeldBeforeStart: true })
         {
             forward = side = up = 0f;
             buttons &= ~(InputButtons.Jump | InputButtons.Crouch);
@@ -18136,6 +18243,8 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null || _camera is null)
             return;
+        if (_ledgeHand.Visible) _ledgeHand.Visible = false;
+        ConfigureStairs(Api.Cvars);
         float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
         if (_killerCam.Active && (_client.Health > 0 || _client.MatchIntermission || IsLocalObserving
@@ -18326,7 +18435,11 @@ public sealed partial class NetGame : Node3D
             forceWindow: faithfulSmoothing ? 0f : CvarOr(cv, "cl_movement_errorcompensation_force_time", 0.12f));
 
         float eyeOfsZ = _carrier?.ViewOfs.Z ?? EyeHeight;
-        if (faithfulSmoothing)
+        bool lookAhead = CvarOr(cv, "cl_stairsmooth_predict", 1f) != 0f;
+        if (!lookAhead) _stairs.Reset();
+        if (lookAhead)
+            predicted.Z += OwnStairOffset(cv, predicted, eyeOfsZ, viewVelocity, dtSim, localDead);
+        else if (faithfulSmoothing)
         {
             // Faithful stair smoothing on the predicted origin (driven by the real frame dt). The smoothed origin Z
             // feeds OriginQuake.Z. The PredictionErrorOffset above is 0 here (errorcomp forced off).
@@ -18336,13 +18449,7 @@ public sealed partial class NetGame : Node3D
             bool groundNetworkEntity = _client.LocalGroundBrushNetId != 0
                 || (onground && _carrier?.GroundEntity is { Solid: Solid.Bsp });
             // ApplyWarpFrame resets the smoother directly for map crossings.
-            bool teleported = _carrier?.FixAngle ?? false;
-            if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
-            {
-                _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
-                if (_carrier.LastTeleportTime > 0f)
-                    teleported = true;
-            }
+            bool teleported = TeleportedSinceSmoothing();
             VortexArena.Net.FaithfulViewSmoothing.Result r =
                 _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported, groundNetworkEntity);
             predicted.Z = r.StairZ;
@@ -18369,10 +18476,11 @@ public sealed partial class NetGame : Node3D
 
         UpdateKillerCam(dt, localDead && !IsLocalObserving, predicted, eyeOfsZ);
 
+        (NVec3 viewMotion, bool viewOnGround) = DrawnMotion(viewVelocity, _carrier?.OnGround ?? false);
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
-            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
+            VelocityQuake = viewMotion, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
             // Dead, the view turns to the killer instead (_viewAngles stays: the server sets it anew at respawn).
@@ -18397,7 +18505,7 @@ public sealed partial class NetGame : Node3D
             EyeHeightZ = eyeOfsZ,
             // QC IS_ONGROUND / (input_buttons & BIT(1)): drive the horizontal view-bob smooth ramp (cl_bob2, off
             // by default) and the fall-bob swing trigger (cl_bobfall 0.05 — ON in stock Xonotic: the landing dip).
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = viewOnGround,
             JumpHeld = BindTable.JumpHeld,
         };
         // QC cl_eventchase_vehicle: while seated in a vehicle the shared view engages the cockpit/chase pull-back
@@ -18433,6 +18541,10 @@ public sealed partial class NetGame : Node3D
             && _client.SpectatingNetId == 0 && !_client.MatchIntermission && !_view.InVehicle
             && _client.ActiveViewLocation is null);
         bool showLocalBody = !IsLocalObserving && (_view.ChaseActive || _client.ActiveViewLocation is not null);
+        if (_client.PredictedLedge is { Climbing: true } grip && !showLocalBody && !localDead
+            && !IsLocalObserving && _client.SpectatingNetId == 0 && !_client.MatchIntermission
+            && !_view.InVehicle && _viewModel is { Visible: true })
+            _ledgeHand.Pose(grip, _camera, _viewModel.GunAlign == 4);
         if (_entityView is not null)
         {
             // r_drawexteriormodel keeps the body in first person too, for its shadow (or, at 2, all of it).
@@ -19653,7 +19765,7 @@ public sealed partial class NetGame : Node3D
     /// One-shot (<see cref="_clientMapLoaded"/>); inert on a listen server (its map is loaded in
     /// <see cref="StartListenServer"/>) and when the map can't be resolved in the VFS (stays on the flat floor).
     /// </summary>
-    private void LoadClientMapFromServer(string mapName, string gametype)
+    private void LoadClientMapFromServer(string mapName, string gametype, bool allowDownload = true)
     {
         if (_clientMapLoaded || _isListenServer || string.IsNullOrWhiteSpace(mapName))
             return;
@@ -19677,6 +19789,11 @@ public sealed partial class NetGame : Node3D
                 _map = mapName;
                 _gametype = gametype;
                 GD.Print($"[NetGame] client: map '{mapName}' not installed locally — waiting for host editor snapshot.");
+                return;
+            }
+            if (allowDownload)
+            {
+                BeginClientMapDownload(mapName, gametype);
                 return;
             }
             GD.PrintErr($"[NetGame] client: server map '{mapName}' not found in the VFS — staying on the flat " +

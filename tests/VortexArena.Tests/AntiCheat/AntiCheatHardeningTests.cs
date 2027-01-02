@@ -45,7 +45,7 @@ public sealed class AntiCheatHardeningTests
         Vector3 honestAngles = new(12.5f, -45.25f, 0f);
         float fwd = 1f, side = -0.5f, up = 0f, dt = 1f / 72f;
         var ok = ac.SanitizeAndTrackInput(p, ref honestAngles, ref fwd, ref side, ref up, ref dt,
-            serverTime: 0.014f, minDt: 0.002f, maxDt: 0.05f, enforceClockBudget: true);
+            clientTime: 0.014f, minDt: 0.002f, maxDt: 0.05f, enforceClockBudget: true);
 
         Assert.False(ok.HadInvalidFields);
         Assert.False(ok.ClockBudgetExceeded);
@@ -57,7 +57,7 @@ public sealed class AntiCheatHardeningTests
         Vector3 badAngles = new(float.NaN, float.PositiveInfinity, 200f);
         float bf = float.NaN, bs = 5f, bu = -3f, bdt = float.NaN;
         var bad = ac.SanitizeAndTrackInput(p, ref badAngles, ref bf, ref bs, ref bu, ref bdt,
-            serverTime: 0.028f, minDt: 0.002f, maxDt: 0.05f, enforceClockBudget: true);
+            clientTime: 0.028f, minDt: 0.002f, maxDt: 0.05f, enforceClockBudget: true);
 
         Assert.True(bad.HadInvalidFields);
         Assert.True(float.IsFinite(badAngles.X) && float.IsFinite(badAngles.Y) && float.IsFinite(badAngles.Z));

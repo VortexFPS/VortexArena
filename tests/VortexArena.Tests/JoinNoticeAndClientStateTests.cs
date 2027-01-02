@@ -132,4 +132,50 @@ public sealed class JoinNoticeAndClientStateTests
         }
         finally { world.Shutdown(); }
     }
+
+    [Fact]
+    public void IdleToSpectatorDefaultsTo120AndUsesGentleUnicastWarningSound()
+    {
+        var world = NewWorld(cvars =>
+        {
+            cvars.Set("sv_maxidle_minplayers", "0");
+        });
+        try
+        {
+            Assert.Equal(120f, world.Services.Cvars.GetFloat("sv_maxidle_playertospectator"));
+
+            // Shorten the threshold to 30s (countdown window = 10s) to exercise the full warning cadence.
+            world.Services.Cvars.Set("sv_maxidle_playertospectator", "30");
+            Player player = world.Clients.ClientConnect(netName: "idler").Player;
+            Assert.True(world.Clients.Join(player));
+            Assert.True(world.Clients.Spawn(player));
+
+            var state = world.PlayerStates.Of(player);
+            state.IdleSince = world.Time > 0f ? world.Time : 0.01f;
+            float idleStart = state.IdleSince;
+
+            var warningCues = new List<(float TimeLeft, SoundEvent Event)>();
+            world.Services.SoundImpl.Broadcast += ev =>
+            {
+                if (ev.Sample is "misc/talk" or "misc/talk2")
+                    warningCues.Add((MathF.Ceiling(30f - (world.Time - idleStart)), ev));
+            };
+
+            // Step through 31s of inactivity in 0.1s increments.
+            for (int i = 0; i < 310; i++)
+                world.Frame(0.1f);
+
+            Assert.True(player.IsObserver);
+            // Expect one soft cue when the countdown starts (10s left) plus the final 5 seconds (5..1).
+            Assert.Equal(new[] { 10f, 5f, 4f, 3f, 2f, 1f }, warningCues.Select(c => c.TimeLeft).ToArray());
+            foreach (var (_, ev) in warningCues)
+            {
+                Assert.Equal("misc/talk", ev.Sample);
+                Assert.Equal(SoundLevels.VolBase * 0.5f, ev.Volume, precision: 3);
+                Assert.Equal(SoundLevels.AttenNone, ev.Attenuation);
+                Assert.Same(player, ev.Recipient);
+            }
+        }
+        finally { world.Shutdown(); }
+    }
 }

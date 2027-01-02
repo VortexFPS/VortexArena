@@ -439,13 +439,19 @@ public partial class ServerListBox : MenuListBox
             x += iconSize;
         }
 
-        // The encryption slot: this port has no crypto layer, so nothing is drawn, but the QC always steps past
-        // it and the icons after it keep their places.
+        // TODO: Revisit richer game differentiation (Vortex Arena vs Xonotic vs Rexuiz) in the server list later.
+        // Slot 1 (formerly unused AES encryption slot) displays the server's game icon.
+        if (s.Queried)
+        {
+            string? gameIcon = GameIconName(s);
+            if (gameIcon is not null)
+                Icon(gameIcon);
+        }
         x += iconSize;
 
-        if (s.ModName == "xonotic")
+        if (ServerListInfo.IsStockGame(s.ModName))
         {
-            // On stock Xonotic the purity flag should always be reported; if it isn't, treat that as impure
+            // On stock Xonotic/Vortex the purity flag should always be reported; if it isn't, treat that as impure
             // and draw nothing (the QC does the same).
             if (s.PureAvailable && s.Pure)
                 Icon("icon_pure1");
@@ -478,6 +484,22 @@ public partial class ServerListBox : MenuListBox
         }
     }
 
+    private static string? GameIconName(ServerEntry s)
+    {
+        if (!s.Queried)
+            return null;
+        if (s.IsVortexArena || string.Equals(s.Game, "vortex", StringComparison.OrdinalIgnoreCase))
+            return "icon_game_vortex";
+        if (s.IsRexuiz)
+            return MenuSkin.SkinImage("icon_game_rexuiz") is not null ? "icon_game_rexuiz" : null;
+        return "icon_game_xonotic";
+    }
+
+    private static string GameDisplayName(ServerEntry s)
+        => s.IsVortexArena || string.Equals(s.Game, "vortex", StringComparison.OrdinalIgnoreCase)
+            ? "Vortex Arena"
+            : s.IsRexuiz ? "Rexuiz" : "Xonotic";
+
     /// <summary>
     /// The tooltip the QC shows while the cursor is over the icon strip, describing what the icons mean for
     /// this row (serverlist.qc:1050).
@@ -485,9 +507,11 @@ public partial class ServerListBox : MenuListBox
     public string IconTooltip(ServerEntry s)
     {
         var parts = new List<string>();
+        if (s.Queried)
+            parts.Add(GameDisplayName(s));
         if (SeenIPv4 && SeenIPv6)
             parts.Add(s.IsIPv6 ? "IPv6" : "IPv4");
-        string mod = s.ModName is "" or "xonotic" ? Localization.Tr("Default") : s.ModName;
+        string mod = s.ModName.Length == 0 || ServerListInfo.IsStockGame(s.ModName) ? Localization.Tr("Default") : s.ModName;
         if (s.PureAvailable)
             mod += s.Pure ? $" ({Localization.Tr("official settings")})" : $" ({Localization.Tr("modified settings")})";
         parts.Add($"{Localization.Tr("mod")}: {mod}");

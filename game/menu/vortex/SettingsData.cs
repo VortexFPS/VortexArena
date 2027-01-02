@@ -189,6 +189,7 @@ public sealed partial class SettingsPage
             S.Group("Volume"),
             S.Volume("Everything", "All of the sound below, together.", "mastervolume"),
             S.Volume("Music", "In the menu and in matches.", "bgmvolume", "snd_channel8volume"),
+            S.Volume("Menu", "Clicks and focus ticks in the menus.", "snd_menuvolume"),
             S.Volume("Surroundings", "Wind, machines and water in the map.", "snd_staticvolume", "snd_channel9volume"),
             S.Volume("Announcer", "Countdowns, medals and other messages.", "snd_channel0volume"),
             S.Volume("Weapons", "Firing, yours and everyone else's.", "snd_channel1volume", "snd_channel5volume"),

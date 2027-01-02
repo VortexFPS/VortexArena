@@ -67,7 +67,64 @@ public static class AnnounceValidation
         if (catalogError is not null)
             return catalogError;
 
+        if (r.Game is not null)
+        {
+            if (r.Game.Length is < 1 or > 32 || !IsValidGameSlug(r.Game))
+                return Invalid(nameof(r.Game), "game must be 1-32 characters of [a-z0-9_-]");
+        }
+
+        if (r.ModName is not null && r.ModName.Length > 64)
+            return Invalid(nameof(r.ModName), "mod_name exceeds 64 characters");
+
+        if (r.FreeSlots is < 0)
+            return Invalid(nameof(r.FreeSlots), "free_slots cannot be negative");
+
+        if (r.QcStatus is not null && r.QcStatus.Length > 512)
+            return Invalid(nameof(r.QcStatus), "qc_status exceeds 512 characters");
+
+        if (r.TosUrl is not null && r.TosUrl.Length > 256)
+            return Invalid(nameof(r.TosUrl), "tos_url exceeds 256 characters");
+
+        if (r.Tags is not null)
+        {
+            if (r.Tags.Count > 16)
+                return Invalid(nameof(r.Tags), "tags exceeds 16 items");
+            foreach (var tag in r.Tags)
+            {
+                if (string.IsNullOrWhiteSpace(tag) || tag.Length > 32)
+                    return Invalid(nameof(r.Tags), "each tag must be 1-32 characters");
+            }
+        }
+
+        if (r.PlayerList is not null)
+        {
+            if (r.PlayerList.Count > 64)
+                return Invalid(nameof(r.PlayerList), "player_list exceeds 64 items");
+            foreach (var player in r.PlayerList)
+            {
+                if (player is null || string.IsNullOrEmpty(player.Name) || player.Name.Length > 64)
+                    return Invalid(nameof(r.PlayerList), "each player name must be 1-64 characters");
+            }
+        }
+
+        if (r.RelayAddress is not null && r.RelayAddress.Length > 128)
+            return Invalid(nameof(r.RelayAddress), "relay_address exceeds 128 characters");
+
+        if (r.RelayOf is not null && r.RelayOf.Length > 128)
+            return Invalid(nameof(r.RelayOf), "relay_of exceeds 128 characters");
+
+        if (r.RelayDelaySeconds is < 0)
+            return Invalid(nameof(r.RelayDelaySeconds), "relay_delay_seconds cannot be negative");
+
         return null;
+    }
+
+    private static bool IsValidGameSlug(string value)
+    {
+        foreach (var c in value)
+            if (c is not (>= 'a' and <= 'z') and not (>= '0' and <= '9') and not '_' and not '-')
+                return false;
+        return true;
     }
 
     /// <summary>Strip control characters from operator-supplied text before it is stored or shown.

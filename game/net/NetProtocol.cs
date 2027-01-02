@@ -181,7 +181,8 @@ public static class NetProtocol
     ///      (<see cref="VortexArena.Net.MapVoteWire"/>).
     /// v44: optional entity field extension for cosmetics and projectile identity, owner weapon state,
     ///      weapon settings, shot tags, damage numbers and input view time.
-    public const uint ProtocolVersion = 44;
+    /// v45: refire timers of the weapons not in hand, in the owner weapon state.
+    public const uint ProtocolVersion = 45;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;
@@ -472,4 +473,10 @@ public enum NetControl : byte
     /// <summary>S→C, reliable: floating damage numbers this player may see. A 16-bit count and that many
     /// <see cref="DamageNumberWire"/>.</summary>
     DamageNumbers = 55,
+
+    /// <summary>Server → client (reliable): active map's <c>.pk3</c> package metadata (filename, SHA-256,
+    /// size, HTTPS download URL) via <see cref="VortexArena.Net.MapPackageWire"/>. Sent only to clients that
+    /// advertised <see cref="VortexArena.Net.HandshakeWire.ClientFeatures.MapPackageInfo"/>; unknown to older
+    /// clients (dispatch falls through harmlessly), so no <see cref="NetProtocol.ProtocolVersion"/> bump.</summary>
+    MapPackageInfo = VortexArena.Net.MapPackageWire.Control,
 }

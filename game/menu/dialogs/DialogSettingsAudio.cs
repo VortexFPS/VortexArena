@@ -33,6 +33,7 @@ public partial class DialogSettingsAudio : QcTab
         foreach ((string label, string cvar, string? multi) in new (string, string, string?)[]
                  {
                      ("Music:", "bgmvolume", "snd_channel8volume"),
+                     ("Menu:", "snd_menuvolume", null),
                      ("Ambient:", "snd_staticvolume", "snd_channel9volume"),
                      ("Info:", "snd_channel0volume", null),
                      ("Items:", "snd_channel3volume", null),

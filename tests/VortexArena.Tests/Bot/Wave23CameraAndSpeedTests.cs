@@ -123,7 +123,7 @@ public sealed class Wave23CameraAndSpeedTests(ITestOutputHelper output)
         finally { env.Shutdown(); cv.Clear(); }
     }
 
-    [Theory]
+    [NeedsMapsTheory("stormkeep")]
     [InlineData(CourseGenerator.Stage.RealMaps)]
     [InlineData(CourseGenerator.Stage.WaypointCircuits)]
     public void FreshReplayRotatesGeometryOnlyAtDeckBoundaries(CourseGenerator.Stage stage)
@@ -372,7 +372,7 @@ public sealed class Wave23CameraAndSpeedTests(ITestOutputHelper output)
         finally { env.Shutdown(); cv.Clear(); }
     }
 
-    [Theory]
+    [NeedsMapsTheory("dance")]
     [InlineData(6)]
     [InlineData(10)]
     [InlineData(11)]

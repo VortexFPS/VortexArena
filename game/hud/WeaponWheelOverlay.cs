@@ -454,7 +454,7 @@ public partial class WeaponWheelOverlay : Control
 
     private void PlayWheelSound(string soundName, float volume, float pitch)
     {
-        if (MenuState.SharedAssets is not { } assets)
+        if (volume <= 0.0001f || MenuState.SharedAssets is not { } assets)
             return;
 
         if (VortexArena.Game.Audio.DpNative.Active

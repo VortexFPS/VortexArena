@@ -49,6 +49,7 @@ public enum NetEntityFlags : ushort
     NonSolidBrush = 1 << 10, // visual-only inline model, e.g. a rotating healpod ring
     RadarHidden = 1 << 11, // model visible, but the recipient lacks private ent_cs data
     NoSimpleItem = 1 << 12, // QC !ITS_ALLOWSI: the server forbids drawing this item as a flat icon (sv_simple_items 0)
+    Climbing = 1 << 14,     // already follows a continuous pull-up path
     Typing = 1 << 13,       // the player is typing (they also wear a chat bubble); a hit on them sounds different
 }
 

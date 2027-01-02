@@ -368,6 +368,61 @@ public class BindsTests
         Assert.False(BindTable.AttackHeld);
     }
 
+    private static void Key(string key, bool down) => BindTable.HandleBind(key, down, _ => { });
+
+    [Fact]
+    public void A_Gun_Running_Dry_Lets_Go_Of_The_Press_That_Emptied_It()
+    {
+        BindTable.Bind("MOUSE1", "+fire");
+        BindTable.Bind("MOUSE2", "+fire2");
+        var release = new BindTable.EmptySwitchRelease();
+        Key("MOUSE1", true);
+        release.Watch(false, 1);
+        release.Watch(true, 2);
+        Assert.Equal((true, false), release.Release(2.1));
+        Assert.False(BindTable.AttackHeld);
+
+        // The client may look at the same switch again: the fire key pressed since then stays down.
+        Key("MOUSE1", false);
+        Key("MOUSE1", true);
+        Assert.Equal((false, false), release.Release(2.2));
+        Assert.True(BindTable.AttackHeld);
+
+        release.Watch(false, 3); // the next gun runs dry as well
+        Assert.Equal((true, false), release.Release(4));
+        Assert.False(BindTable.AttackHeld);
+    }
+
+    [Fact]
+    public void A_Fire_Press_Made_During_An_Empty_Switch_Is_Kept()
+    {
+        BindTable.Bind("MOUSE1", "+fire");
+        var release = new BindTable.EmptySwitchRelease();
+        Key("MOUSE1", true);
+        release.Watch(true, 2);
+        Key("MOUSE1", false);
+        Key("MOUSE1", true);
+        Assert.Equal((false, false), release.Release(2.3));
+        Assert.True(BindTable.AttackHeld);
+    }
+
+    [Theory]
+    [InlineData(1.9, true)]  // just before the switch showed
+    [InlineData(2.1, true)]  // while it was under way
+    [InlineData(1.0, false)] // long ago: an earlier switch
+    public void A_Weapon_The_Player_Picked_Fires_With_The_Trigger_Held(double chosen, bool keeps)
+    {
+        BindTable.Bind("MOUSE1", "+fire");
+        var release = new BindTable.EmptySwitchRelease();
+        Key("MOUSE1", true);
+        release.Watch(false, 0);
+        if (chosen < 2) release.Chose(chosen);
+        release.Watch(true, 2);
+        if (chosen >= 2) release.Chose(chosen);
+        release.Release(2.3);
+        Assert.Equal(keeps, BindTable.AttackHeld);
+    }
+
     [Fact]
     public void Togglezoom_Off_Releases_A_Held_Plus_Zoom_Too()
     {

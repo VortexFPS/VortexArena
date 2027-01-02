@@ -77,7 +77,7 @@ public static class CaptureLaunch
     /// </summary>
     public static readonly string[] ViewTunables =
     {
-        "chase_active", "cl_spectate_smoothangles", "cl_smoothviewheight", "cl_stairsmoothspeed",
+        "chase_active", "cl_spectate_smoothangles", "cl_smoothviewheight", "cl_stairsmoothspeed", "cl_stairsmooth_predict", "cl_stairsmooth_time", "cl_stairsmooth_players",
         "cl_bob", "cl_bob2", "cl_bob2cycle", "cl_bob2smooth", "cl_bobcycle", "cl_bobfall", "cl_bobfallcycle",
         "cl_bobfallminspeed", "cl_bob_limit", "cl_bob_limit_heightcheck", "cl_bob_limit_heightcheck_dontcrosswatersurface",
         "cl_bobup", "cl_bob_velocity_limit",

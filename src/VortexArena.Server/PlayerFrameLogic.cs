@@ -500,6 +500,8 @@ public static class PlayerFrameLogic
     {
         Vector3 vel = p.Velocity;
         Vector3 oldVel = st.OldVelocity;
+        var landing = p.UphillLanding;
+        p.UphillLanding = null;
 
         // QC: skip if the entity hasn't moved and isn't moving.
         if (vel == Vector3.Zero && oldVel == Vector3.Zero)
@@ -510,11 +512,10 @@ public static class PlayerFrameLogic
 
         ref readonly FrameCvarCache fc = ref GetFrameCvars();
 
-        float dm; // velocity DECREASE; an increase never causes damage.
-        if (fc.FallOnlyVertical)
-            dm = MathF.Abs(oldVel.Z) - vel.Length();
-        else
-            dm = oldVel.Length() - vel.Length();
+        // Recovery must not absorb fall damage. Discard the sample after a second impact,
+        // knockback, etc. The speed limit and next frame always use the actual velocity.
+        float impactSpeed = landing is { } hit && hit.AssistedVelocity == vel ? hit.StockSpeed : vel.Length();
+        float dm = (fc.FallOnlyVertical ? MathF.Abs(oldVel.Z) : oldVel.Length()) - impactSpeed;
 
         if (p.IsDead)
             dm = (dm - fc.FallDeadMinSpeed) * fc.FallFactor;

@@ -18,6 +18,9 @@ namespace VortexArena.Common.Gameplay;
 /// </summary>
 public sealed class Player : Entity
 {
+    // Server only. Preserve the unassisted impact for fall damage if nothing else changed the landing velocity.
+    public (Vector3 AssistedVelocity, float StockSpeed)? UphillLanding;
+
     /// <summary>Server-validated, locally mounted Forge pack. Survives respawn.</summary>
     public string ForgeModel { get; set; } = "";
 

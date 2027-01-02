@@ -1962,6 +1962,11 @@ public sealed partial class PlayerPhysics : IPlayerPhysics
             float myFraction = trace.Fraction;
             Vector3 myPlaneNormal = trace.PlaneNormal;
 
+            // An airborne hull pressed against a wall can hit the top edge of a brush inside that wall. It is not a floor.
+            if (myPlaneNormal.Z > OnGroundNormalZ && !trace.StartSolid && (player.Flags & EntFlags.OnGround) == 0
+                && IsWallSeam(player, player.Velocity * timeLeft, mp.PlayerSoftCollision, out Vector3 wallNormal))
+                myPlaneNormal = wallNormal;
+
             // On a diagonal wall, rounding the slide endpoint can put it just inside
             // the wall again (Go). Two copies of one plane have no crease and can
             // cancel the entire fall. Retry the remaining sweep with the normal
@@ -2203,6 +2208,49 @@ public sealed partial class PlayerPhysics : IPlayerPhysics
         // 10% so a tiny angle change cannot switch from a dead stop to full speed.
         float target = MathF.Min(approach, 10f * remaining);
         return clipped + tangent * ((target - remaining) * fraction);
+    }
+
+    /// <summary>
+    /// Whether the floor a falling hull just hit is only a seam in the vertical wall it is pressed against, with
+    /// nothing under the hull. A wall built of stacked brushes has such a seam wherever one brush ends, often level
+    /// with the floor next to it. A sweep going into the wall and down crosses the lower brush's side first and its
+    /// top last, so that brush reports its top. Both brushes then tie at the impact clearance, and brush order
+    /// decides whether the player hit a wall or a floor. As a floor it stopped the fall and granted on-ground for
+    /// one tick, again and again: walking off a ledge along such a wall kept the player at the ledge's height and
+    /// played the landing sound every other tick (Stormkeep, beside the mega health).
+    /// <para>
+    /// Deliberate divergence from walk.qc, which trusts the plane. The trace itself keeps DarkPlaces' tie rule.
+    /// Anything that touches the underside of the hull, here or where the slide will end, keeps the floor. The
+    /// second test is for a real ledge whose edge the hull touched a hair early and still has to slide onto.
+    /// </para>
+    /// </summary>
+    private static bool IsWallSeam(Entity player, Vector3 push, bool softCollision, out Vector3 wallNormal)
+    {
+        wallNormal = Vector3.Zero;
+        if (push.X == 0f && push.Y == 0f)
+            return false; // straight down: whatever stopped the hull is below it
+
+        MoveFilter filter = PushFilter(player, softCollision);
+        if (TouchesBelow(player, player.Origin, filter))
+            return false;
+
+        TraceResult ahead = Api.Trace.Trace(player.Origin, player.Mins, player.Maxs,
+            player.Origin + new Vector3(push.X, push.Y, 0f), filter, player);
+        if (ahead.StartSolid || ahead.Fraction == 1f || ahead.PlaneNormal.Z != 0f
+            || TouchesBelow(player, ahead.EndPos, filter))
+            return false;
+
+        wallNormal = ahead.PlaneNormal;
+        return true;
+    }
+
+    /// <summary>Whether anything touches the underside of the hull at <paramref name="origin"/>. The reach covers
+    /// the 1/32 impact clearance on the steepest walkable slope.</summary>
+    private static bool TouchesBelow(Entity player, Vector3 origin, MoveFilter filter)
+    {
+        TraceResult below = Api.Trace.Trace(origin, player.Mins, player.Maxs,
+            origin - new Vector3(0f, 0f, 0.125f), filter, player);
+        return below.StartSolid || below.Fraction < 1f;
     }
 
     /// <summary>

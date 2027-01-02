@@ -38,6 +38,19 @@ public sealed class ChatLineEditor
         MaxLength = Math.Max(1, maxLength);
     }
 
+    /// <summary>
+    /// Format a <c>commandmode</c> prefill (DP <c>console.c</c> <c>Con_MsgCmdMode</c>:
+    /// <c>dpsnprintf(chat_buffer, sizeof(chat_buffer), "%s ", Cmd_Args(cmd))</c>): preserves quotes and internal
+    /// spacing and ensures a trailing space when non-empty so the player can immediately type the message.
+    /// </summary>
+    public static string FormatCommandModePrefill(string? rawArgs)
+    {
+        if (string.IsNullOrWhiteSpace(rawArgs))
+            return "";
+        string trimmed = rawArgs.TrimStart();
+        return trimmed.EndsWith(' ') ? trimmed : trimmed + " ";
+    }
+
     /// <summary>Reset line buffer to <paramref name="prefill"/> with caret at the end (history is preserved).</summary>
     public void Reset(string? prefill = null)
     {

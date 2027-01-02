@@ -41,6 +41,10 @@ public sealed class ConfigInterpreter
     /// <summary>Host-registered commands (e.g. a <c>bind</c> sink) consulted before alias/cvar fallback.</summary>
     private readonly Dictionary<string, Action<IReadOnlyList<string>>> _commands = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Host-registered commands that need the un-tokenized raw argument tail (DP <c>Cmd_Args</c>),
+    /// e.g. <c>commandmode</c>, so quoting inside the prefill is preserved verbatim.</summary>
+    private readonly Dictionary<string, Action<string>> _rawCommands = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>DP <c>cmd_function_t.description</c>: name → one-line help, for the commands that supplied one.</summary>
     private readonly Dictionary<string, string> _commandHelp = new(StringComparer.OrdinalIgnoreCase);
 
@@ -182,9 +186,51 @@ public sealed class ConfigInterpreter
     /// </summary>
     public void RegisterCommand(string name, Action<IReadOnlyList<string>> handler, string? description = null)
     {
+        _rawCommands.Remove(name);
         _commands[name] = handler;
         if (!string.IsNullOrWhiteSpace(description))
             _commandHelp[name] = description!;
+    }
+
+    /// <summary>
+    /// Register a host command that receives the raw argument tail after the command name (DP <c>Cmd_Args</c>)
+    /// with original quoting and internal spacing intact. Also populates <see cref="CommandNames"/> and
+    /// <see cref="CommandDescription"/> like <see cref="RegisterCommand"/>.
+    /// </summary>
+    public void RegisterRawCommand(string name, Action<string> handler, string? description = null)
+    {
+        _rawCommands[name] = handler;
+        _commands[name] = argv => handler(argv.Count >= 2 ? string.Join(' ', argv.Skip(1)) : "");
+        if (!string.IsNullOrWhiteSpace(description))
+            _commandHelp[name] = description!;
+    }
+
+    /// <summary>
+    /// Return the raw argument tail after the first command token (DP <c>Cmd_Args</c>), retaining original
+    /// quoting and internal spacing.
+    /// </summary>
+    public static string RawArgs(string line)
+    {
+        if (string.IsNullOrEmpty(line))
+            return "";
+        int i = 0, n = line.Length;
+        while (i < n && char.IsWhiteSpace(line[i]))
+            i++;
+        bool inQuotes = false;
+        while (i < n && (inQuotes || !char.IsWhiteSpace(line[i])))
+        {
+            if (inQuotes && line[i] == '\\' && i + 1 < n)
+            {
+                i += 2;
+                continue;
+            }
+            if (line[i] == '"')
+                inQuotes = !inQuotes;
+            i++;
+        }
+        while (i < n && char.IsWhiteSpace(line[i]))
+            i++;
+        return i < n ? line[i..] : "";
     }
 
     /// <summary>Remove a temporary host command only if another owner hasn't replaced its handler.</summary>
@@ -384,7 +430,12 @@ public sealed class ConfigInterpreter
                 return;
         }
 
-        // Host-registered command (bind sink, etc.).
+        // Host-registered command (raw-tail first for DP Cmd_Args consumers like `commandmode`, then tokenized).
+        if (_rawCommands.TryGetValue(cmd, out var rawHandler))
+        {
+            rawHandler(RawArgs(line));
+            return;
+        }
         if (TryRunRegisteredCommand(argv))
             return;
 

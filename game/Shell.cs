@@ -460,8 +460,10 @@ public partial class Shell : Node
         MenuState.Interp!.RegisterCommand("messagemode2", _ => OpenChatPrompt(team: true),
             "open the in-game team chat input prompt");
         // DP commandmode [prefill…]: the raw-command variant of messagemode (see OpenCommandPrompt).
-        MenuState.Interp!.RegisterCommand("commandmode",
-            a => OpenCommandPrompt(a.Count >= 2 ? string.Join(' ', a.Skip(1)) : ""),
+        // Use RegisterRawCommand so quotes around spaced player names (e.g. QuickMenu `commandmode tell "Al Pacino^7" `)
+        // survive verbatim and a trailing space is appended like DP's Con_MsgCmdMode (`"%s "`).
+        MenuState.Interp!.RegisterRawCommand("commandmode",
+            raw => OpenCommandPrompt(VortexArena.Engine.Console.ChatLineEditor.FormatCommandModePrefill(raw)),
             "open the in-game single-line command prompt, optionally prefilled");
         // Direct hook for callers that must preserve exact quoting in the prefill (the scoreboard's Ctrl+T tell).
         Menu.MenuCommand.OpenCommandPrompt = OpenCommandPrompt;

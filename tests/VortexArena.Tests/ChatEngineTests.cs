@@ -654,4 +654,49 @@ public class ChatEngineTests
         Assert.Single(inbox[alice]);
         Assert.Contains("https://example.com/a", inbox[alice][0]);
     }
+
+    [Fact]
+    public void ClientChatCommands_PreserveQuotesAndRepeatedSpaces_WhileServerSayStripsSingleOuterQuotes()
+    {
+        var world = NewWorld("tdm");
+        Player alice = AddPlayer(world, "Alice", Teams.Red);
+        Player teammate = AddPlayer(world, "Cara", Teams.Red);
+        Player bob = AddPlayer(world, "Al Pacino", Teams.Blue);
+        var inbox = CaptureDelivery(world);
+
+        world.Commands.Execute("say he said  \"hi;  bye\"", isServerConsole: false, caller: alice);
+        world.Commands.Execute("say_team watch  \"mid;  flag\"", isServerConsole: false, caller: alice);
+        world.Commands.Execute("tell \"Al Pacino\" secret  \"a;  b\"", isServerConsole: false, caller: alice);
+
+        Assert.Contains(inbox[bob], line => line.Contains("he said  \"hi;  bye\""));
+        Assert.Contains(inbox[teammate], line => line.Contains("watch  \"mid;  flag\""));
+        Assert.Contains(inbox[bob], line => line.Contains("secret  \"a;  b\""));
+
+        // Dedicated server console (caller == null): DarkPlaces SV_Say strips a single outer quote pair.
+        inbox[bob].Clear();
+        world.Commands.ExecuteConsoleLine("say \"hello;  world\"");
+        Assert.Single(inbox[bob]);
+        Assert.Contains("hello;  world", inbox[bob][0]);
+        Assert.DoesNotContain("\"hello;  world\"", inbox[bob][0]);
+    }
+
+    [Fact]
+    public void CommandMode_RawCommand_PreservesQuotesAndTrailingSpaceInPrefill()
+    {
+        var cvars = new CvarService();
+        var interp = new ConfigInterpreter(cvars, _ => null);
+        string? prefill = null;
+        interp.RegisterRawCommand("commandmode",
+            raw => prefill = ChatLineEditor.FormatCommandModePrefill(raw),
+            "open command prompt");
+
+        interp.ExecuteLine("commandmode tell \"Al Pacino^7\" ");
+        Assert.Equal("tell \"Al Pacino^7\" ", prefill);
+
+        interp.ExecuteLine("commandmode tell \"Bob;^7\"");
+        Assert.Equal("tell \"Bob;^7\" ", prefill);
+
+        interp.ExecuteLine("commandmode");
+        Assert.Equal("", prefill);
+    }
 }

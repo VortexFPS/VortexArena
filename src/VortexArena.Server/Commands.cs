@@ -1406,8 +1406,13 @@ public sealed partial class Commands
 
     private bool CmdSay(CommandContext ctx)
     {
-        // QC ClientCommand_say: argc >= 2 → Say(caller, false, NULL, msg, 1). [T46]
-        string msg = ctx.ArgTail(1);
+        // QC ClientCommand_say: argc >= 2 → Say(caller, false, NULL, substring(command, argv_start_index(1), ...), 1). [T46]
+        // Using RawTail preserves literal quotes and repeated spaces typed by clients. For the server console
+        // (ctx.Caller == null), DarkPlaces SV_Say (sv_ccmds.c:481) strips one outer quote pair so `say "a; b"`
+        // from stdin/rcon broadcasts `a; b` cleanly.
+        string msg = ctx.RawTail(1);
+        if (ctx.Caller is null && ctx.ArgCount == 2 && msg.Length >= 2 && msg[0] == '"' && msg[^1] == '"')
+            msg = msg[1..^1];
         if (string.IsNullOrEmpty(msg))
             return true;
 
@@ -1436,7 +1441,7 @@ public sealed partial class Commands
     private bool CmdSayTeam(CommandContext ctx)
     {
         if (ctx.Caller is null) { ctx.Print("say_team is a client command"); return true; }
-        string msg = ctx.ArgTail(1);
+        string msg = ctx.RawTail(1);
         if (string.IsNullOrEmpty(msg))
             return true;
         Chat.Say(ctx.Caller, /*teamsay*/ 1, /*privatesay*/ null, msg, /*floodcontrol*/ true);
@@ -1446,7 +1451,7 @@ public sealed partial class Commands
     /// <summary>
     /// QC <c>ClientCommand_tell</c> (cmd.qc:931): argc >= 3 → resolve the target client, then
     /// Say(caller, false, tell_to, msg, true). A connecting caller, a self-tell, or an unresolvable target each
-    /// print the QC error string. The message is argv(2..) (the target token is argv(1)). [T46]
+    /// print the QC error string. The message is the raw tail after argv(1) (the target token). [T46]
     /// </summary>
     private bool CmdTell(CommandContext ctx)
     {
@@ -1458,10 +1463,10 @@ public sealed partial class Commands
         }
         // #0 is the world, even when a host has a zero-based PlayerId. Maps such as Xoylent
         // listen for invalid tells (teamsay = -1). Never route their contents through chat.
+        string message = ctx.RawTail(2);
         Player? target = ctx.Arg(1) == "#0" ? null : FindPlayerByNameOrId(ctx.Arg(1));
         if (target is null)
         {
-            string message = ctx.ArgTail(2);
             if (message.Length > 0 && !ctx.Caller.IsObserver)
             {
                 LogicGates.MagicEarProcessAllEars(ctx.Caller, -1, null, message, out bool matched);
@@ -1476,7 +1481,7 @@ public sealed partial class Commands
             ctx.Print("You can't ^2tell^7 a message to yourself.");
             return true;
         }
-        Chat.Say(ctx.Caller, /*teamsay*/ 0, /*privatesay*/ target, ctx.ArgTail(2), /*floodcontrol*/ true);
+        Chat.Say(ctx.Caller, /*teamsay*/ 0, /*privatesay*/ target, message, /*floodcontrol*/ true);
         return true;
     }
 

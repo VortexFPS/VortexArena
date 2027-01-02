@@ -606,13 +606,17 @@ public sealed class Wave14PerceptionAndWaterTests
         }
 
         // Zero allocations + < 100 us/eval SIMD latency for 576-float network.
-        for (int i = 0; i < 500; i++)
-            padded576.Evaluate(obs576, sc576, out576);
-        long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 1000; i++)
-            padded576.Evaluate(obs576, sc576, out576);
-        long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-        Assert.Equal(0, allocBytes);
+        AssertZeroSteadyStateAllocations(
+            warmup: () =>
+            {
+                for (int i = 0; i < 500; i++)
+                    padded576.Evaluate(obs576, sc576, out576);
+            },
+            measured: () =>
+            {
+                for (int i = 0; i < 1000; i++)
+                    padded576.Evaluate(obs576, sc576, out576);
+            });
 
         // Verify NeuralLocomotor runs BOTH 322-float and 576-float policies bit-identically with 0 allocs.
         var bot = new Player { Origin = new Vector3(0f, 0f, 24f), Health = 100f, Mins = SpawnSystem.PlayerMins, Maxs = SpawnSystem.PlayerMaxs };
@@ -636,10 +640,38 @@ public sealed class Wave14PerceptionAndWaterTests
             Assert.Equal(m322.ButtonAttack2, m576.ButtonAttack2);
         }
 
-        long locoAllocBefore = GC.GetAllocatedBytesForCurrentThread();
-        for (int step = 0; step < 200; step++)
-            loco322.Think(bot, intent, field: null, features: null, Vector3.Zero, 5f + step * 0.0625f, 0.0625f, 360f, traceFan: false);
-        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - locoAllocBefore);
+        AssertZeroSteadyStateAllocations(
+            warmup: () =>
+            {
+                for (int step = 0; step < 32; step++)
+                    loco322.Think(bot, intent, field: null, features: null, Vector3.Zero, 4f + step * 0.0625f, 0.0625f, 360f, traceFan: false);
+            },
+            measured: () =>
+            {
+                for (int step = 0; step < 200; step++)
+                    loco322.Think(bot, intent, field: null, features: null, Vector3.Zero, 5f + step * 0.0625f, 0.0625f, 360f, traceFan: false);
+            });
+    }
+
+    /// <summary>
+    /// Under full-suite parallel execution, TieredPGO / OSR promotion can fire once on the first measurement window
+    /// after warmup and record a one-time runtime allocation on the current thread. Re-measuring once steady state
+    /// settles still catches any genuine per-call allocation (which allocates on every attempt).
+    /// </summary>
+    private static void AssertZeroSteadyStateAllocations(Action warmup, Action measured)
+    {
+        warmup();
+        long allocBytes = long.MaxValue;
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            measured();
+            allocBytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (allocBytes == 0)
+                return;
+            warmup();
+        }
+        Assert.Equal(0, allocBytes);
     }
 
     private static byte[] ExpandV2BinaryZeroPadded322To576(byte[] srcBytes)

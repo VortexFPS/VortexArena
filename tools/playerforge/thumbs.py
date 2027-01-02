@@ -61,7 +61,7 @@ def his(item):
 
 def figure(man):
     """Everyday underwear in grey: what a piece of clothing is shown on."""
-    d = {"preset": "Civilian", "part.Top": "-", "part.Bottom": "-", "part.Shoes": "-", "part.Socks": "-", "color.Top": "-", "color.Shoes": "-", "color.Under_top": "2b2f36", "color.Under_bottom": "2b2f36", "part.Stance": "-"}
+    d = {"preset": "Civilian", "part.Top": "-", "part.Bottom": "-", "part.Shoes": "-", "part.Socks": "-", "color.Top": "-", "color.Shoes": "-", "color.Under_top": "a3a8ae", "color.Under_bottom": "4d5868", "part.Stance": "-"}
     return d | HIM if man else d
 
 

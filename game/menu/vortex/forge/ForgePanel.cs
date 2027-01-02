@@ -785,7 +785,7 @@ internal sealed partial class ForgePage
         bool dyed = _d.Colors.TryGetValue(key, out string? now);
         var pick = new ColorPickerButton
         {
-            Color = new Color(now ?? Factory(Origin, key)),
+            Color = new Color(now ?? ForgeLook.Factory(_catalog.Kits, _d, key) ?? Factory(Origin, key)),
             EditAlpha = false,
             CustomMinimumSize = new(Vx.F(54), Vx.F(31)),
             SizeFlagsVertical = SizeFlags.ShrinkCenter,

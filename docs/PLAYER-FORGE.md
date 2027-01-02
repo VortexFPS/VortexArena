@@ -52,8 +52,8 @@ Most choices are pictures, so you can see a thing before you put it on. Ready-ma
 | --- | --- | --- | --- |
 | Classic | 50% | 13 / 16 / 21 | The older look: stencilled panels, and the rest leans to the team's hue |
 | Plates | 48% | 47 / 1 / 1 | Armor in the team's color, everything else graphite |
-| Three-tone | 80% | 18 / 32 / 30 | Bright head and chest, middle limbs, dark suit and straps |
-| Bold | 81% | 48 / 27 / 7 | Bright armor over a darker team suit; what every character starts with |
+| Three-tone | 80% | 18 / 32 / 30 | Bright head and chest, middle limbs, dark suit and straps; what every character starts with |
+| Bold | 81% | 48 / 27 / 7 | Bright armor over a darker team suit |
 | Full | 82% | 82 / 0 / 0 | One bright tone, for the highest visibility |
 
 A player pack exported before these existed keeps its older look until it is exported again.

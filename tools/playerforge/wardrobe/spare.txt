@@ -8,6 +8,10 @@ male_casualsuit02__top MakeHuman stick-figure logo across chest
 male_casualsuit04__top MakeHuman stick-figure logo across chest and ragged shoulder cuff
 toigo_suit_with_dinner_jacket__top tuxedo bow-tie formalwear
 cortu_jeans_shorts dark under-bottom shows below frayed cuffs
+male_casualsuit02__bottom twin of male_casualsuit06__bottom
+male_casualsuit03__bottom twin of male_casualsuit06__bottom
+male_casualsuit04__bottom twin of male_casualsuit06__bottom
+male_casualsuit05__bottom twin of male_casualsuit06__bottom
 female_casualsuit02__bottom dark under-bottom shows below short hem
 frankyaye_mini_skirt_01 dark under-bottom shows below mini hem
 frankyaye_mini_skirt_02 twisted hem in combat stride

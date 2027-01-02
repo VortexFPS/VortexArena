@@ -66,6 +66,7 @@ internal sealed partial class ForgePage
         var all = _catalog.Items.GetValueOrDefault(slot, []);
         var fitting = all.Where(o => _catalog.Fits(_d, slot, o[0])).ToList();
         string worn = _d.Parts.GetValueOrDefault(slot, "");
+        fitting.RemoveAll(o => ForgeCatalog.Twin(o) && o[0] != worn);
 
         var now = Vx.Data(WornTitle(slot), Vx.Face.Semi, 19, Vx.Muted).Clip();
         var keep = new VxCheck("Lock", _d.Locked.Contains(slot), _ => Toggle(_d.Locked, slot))

@@ -303,6 +303,8 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
                 || Imported.ContainsKey(l.Texture);
             string fallback = l.Texture switch
             {
+                "fabric" when l.Slot == "Under top" => ForgeLook.Shirt,
+                "fabric" when l.Slot == "Under bottom" => ForgeLook.Shorts,
                 "fabric" => "293546",
                 "light" => "67edff",
                 "alloy" => "52647c",
@@ -727,8 +729,13 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
         (pale, mean) = (pale / whites, mean / irises);
         static float Light(Vector3 v) => .3f * v.X + .55f * v.Y + .15f * v.Z;
         float light = Light(mean);
-        // The photographs are of very bright eyes: about half of their colour, and never much light.
-        var own = mean.Lerp(new(light, light, light), .45f) * (Math.Clamp(light, .05f, .19f) / light);
+        // The photographs are of very bright eyes: about half of their colour, and never much light. Brown ones are
+        // darker than the others and keep what makes them brown, short of red.
+        float brown = Soft(1.3f, 2.2f, mean.X / mean.Z);
+        var hue = mean.Lerp(new(light, light, light), .45f - .4f * brown);
+        hue.Y = MathF.Max(hue.Y, hue.X / 2.1f);
+        hue.Z = MathF.Max(hue.Z, hue.Y / 3);
+        var own = hue * (Math.Clamp(light, .05f - .033f * brown, .14f - .111f * brown) / Light(hue));
         var tint = chosen ?? own;
         Parallel.For(
             0,
@@ -762,7 +769,7 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
                         * (1 - .8f * Soft(.72f, 1, t))
                         * Soft(pupil - .005f, pupil + .007f, r);
                     float warm = MathF.Exp(-(t - .12f) * (t - .12f) / .04f);
-                    var colour = tint * new Vector3(1 + .35f * warm, 1 + .1f * warm, 1 - .1f * warm) * ring + new Vector3(.012f, .012f, .012f);
+                    var colour = tint * new Vector3(1 + .35f * warm, 1 + .1f * warm, 1 - .1f * warm) * ring + Vector3.One * (.002f + .005f * Soft(pupil - .005f, pupil + .007f, r));
                     float inside = Soft(iris + .008f, iris - .007f, r);
                     var all = (white * (1 - .55f * inside)).Lerp(colour, inside);
                     // Where the edge of the upper lid lies on the ball: it and the lashes throw a soft shadow.
@@ -773,7 +780,8 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
                     rgba[i + 1] = Shown(all.Y);
                     rgba[i + 2] = Shown(all.Z);
                     rgba[i + 3] = 255;
-                    shade[y * width + x] = Byte(255 * (.3f + .7f * lid));
+                    // Nothing shines out of a pupil.
+                    shade[y * width + x] = Byte(255 * (.3f + .7f * lid) * (.12f + .88f * Soft(pupil - .012f, pupil + .012f, r)));
                 }
             }
         );
@@ -796,11 +804,15 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
         var face = sum / count;
         float fair = Soft(.2f, .6f, face.X),
             red = face.X / (1 + .65f * face.X),
-            green = red / Mathf.Lerp(face.X / face.Y, MathF.Max(face.X / face.Y, 1.86f), fair),
-            blue = green / Mathf.Lerp(face.Y / face.Z, MathF.Max(face.Y / face.Z, 1.58f), fair);
+            // The dark ones were photographed in orange light.
+            warmth = MathF.Min(face.X / face.Y, 2.35f),
+            depth = MathF.Min(face.Y / face.Z, 1.85f),
+            green = red / Mathf.Lerp(warmth, MathF.Max(warmth, 1.86f), fair),
+            blue = green / Mathf.Lerp(depth, MathF.Max(depth, 1.58f), fair);
         var gain = new Vector3(red / face.X, green / face.Y, blue / face.Z);
         float level = Light(face);
         static float Light(Vector3 v) => .3f * v.X + .55f * v.Y + .15f * v.Z;
+        static float Calm(float ratio, float most) => ratio > most ? most + .2f * (ratio - most) : ratio;
         static float Spot(float u, float v, float x, float y, float wide)
         {
             float d = ((u - x) * (u - x) + (v - y) * (v - y)) / (wide * wide);
@@ -820,7 +832,17 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
                     var c = Linear(rgba[i], rgba[i + 1], rgba[i + 2]);
                     float dark = Light(c) / level;
                     c *= gain;
-                    if (u > .62f)
+                    bool head = ForgeLook.Head(u, v);
+                    // Knees and elbows were photographed after kneeling on them.
+                    if (!head)
+                    {
+                        float was = Light(c),
+                            warm = Calm(c.X / c.Y, 1.04f * red / green),
+                            deep = Calm(c.X / c.Z, 1.04f * red / blue);
+                        c = new(c.X, c.X / warm, c.X / deep);
+                        c *= was / Light(c);
+                    }
+                    if (head)
                     {
                         float blood =
                             Spot(u, v, .885f, .447f, .034f)
@@ -909,6 +931,8 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
             even = 255 / Math.Max(12, new Color(mean) is var m ? (m.R + 2 * m.G + m.B) * 63.75f : 1);
         if (key.Slot == "Brows")
             tint = tint.Darkened(.35f);
+        if (key.Slot == "Hair")
+            Hairline(rgb, width, height);
         bool eye = key.Slot == "Iris" && id.StartsWith("eye_") && width == height;
         bool cut = false;
         // How light the team's colour is: the cloth's own folds and seams, whatever shade it was dyed.
@@ -999,6 +1023,68 @@ internal sealed class ForgePaint(VirtualFileSystem files) : IDisposable
         for (int i = 0; i < shade?.Length; i++)
             orm[4 * i] = shade[i];
         return new(width, height, rgb, mask, glow, null, cut, orm, normal, levels, key.Band);
+    }
+
+    // Hair was photographed with the forehead it grew from: along the edges of a broad sheet there is a rim of pale skin.
+    // It takes the colour of the hair further in. Single locks have no such rim.
+    private static void Hairline(byte[] rgba, int width, int height)
+    {
+        int n = width * height;
+        float[] Box(float[] from, int r)
+        {
+            float[] across = new float[n],
+                all = new float[n];
+            Parallel.For(0, height, y =>
+            {
+                float sum = 0;
+                for (int x = -r; x < width; x++)
+                {
+                    sum += x + r < width ? from[y * width + x + r] : 0;
+                    sum -= x - r - 1 >= 0 ? from[y * width + x - r - 1] : 0;
+                    if (x >= 0)
+                        across[y * width + x] = sum / (2 * r + 1);
+                }
+            });
+            Parallel.For(0, width, x =>
+            {
+                float sum = 0;
+                for (int y = -r; y < height; y++)
+                {
+                    sum += y + r < height ? across[(y + r) * width + x] : 0;
+                    sum -= y - r - 1 >= 0 ? across[(y - r - 1) * width + x] : 0;
+                    if (y >= 0)
+                        all[y * width + x] = sum / (2 * r + 1);
+                }
+            });
+            return all;
+        }
+        var cover = new float[n];
+        for (int i = 0; i < n; i++)
+            cover[i] = rgba[4 * i + 3] / 255f;
+        float[] near = Box(cover, width * 24 / 1024),
+            broad = Box(cover, width * 64 / 1024);
+        float Inner(int i) => cover[i] * Soft(.93f, 1, near[i]);
+        var inner = new float[4][];
+        Parallel.For(0, 4, k =>
+        {
+            var part = new float[n];
+            for (int i = 0; i < n; i++)
+                part[i] = Inner(i) * (k < 3 ? rgba[4 * i + k] : 1);
+            inner[k] = Box(part, width * 64 / 1024);
+        });
+        Parallel.For(0, n, i =>
+        {
+            float rim = Soft(1, .85f, near[i]) * Soft(.25f, .4f, broad[i]) * Soft(.005f, .03f, inner[3][i]);
+            if (rim == 0)
+                return;
+            float r = inner[0][i] / inner[3][i],
+                g = inner[1][i] / inner[3][i],
+                b = inner[2][i] / inner[3][i],
+                much = Math.Clamp((rgba[4 * i] + 2 * rgba[4 * i + 1] + rgba[4 * i + 2]) / (r + 2 * g + b), .55f, 1.05f);
+            rgba[4 * i] = Byte(Mathf.Lerp(rgba[4 * i], r * much, rim));
+            rgba[4 * i + 1] = Byte(Mathf.Lerp(rgba[4 * i + 1], g * much, rim));
+            rgba[4 * i + 2] = Byte(Mathf.Lerp(rgba[4 * i + 2], b * much, rim));
+        });
     }
 
     private static float Hex(float x, float y)

@@ -306,7 +306,9 @@ public static class ForgeLook
             d.Colors.TryGetValue(slot + " " + key, out var own) ? Linear(own)
             : d.Colors.TryGetValue(key, out var all) ? Linear(all)
             : null;
-        Vector3? coat = Chosen("Coat"),
+        // A piece that was painted by itself keeps that paint on all of its plates.
+        Vector3? alone = !Covers.ContainsKey(slot) && d.Colors.TryGetValue(slot, out var piece) ? Linear(piece) : null,
+            coat = alone ?? Chosen("Coat"),
             trim = Chosen("Trim");
         Vector3 Own(string m) => Linear(kit.Look[m].Color);
         for (int i = 0; i < inks.Length; i++)
@@ -339,7 +341,7 @@ public static class ForgeLook
             ink.Hollow = m == "void";
             ink.Alive = m is "skin" or "eye" or "iris" or "hair";
             ink.Glow = m == "glow" ? 1 : 0;
-            Vector3? pick = Chosen(m) ?? m switch
+            Vector3? pick = (alone != null && m is ("coat" or "coat3" or "mark") ? null : Chosen(m)) ?? m switch
             {
                 "coat" or "mark" => coat,
                 // The darker panels keep their distance from the main paint.
@@ -395,6 +397,37 @@ public static class ForgeLook
         return inks;
     }
 
+    /// <summary>The main paint of a worn piece of armor or gear while nobody painted that piece by itself: the outfit's
+    /// paint where it has one, or what the piece came with. Null for anything that is not made of plates.</summary>
+    public static string? Factory(IReadOnlyDictionary<string, ForgeKitInfo> kits, ForgeDesign d, string slot)
+    {
+        bool gear = ForgeKit.Extras.Contains(slot);
+        if (Covers.ContainsKey(slot) || !gear && !ForgeKit.Slots.Contains(slot) || !kits.TryGetValue(d.Parts.GetValueOrDefault(slot, ""), out var kit))
+            return null;
+        // Gear takes after the chest plate, see GearLook.
+        if (gear && !d.Human && (kits.TryGetValue(d.Pick("Chest"), out var host) || kits.TryGetValue(d.Pick("Undersuit"), out host)))
+            kit = host;
+        var own = d.Copy();
+        own.Colors.Remove(slot);
+        var paint = Inks(kit, own, slot)[Array.IndexOf(Materials, "coat")].Color;
+        static string Hex(float c) =>
+            ((int)MathF.Round(255 * Math.Clamp(c <= .0031308f ? c * 12.92f : 1.055f * MathF.Pow(c, 1 / 2.4f) - .055f, 0, 1))).ToString("x2");
+        return Hex(paint.X) + Hex(paint.Y) + Hex(paint.Z);
+    }
+
+    /// <summary>Whether a place on a skin picture is the head. An armpit, a hip, a leg, a hand and a forearm come close
+    /// to it there, and no stubble belongs on those.</summary>
+    public static bool Head(float u, float v)
+    {
+        // Both halves of the head are alike.
+        float side = Math.Abs(v - .517f);
+        return side < .34f && u > .64f && u > 2.5f * side - .0025f && (u > .66f || side is > .05f and < .18f);
+    }
+
+    /// <summary>Underwear that nobody has colored: a light grey shirt over slate shorts.</summary>
+    public const string Shirt = "a3a8ae",
+        Shorts = "4d5868";
+
     public const string Classic = "Classic";
 
     /// <summary>How much of an outfit shows its team, and in how many tones. The names are what designs store; the
@@ -408,7 +441,7 @@ public static class ForgeLook
         ("Full", "Nearly everything, for the highest visibility"),
     ];
 
-    public static string Coverage(ForgeDesign d) => d.Pick("Team coverage") is { Length: > 0 } own ? own : "Bold";
+    public static string Coverage(ForgeDesign d) => d.Pick("Team coverage") is { Length: > 0 } own ? own : "Three-tone";
 
     /// <summary>The place of one material in a team scheme (see <see cref="ForgeInk.Band"/>). Whole pieces take one
     /// tone, never single panels, so that a figure reads as one colour from far away.</summary>

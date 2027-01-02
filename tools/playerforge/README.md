@@ -85,7 +85,7 @@ Install `wardrobe/requirements.txt` and run these in order. The first step fits 
 that every joint of the body lies on the rig's (`fit.py`), rounds the outlines (`curve.py`), and gives cloth without folds
 of its own some, as relief (`folds.py`). `--shapes` leaves out all pictures, `--relief` all but those of the relief. The
 second step finds whole garments by connected components, so separate items keep their UV seams, skin weights and shape
-controls. Items named in `wardrobe/spare.txt` are offered last and never chosen at random.
+controls. Items named in `wardrobe/spare.txt` are offered last and never chosen at random; those marked `twin of` look like another item and are only kept for designs that wear them.
 
 ```sh
 python tools/playerforge/wardrobe/human.py "$MPFB_DATA" "$SYSTEM" "$EXTRAS"

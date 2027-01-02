@@ -6362,6 +6362,7 @@ public sealed partial class GameWorld
 
     private void ResetMap(bool fakeRoundStart, bool clearScores)
     {
+        VortexArena.Common.Physics.PlayerSeparation.Reset();
         if (clearScores && !fakeRoundStart)
         {
             Scores.ClearAll();                       // QC Score_ClearAll precedes reset_map_global

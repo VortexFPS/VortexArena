@@ -1038,16 +1038,24 @@ public sealed class CvarService : ICvarService
     }
 
     /// <summary>
-    /// Attach DP's help string to a cvar name (see <see cref="_descriptions"/>). First writer wins for a given
-    /// name and a blank never overwrites: the cfg tree's own <c>set … "description"</c> is the authority for
-    /// Xonotic cvars, and the packaged engine table — loaded after it — only fills the gaps. Safe to call for a
-    /// cvar that does not exist (or never will); nothing reads a description except through a live cvar name.
+    /// Attach DP's help string to a cvar name (see <see cref="_descriptions"/>). By default first writer wins and
+    /// a blank never overwrites: the cfg tree's own <c>set … "description"</c> is the authority for Xonotic cvars,
+    /// and the packaged engine table — loaded after it — only fills the gaps. Pass <paramref name="overwrite"/> =
+    /// true when a higher-priority config layer (such as <c>vortex-*.cfg</c>) intentionally replaces an earlier
+    /// config description. Safe to call for a cvar that does not exist (or never will); nothing reads a
+    /// description except through a live cvar name.
     /// </summary>
     public void SetDescription(string name, string description)
+        => SetDescription(name, description, overwrite: false);
+
+    public void SetDescription(string name, string description, bool overwrite)
     {
         if (string.IsNullOrEmpty(name) || string.IsNullOrWhiteSpace(description))
             return;
-        _descriptions.TryAdd(name, description);
+        if (overwrite)
+            _descriptions[name] = description;
+        else
+            _descriptions.TryAdd(name, description);
     }
 
     /// <summary>The cvar's one-line help string, or "" when nothing has described it (DP prints it after the

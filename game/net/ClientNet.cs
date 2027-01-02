@@ -9,6 +9,7 @@ using VortexArena.Common.Menu;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
 using VortexArena.Net;
+using VortexArena.Net.Transport;
 using NVec3 = System.Numerics.Vector3;
 
 namespace VortexArena.Game.Net;
@@ -41,7 +42,8 @@ namespace VortexArena.Game.Net;
 /// </summary>
 public sealed partial class ClientNet : IDisposable
 {
-    private NetTransport.Client _transport;
+    private INetClientTransport _transport;
+    private readonly Func<INetClientTransport?>? _reconnectFactory;
     private readonly PredictionBuffer _inputBuffer = new();
     private readonly Reconciler _reconciler;
     private readonly Func<InputCommand> _sampleInput;
@@ -124,7 +126,7 @@ public sealed partial class ClientNet : IDisposable
 
     /// <summary>Packet loss to the server in percent, as ENet measures it; -1 when not connected.</summary>
     public float PacketLossPercent
-        => _transport.DbgEnetStats().Loss is >= 0 and var loss ? (float)(loss / 65536.0 * 100.0) : -1f;
+        => _transport.GetStats().Loss is >= 0 and var loss ? (float)(loss / 65536.0 * 100.0) : -1f;
 
     /// <summary>Payload bytes received and sent on this connection.</summary>
     public (long In, long Out) PayloadBytes => (_transport.PayloadBytesIn, _transport.PayloadBytesOut);
@@ -480,11 +482,12 @@ public sealed partial class ClientNet : IDisposable
         public bool IsRebuild => RebuildAge >= 0f;
     }
 
-    public ClientNet(NetTransport.Client transport, IMovementStep movement, Func<InputCommand> sampleInput,
-        PlayerIdentity? identity = null)
+    public ClientNet(INetClientTransport transport, IMovementStep movement, Func<InputCommand> sampleInput,
+        PlayerIdentity? identity = null, Func<INetClientTransport?>? reconnectFactory = null)
     {
         Identity = identity ?? PlayerIdentity.Generate();
         _transport = transport;
+        _reconnectFactory = reconnectFactory;
         _sampleInput = sampleInput;
         _entityMovement = movement as EntityMovementStep;
         _reconciler = new Reconciler(_inputBuffer, movement)
@@ -501,16 +504,34 @@ public sealed partial class ClientNet : IDisposable
     public static ClientNet? Connect(string host, int port, IMovementStep movement, Func<InputCommand> sampleInput)
     {
         NetTransport.Client? t = NetTransport.Client.Connect(host, port);
-        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput);
+        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput,
+            reconnectFactory: () => NetTransport.Client.Connect(host, port));
+    }
+
+    /// <summary>
+    /// Connect using a transport factory (for example WebRTC or ENet-with-WebRTC-fallback) so
+    /// <see cref="Reconnect"/> recreates the same transport strategy cleanly.
+    /// </summary>
+    public static ClientNet? ConnectWithTransportFactory(
+        Func<INetClientTransport?> transportFactory,
+        string host,
+        int port,
+        IMovementStep movement,
+        Func<InputCommand> sampleInput)
+    {
+        if (transportFactory is null)
+            throw new ArgumentNullException(nameof(transportFactory));
+        INetClientTransport? t = transportFactory();
+        return t is null ? null : CreateWithTransport(t, host, port, movement, sampleInput, transportFactory);
     }
 
     /// <summary>Connect via an in-process listen-server loopback transport (zero UDP syscalls).</summary>
-    public static ClientNet ConnectLocal(NetTransport.Client localTransport, string host, int port,
+    public static ClientNet ConnectLocal(INetClientTransport localTransport, string host, int port,
         IMovementStep movement, Func<InputCommand> sampleInput)
-        => CreateWithTransport(localTransport, host, port, movement, sampleInput);
+        => CreateWithTransport(localTransport, host, port, movement, sampleInput, reconnectFactory: null);
 
-    private static ClientNet CreateWithTransport(NetTransport.Client t, string host, int port,
-        IMovementStep movement, Func<InputCommand> sampleInput)
+    private static ClientNet CreateWithTransport(INetClientTransport t, string host, int port,
+        IMovementStep movement, Func<InputCommand> sampleInput, Func<INetClientTransport?>? reconnectFactory)
     {
         PlayerIdentity? identity = null;
         try
@@ -522,7 +543,7 @@ public sealed partial class ClientNet : IDisposable
         {
             GD.PushWarning($"[ClientNet] Could not load the profile identity. This connection uses a temporary identity: {ex.Message}");
         }
-        return new ClientNet(t, movement, sampleInput, identity) { _host = host, _port = port };
+        return new ClientNet(t, movement, sampleInput, identity, reconnectFactory) { _host = host, _port = port };
     }
 
     /// <summary>Minimum seconds between input-frame transmits (0 = every tick). DP <c>cl_netfps</c>-style pacing.</summary>
@@ -545,7 +566,7 @@ public sealed partial class ClientNet : IDisposable
     // Diagnostics surfaced by net_input_trace (NetGame [nettrace]): DbgPush = input commands generated; DbgSend =
     // datagrams transmitted; DbgRedundancy = commands per datagram. DbgEnet = the server peer's ENet throttle/loss/RTT.
     public int DbgPush, DbgSend, DbgRedundancy;
-    public (double Throttle, double ThrottleLimit, double Loss, double Rtt) DbgEnet => _transport.DbgEnetStats();
+    public (double Throttle, double ThrottleLimit, double Loss, double Rtt) DbgEnet => _transport.GetStats().ToTuple();
     private bool _hitchHoldActive;
     private int _hitchSkips;
     private const int MaxHitchSkips = 8; // bound: a real desync still corrects after this many held snapshots
@@ -577,7 +598,9 @@ public sealed partial class ClientNet : IDisposable
     /// </summary>
     public bool Reconnect()
     {
-        NetTransport.Client? t = NetTransport.Client.Connect(_host, _port);
+        INetClientTransport? t = _reconnectFactory is not null
+            ? _reconnectFactory()
+            : NetTransport.Client.Connect(_host, _port);
         if (t is null)
             return false;
 

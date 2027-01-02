@@ -7,6 +7,14 @@ render_mode unshaded, cull_disabled, depth_draw_never, depth_test_disabled, fog_
 //@SHARED@
 //@MAP@
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest, repeat_disable;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+// OpenGL's depth runs 0 near to 1 far. Turned round here, so that everything below reads as on Vulkan: 0 is the sky.
+#define DEPTH_AT(uv) (1.0 - texture(depth_tex, uv).r)
+#define CLIP_Z(d) (1.0 - 2.0 * (d))
+#else
+#define DEPTH_AT(uv) (texture(depth_tex, uv).r)
+#define CLIP_Z(d) (d)
+#endif
 #if HIGH
 uniform sampler2D screen_tex : hint_screen_texture, filter_linear, repeat_disable;
 #endif
@@ -44,11 +52,11 @@ vec2 rings(vec2 p, float cell, float amount) {
 }
 
 void fragment() {
-    float depth = texture(depth_tex, SCREEN_UV).r;
+    float depth = DEPTH_AT(SCREEN_UV);
     if (depth <= 0.0) discard;
     mat4 to_world = INV_VIEW_MATRIX * INV_PROJECTION_MATRIX;
     vec2 px = 1.0 / VIEWPORT_SIZE;
-    #define AT(uv, z) (to_world * vec4((uv) * 2.0 - 1.0, z, 1.0))
+    #define AT(uv, z) (to_world * vec4((uv) * 2.0 - 1.0, CLIP_Z(z), 1.0))
     vec4 h0 = AT(SCREEN_UV, depth);
     vec3 p = h0.xyz / h0.w, cam = INV_VIEW_MATRIX[3].xyz, look = p - cam;
     float dist = length(look);
@@ -73,8 +81,8 @@ void fragment() {
     if (open < 0.004 && slope < 0.04) discard;
 
     // The normal, from whichever neighbour on each side lies on the same surface.
-    float l = texture(depth_tex, SCREEN_UV - vec2(px.x, 0.0)).r, r = texture(depth_tex, SCREEN_UV + vec2(px.x, 0.0)).r;
-    float u = texture(depth_tex, SCREEN_UV - vec2(0.0, px.y)).r, d = texture(depth_tex, SCREEN_UV + vec2(0.0, px.y)).r;
+    float l = DEPTH_AT(SCREEN_UV - vec2(px.x, 0.0)), r = DEPTH_AT(SCREEN_UV + vec2(px.x, 0.0));
+    float u = DEPTH_AT(SCREEN_UV - vec2(0.0, px.y)), d = DEPTH_AT(SCREEN_UV + vec2(0.0, px.y));
     bool left = abs(l - depth) < abs(r - depth), up = abs(u - depth) < abs(d - depth);
     vec4 hx = left ? AT(SCREEN_UV - vec2(px.x, 0.0), l) : AT(SCREEN_UV + vec2(px.x, 0.0), r);
     vec4 hy = up ? AT(SCREEN_UV - vec2(0.0, px.y), u) : AT(SCREEN_UV + vec2(0.0, px.y), d);
@@ -173,8 +181,8 @@ void fragment() {
             if (c.w <= 1.0) break;
             vec2 uv = c.xy / c.w * 0.5 + 0.5;
             if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) break;
-            float z = texture(depth_tex, uv).r;
-            vec4 b = INV_PROJECTION_MATRIX * vec4(uv * 2.0 - 1.0, z, 1.0);
+            float z = DEPTH_AT(uv);
+            vec4 b = INV_PROJECTION_MATRIX * vec4(uv * 2.0 - 1.0, CLIP_Z(z), 1.0);
             float behind = c.w - (-b.z / b.w);
             if (z > 0.0 && behind > 0.0 && behind < (s - before) * 1.6 + 6.0) {
                 // Close in on the place where the ray meets the surface. Without this neighbouring pixels pick
@@ -184,7 +192,7 @@ void fragment() {
                     float mid = (near + far) * 0.5;
                     vec4 e = to_clip * vec4(p + n * 1.5 + way * mid, 1.0);
                     vec2 at = e.xy / e.w * 0.5 + 0.5;
-                    vec4 g = INV_PROJECTION_MATRIX * vec4(at * 2.0 - 1.0, texture(depth_tex, at).r, 1.0);
+                    vec4 g = INV_PROJECTION_MATRIX * vec4(at * 2.0 - 1.0, CLIP_Z(DEPTH_AT(at)), 1.0);
                     if (e.w + g.z / g.w > 0.0) { far = mid; uv = at; } else near = mid;
                 }
                 vec2 edge = smoothstep(vec2(0.0), vec2(0.08), uv) * smoothstep(vec2(0.0), vec2(0.08), 1.0 - uv);

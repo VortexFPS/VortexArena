@@ -4860,8 +4860,13 @@ public sealed partial class GameWorld
                 switch (e.ClassName)
                 {
                     case "info_player_race":
-                        // Keep the preexisting CTS marker behavior. CTS course placement is handled separately.
+                        // QC spawnfunc(info_player_race) hands over to spawnfunc_info_player_deathmatch in CTS as in Race:
+                        // the spawn search goes by that classname, so a stage whose only spawn is this one could
+                        // not be joined at all. Spots without a target are then passed over, as in Race.
+                        e.ClassName = "info_player_deathmatch";
                         MapMover.IndexRegister(e);
+                        if (!string.IsNullOrEmpty(e.Target))
+                            SpawnSystem.RaceSpawnsActive = true;
                         return;
                     case "target_startTimer":
                     case "target_stopTimer":

@@ -1,0 +1,23 @@
+libs/
+# modules
+"godot/modules/webxr/native/library_godot_webxr.js",
+"godot/modules/websocket/library_godot_websocket.js",
+"godot/modules/webrtc/library_godot_webrtc.js",
+# Platform
+"godot/platform/web/js/libs/library_godot_audio.js",
+"godot/platform/web/js/libs/library_godot_display.js",
+"godot/platform/web/js/libs/library_godot_emscripten.js",
+"godot/platform/web/js/libs/library_godot_fetch.js",
+"godot/platform/web/js/libs/library_godot_webmidi.js",
+"godot/platform/web/js/libs/library_godot_os.js",
+"godot/platform/web/js/libs/library_godot_runtime.js",
+"godot/platform/web/js/libs/library_godot_input.js",
+"godot/platform/web/js/libs/library_godot_webgl2.js",
+"godot/platform/web/js/libs/library_godot_debugger.js",
+# js singleton
+"godot/platform/web/js/libs/library_godot_javascript_singleton.js",
+
+post/
+"godot/platform/web/js/patches/patch_em_gl.js"
+
+pre/

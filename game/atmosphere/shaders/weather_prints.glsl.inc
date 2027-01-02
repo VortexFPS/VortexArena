@@ -6,6 +6,14 @@ render_mode unshaded, cull_front, depth_draw_never, depth_test_disabled, fog_dis
 //@SHARED@
 //@MAP@
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest, repeat_disable;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+// OpenGL's depth runs 0 near to 1 far. Turned round here, so that everything below reads as on Vulkan: 0 is the sky.
+#define DEPTH_AT(uv) (1.0 - texture(depth_tex, uv).r)
+#define CLIP_Z(d) (1.0 - 2.0 * (d))
+#else
+#define DEPTH_AT(uv) (texture(depth_tex, uv).r)
+#define CLIP_Z(d) (d)
+#endif
 uniform sampler2D noise : filter_linear_mipmap, repeat_enable;
 uniform sampler2D prints : filter_nearest, repeat_disable;   // rows: place and yaw; kind * 2 + left, strength, born; normal
 uniform vec4 clocks = vec4(0.0);        // snow, ash, wet, track (Footprints.cs)
@@ -49,11 +57,11 @@ float relief(vec2 q, float ragged, float soft) {
 }
 
 void fragment() {
-    float depth = texture(depth_tex, SCREEN_UV).r;
+    float depth = DEPTH_AT(SCREEN_UV);
     if (depth <= 0.0) discard;
     mat4 to_world = INV_VIEW_MATRIX * INV_PROJECTION_MATRIX;
     vec2 px = 1.0 / VIEWPORT_SIZE;
-    #define AT(uv, z) (to_world * vec4((uv) * 2.0 - 1.0, z, 1.0))
+    #define AT(uv, z) (to_world * vec4((uv) * 2.0 - 1.0, CLIP_Z(z), 1.0))
     vec4 h0 = AT(SCREEN_UV, depth);
     vec3 p = h0.xyz / h0.w, off = p - place.xyz;
     int kind = int(look_of.x + 0.5);

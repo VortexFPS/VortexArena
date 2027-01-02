@@ -94,7 +94,8 @@ public sealed class ParticleSimRunner : IDisposable
     public Action<BeamEvent>? OnBeam { get; set; }
 
     /// <summary>False runs every step in place on the caller's thread. Change it only after a <see cref="Flush"/>.</summary>
-    public bool Threaded { get; set; } = true;
+    public bool Threaded { get => _threaded; set => _threaded = value && !VortexArena.Common.HostThreads.Single; }
+    private bool _threaded = !VortexArena.Common.HostThreads.Single;
 
     /// <summary>True between <see cref="Begin"/> and the <see cref="Join"/> that follows it.</summary>
     public bool InFlight => _inFlight;

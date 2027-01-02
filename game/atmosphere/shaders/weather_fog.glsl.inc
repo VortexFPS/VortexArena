@@ -5,6 +5,14 @@ render_mode unshaded, cull_disabled, depth_draw_never, depth_test_disabled, fog_
 //@SHARED@
 //@MAP@
 uniform sampler2D depth_tex : hint_depth_texture, filter_nearest, repeat_disable;
+#if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+// OpenGL's depth runs 0 near to 1 far. Turned round here, so that everything below reads as on Vulkan: 0 is the sky.
+#define DEPTH_AT(uv) (1.0 - texture(depth_tex, uv).r)
+#define CLIP_Z(d) (1.0 - 2.0 * (d))
+#else
+#define DEPTH_AT(uv) (texture(depth_tex, uv).r)
+#define CLIP_Z(d) (d)
+#endif
 uniform sampler2D noise : filter_linear_mipmap, repeat_enable;
 uniform vec4 layer = vec4(0.0, 160.0, 0.0, 0.0);   // density, depth of the layer, height of its floor, drift
 
@@ -19,8 +27,8 @@ float ground_at(vec3 p) {
 void vertex() { POSITION = vec4(VERTEX.xy, 1.0, 1.0); }
 
 void fragment() {
-    float depth = texture(depth_tex, SCREEN_UV).r;
-    vec4 h = INV_VIEW_MATRIX * INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, max(depth, 1e-7), 1.0);
+    float depth = DEPTH_AT(SCREEN_UV);
+    vec4 h = INV_VIEW_MATRIX * INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, CLIP_Z(max(depth, 1e-7)), 1.0);
     vec3 cam = INV_VIEW_MATRIX[3].xyz, ray = h.xyz / h.w - cam;
     float dist = length(ray);
     ray /= dist;

@@ -1,0 +1,31 @@
+<Project>
+  <PropertyGroup>
+    <LibGodotDirPath Condition="'$(LibGodotDirPath)' == ''">$([MSBuild]::NormalizeDirectory($(LibGodotPlatformDir), $(LibGodotTemplateName)))</LibGodotDirPath>
+  </PropertyGroup>
+  
+  <ItemGroup Condition="'$(LibGodotLibraryType)' == 'shared'">
+    <None Include="$(LibGodotDirPath)libgodot.$(LibGodotExt)">
+      <Link>libgodot%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(LibGodotLibraryType)' == 'static'">
+    <DirectPInvoke Include="libgodot" />
+    <NativeLibrary Include="$(LibGodotDirPath)libgodot.$(LibGodotExt)" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(LibGodotLibraryType)' == 'shared ' And '$(PublishAot)' == 'true'">
+    <DirectPInvoke Include="libgodot" />
+    <NativeLibrary Include="$(LibGodotDirPath)libgodot.implib.lib" Condition="$(GodotTargetPlatform) == 'windows'" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Expects 'GodotSharp/**' to be near editor libgodot.so, only runs for editor -->
+    <None Include="$([MSBuild]::NormalizeDirectory($(LibGodotDirPath), 'GodotSharp'))**" Condition="'$(Configuration)' == 'Debug' And '$(LibGodotCopyEditorAssemblies)' == 'true'">
+      <Link>GodotSharp/%(RecursiveDir)%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
+</Project>

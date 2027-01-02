@@ -2039,6 +2039,7 @@ public partial class Shell : Node
     /// </summary>
     private int ResolveHostPort()
     {
+        if (VortexArena.Common.HostThreads.Browser) return BootPort; // the match is in this page; nothing is bound
         if (VortexArena.Game.Net.NetTransport.Server.IsPortFree(BootPort))
             return BootPort;
 

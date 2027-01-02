@@ -197,7 +197,7 @@ public partial class MenuRoot : Control
         SetInputEnabled(false);
         _intro = CreateTween();
         _intro.TweenInterval(-LogoStart / LogoRate);
-        _intro.TweenMethod(Callable.From<float>(SetLogoAlpha), 0f, 1f, 1f / LogoRate);
+        _intro.TweenProperty(this, nameof(LogoFade), 1f, 1f / LogoRate).From(0f);
         _intro.TweenInterval((LogoEnd - 1f) / LogoRate);
         _intro.TweenCallback(Callable.From(() =>
         {
@@ -305,10 +305,15 @@ public partial class MenuRoot : Control
             return;
         }
         _fade = CreateTween();
-        _fade.TweenMethod(Callable.From<float>(SetMenuAlpha), _menuAlpha, target, seconds);
+        _fade.TweenProperty(this, nameof(MenuFade), target, seconds).From(_menuAlpha);
         if (done is not null)
             _fade.TweenCallback(Callable.From(done));
     }
+
+    // Properties for the tweens: compiled ahead of time for a browser, the generic Callable.From<float> cannot be called
+    // back by the engine ("function signature mismatch").
+    private float MenuFade { get => _menuAlpha; set => SetMenuAlpha(value); }
+    private float LogoFade { get => _logoAlpha; set => SetLogoAlpha(value); }
 
     private void SetMenuAlpha(float a)
     {

@@ -41,7 +41,7 @@ public partial class Main : Node
         // loop. Gated to the windowed client: a headless/dedicated host keeps the default latency mode (a
         // long-running server favours bounded memory + throughput over per-frame pauses). The GC FLAVOR
         // (workstation + concurrent) is pinned in VortexArena.csproj. Set first so it spans the whole session.
-        if (DisplayServer.GetName() != "headless")
+        if (DisplayServer.GetName() != "headless" && !VortexArena.Common.HostThreads.Browser)
             System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
 
         // Route the C# log facade (lib/log.qh successor, VortexArena.Common.Diagnostics.Log) to Godot's console so
@@ -456,6 +456,7 @@ public partial class Main : Node
             }
         }
 
+        if (VortexArena.Common.HostThreads.Browser) return; // a page gets no signals
         try { _sigTerm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, Handle); } catch { /* unsupported on this OS */ }
         try { _sigInt = PosixSignalRegistration.Create(PosixSignal.SIGINT, Handle); } catch { /* unsupported on this OS */ }
     }

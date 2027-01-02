@@ -184,8 +184,29 @@ public sealed class ForgeBuiltins : IGeneratedFiles
                 : rest is ".iqm_0.txt" or ".iqm_0.sounds" || Level(rest) >= 0
             : _decode != null && Texture(path) != null;
 
+    /// <summary>Where a data pack may hold these files ready made. Building a character takes seconds, more in a
+    /// browser, and needs the kits; the finished files are also smaller than those.</summary>
+    public const string Ready = "forge/ready/";
+
+    // A pack with ready-made characters may hold only some of them. The others are then drawn as one that is there,
+    // always the same one, since there are no kits to build them from.
+    private string? ReadyFile(string path)
+    {
+        if (_files.Exists(Ready + path))
+            return Ready + path;
+        if (ModelFile(path) is not var (slug, rest) || Level(rest) < 0 || !_files.Exists(Ready + ForgeModels.Default))
+            return null;
+        var there = ForgeModels.BotSlugs.Where(s => _files.Exists(Ready + PathOf(s))).ToList();
+        int pick = 0;
+        foreach (char letter in slug)
+            pick = (pick * 31 + letter) & 0xffff;
+        return Ready + ForgeModels.BuiltinPrefix + there[pick % there.Count] + rest;
+    }
+
     public byte[] Read(string path)
     {
+        if (ReadyFile(path) is { } ready)
+            return _files.ReadBytes(ready);
         if (ModelFile(path) is var (slug, rest))
         {
             if (Level(rest) is >= 0 and var level)

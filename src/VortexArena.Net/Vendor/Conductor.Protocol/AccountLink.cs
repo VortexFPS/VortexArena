@@ -25,7 +25,7 @@ public static class AccountLink
     {
         try
         {
-            using var key = ECDsa.Create();
+            using var key = VortexArena.Net.P256.Create();
             key.ImportSubjectPublicKeyInfo(publicKeySpki, out _);
             // One key, one fingerprint: only the plain encoding of a P-256 key is taken.
             if (key.KeySize != 256 || !key.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(publicKeySpki) ||

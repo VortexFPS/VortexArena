@@ -139,6 +139,7 @@ public sealed partial class SdfCollisionService : Node3D
     public void BuildForMap(string mapName, byte[] bspBytes, CollisionWorld collision, VirtualFileSystem vfs)
     {
         Clear();
+        if (VortexArena.Common.HostThreads.Single) return; // built on threads, and read only by particles the browser's renderer cannot draw
 
         _mapName = NormalizeMapName(mapName);
         _buildStartMs = NowMs();

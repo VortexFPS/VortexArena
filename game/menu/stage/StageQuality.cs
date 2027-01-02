@@ -325,7 +325,7 @@ public sealed partial class MenuStage
         if (bytes is null && !SharedVfs!.Exists(path)) path = "menu/stage/home.jpg";
         if (bytes is null && SharedVfs!.Exists(path)) bytes = SharedVfs.ReadBytes(path);
         var img = new Image();
-        if (bytes is null || img.LoadJpgFromBuffer(bytes) != Error.Ok)
+        if (bytes is null || (bytes[0] == 'R' ? img.LoadWebpFromBuffer(bytes) : img.LoadJpgFromBuffer(bytes)) != Error.Ok)
         {
             GD.PrintErr($"[MenuStage] no still picture for '{name}'");
             return null;

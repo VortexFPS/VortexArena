@@ -137,8 +137,29 @@ internal sealed class LoadPrewarmer : IDisposable
             SpawnWorker(i);
     }
 
+    /// <summary>One thread: a wait runs the queued jobs itself until the one it waits for is done.</summary>
+    [ThreadStatic] private static LoadPrewarmer? s_inline;
+
+    private bool RunOneJob()
+    {
+        if (_stopping) return false;
+        for (int lane = 0; lane < LaneCount; lane++)
+        {
+            if (!_queues[lane].TryDequeue(out Action? job)) continue;
+            try { job(); }
+            catch (Exception ex) { GD.PrintErr($"[LoadPrewarmer] job failed: {ex.Message}"); }
+            return true;
+        }
+        return false;
+    }
+
     private void SpawnWorker(int index)
     {
+        if (VortexArena.Common.HostThreads.Single)
+        {
+            s_inline = this;
+            return;
+        }
         var t = new Thread(WorkerLoop)
         {
             IsBackground = true,
@@ -1134,6 +1155,7 @@ internal sealed class LoadPrewarmer : IDisposable
         _weaponAssetsLatch.Cancel();
         _soundsAndPlayersTexSubLatch.Cancel();
         _soundsAndPlayersLatch.Cancel();
+        if (s_inline == this) s_inline = null;
         _signal.Dispose();
         _cts.Dispose();
     }
@@ -1191,8 +1213,19 @@ internal sealed class LoadPrewarmer : IDisposable
             }
         }
 
+        private void RunInline()
+        {
+            while (!IsComplete && s_inline is { } owner && owner.RunOneJob()) { }
+            if (!IsComplete)
+            {
+                GD.PrintErr("[LoadPrewarmer] nothing left to run for a load step that is not done; going on without it.");
+                Cancel();
+            }
+        }
+
         public void Wait()
         {
+            if (VortexArena.Common.HostThreads.Single) { RunInline(); return; }
             lock (_gate)
             {
                 while (_pending > 0 && !_cancelled)
@@ -1202,6 +1235,7 @@ internal sealed class LoadPrewarmer : IDisposable
 
         public bool Wait(int timeoutMs)
         {
+            if (VortexArena.Common.HostThreads.Single) { RunInline(); return true; }
             long deadline = Stopwatch.GetTimestamp() + (long)timeoutMs * Stopwatch.Frequency / 1000L; // capture-audit: a load-time wait timeout, before any capture frame
             lock (_gate)
             {

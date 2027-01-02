@@ -1,0 +1,34 @@
+<Project>
+  <!-- Override some Microsoft.NET.Sdk.WebAssembly defaults. -->
+  <PropertyGroup Condition="'$(LibGodotImportsMicrosoftNetSdkWebAssembly)' == 'true'">
+    <!--
+    The Microsoft.NET.Sdk only understands of the Debug and Release configurations.
+    We need to set the following properties manually for ExportDebug and ExportRelease.
+    Modified default https://github.com/dotnet/runtime/blob/ab19415702aa8139d5369e47c73edb47343c34ad/src/mono/browser/build/BrowserWasmApp.targets#L140-L151
+    -->
+    <_EmccOptimizationFlagDefault Condition="'$(_EmccOptimizationFlagDefault)' == '' and '$(Configuration)' != 'ExportRelease' and '$(WasmBuildingForNestedPublish)' != 'true'">-O1</_EmccOptimizationFlagDefault>
+    <_EmccOptimizationFlagDefault Condition="'$(_EmccOptimizationFlagDefault)' == ''">-Oz</_EmccOptimizationFlagDefault>
+
+    <EmccCompileOptimizationFlag Condition="'$(EmccCompileOptimizationFlag)' == ''">$(_EmccOptimizationFlagDefault)</EmccCompileOptimizationFlag>
+    <WasmCompileOptimizationFlag>$(EmccCompileOptimizationFlag)</WasmCompileOptimizationFlag>
+    <WasmBitcodeCompileOptimizationFlag Condition="'$(WasmBitcodeCompileOptimizationFlag)' == '' and '$(Configuration)' == 'ExportRelease'">-O2</WasmBitcodeCompileOptimizationFlag>
+    <WasmBitcodeCompileOptimizationFlag Condition="'$(WasmBitcodeCompileOptimizationFlag)' == '' ">$(WasmCompileOptimizationFlag)</WasmBitcodeCompileOptimizationFlag>
+    <EmccLinkOptimizationFlag Condition="'$(EmccLinkOptimizationFlag)' == '' and '$(Configuration)' == 'ExportRelease'">-O2</EmccLinkOptimizationFlag>
+    <EmccLinkOptimizationFlag Condition="'$(EmccLinkOptimizationFlag)' == ''">$(WasmCompileOptimizationFlag)</EmccLinkOptimizationFlag>
+    <WasmLinkOptimizationFlag>$(EmccLinkOptimizationFlag)</WasmLinkOptimizationFlag>
+
+    <!-- Set defaults for compression and fingerprinting. -->
+    <CompressionEnabled Condition="'$(CompressionEnabled)' == ''">false</CompressionEnabled>
+    <StaticWebAssetsFingerprintContent Condition="'$(StaticWebAssetsFingerprintContent)' == ''">false</StaticWebAssetsFingerprintContent>
+    <StaticWebAssetFingerprintingEnabled Condition="'$(StaticWebAssetFingerprintingEnabled)' == ''">false</StaticWebAssetFingerprintingEnabled>
+  </PropertyGroup>
+
+  <Import Sdk="Microsoft.NET.Sdk.WebAssembly" Project="Sdk.targets" Condition="'$(LibGodotImportsMicrosoftNetSdkWebAssembly)' == 'true'" />
+
+  <Import Project="$(MSBuildThisFileDirectory)LibGodotActive.targets" Condition="'$(LibGodotLibraryType)' != ''" />
+
+  <ItemGroup>
+    <Content Remove="$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), 'platform'))**" />
+    <Content Remove="$([MSBuild]::NormalizeDirectory($(MSBuildThisFileDirectory), 'template'))**" />
+  </ItemGroup>
+</Project>

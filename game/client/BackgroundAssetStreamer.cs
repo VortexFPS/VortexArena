@@ -153,8 +153,34 @@ public partial class BackgroundAssetStreamer : Node
 
     public override void _Process(double delta) => TickFrame(delta);
 
+    /// <summary>One thread: the jobs the lane's workers would have taken run here, for a few milliseconds a frame.</summary>
+    private static void RunQueuedWork()
+    {
+        long began = Stopwatch.GetTimestamp(); // capture-audit: one-thread pacing; a capture runs its jobs in Request
+        do
+        {
+            Action work;
+            lock (WorkGate)
+            {
+                if (WorkQueue.Count == 0) return;
+                int best = 0;
+                for (int i = 1; i < WorkQueue.Count; i++)
+                    if (WorkQueue[i].Prio < WorkQueue[best].Prio
+                        || (WorkQueue[i].Prio == WorkQueue[best].Prio && WorkQueue[i].Seq < WorkQueue[best].Seq))
+                        best = i;
+                work = WorkQueue[best].Work;
+                if (WorkQueue[best].Prio == Priority.High) _highQueued--;
+                WorkQueue.RemoveAt(best);
+            }
+            try { work(); }
+            catch (Exception ex) { GD.PrintErr($"[Streamer] job failed: {ex.Message}"); }
+        }
+        while (Stopwatch.GetElapsedTime(began).TotalMilliseconds < 4.0); // capture-audit: one-thread pacing
+    }
+
     public void TickFrame(double delta)
     {
+        if (VortexArena.Common.HostThreads.Single) RunQueuedWork();
         // Fast path: nothing ready → idle.
         bool highWaiting;
         lock (_lock)
@@ -386,7 +412,7 @@ public partial class BackgroundAssetStreamer : Node
         {
             if (_shuttingDown)
                 return;
-            while (Workers.Count < WorkerCount)
+            while (!VortexArena.Common.HostThreads.Single && Workers.Count < WorkerCount)
                 StartWorker();
             WorkQueue.Add((priority, seq, work));
             if (priority == Priority.High) { _highQueued++; RetuneLanePriority(); }

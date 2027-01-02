@@ -392,6 +392,13 @@
       "published": false,
       "requires_patch": "godot-4.6.3-ppc64-dotnet-rid.patch",
       "since": "2026-08-19"
+    },
+    "web": {
+      "reason": "The browser build. Stock Godot cannot export C# to the web, so the template is built on the machine that exports, from its own pins in tools/engine-patches/web/web-engine.lock.json. Nothing is published for it here.",
+      "template": "tools/engine-templates/web/godot.web.zip",
+      "build_with": "./vx build-engine --target web --install",
+      "published": false,
+      "since": "2027-01-01"
     }
   },
   "binary_markers": {

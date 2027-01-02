@@ -1,0 +1,584 @@
+diff --git a/drivers/gles3/rasterizer_canvas_gles3.cpp b/drivers/gles3/rasterizer_canvas_gles3.cpp
+index 3b570522c95561f7f8186fad781894265adae3bb..0018c977b019802b0f2553a39bca829130e706d8 100644
+--- a/drivers/gles3/rasterizer_canvas_gles3.cpp
++++ b/drivers/gles3/rasterizer_canvas_gles3.cpp
+@@ -2824,7 +2824,7 @@ RasterizerCanvasGLES3::RasterizerCanvasGLES3() {
+ 	}
+ 
+ 	String global_defines;
+-	global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS 256\n"; // TODO: this is arbitrary for now
++	global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS " + itos(GLES3::MaterialStorage::global_shader_uniforms_get_size()) + "\n";
+ 	global_defines += "#define MAX_LIGHTS " + itos(data.max_lights_per_render) + "\n";
+ 
+ 	GLES3::MaterialStorage::get_singleton()->shaders.canvas_shader.initialize(global_defines, 1);
+diff --git a/drivers/gles3/rasterizer_scene_gles3.cpp b/drivers/gles3/rasterizer_scene_gles3.cpp
+index bf410127d10ed35e564ca055571c8f7822680a9a..ff3b883bad1a97a359926ee9885c0fc9ebee4a04 100644
+--- a/drivers/gles3/rasterizer_scene_gles3.cpp
++++ b/drivers/gles3/rasterizer_scene_gles3.cpp
+@@ -4602,7 +4602,7 @@ RasterizerSceneGLES3::RasterizerSceneGLES3() {
+ 
+ 	{
+ 		String global_defines;
+-		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS 256\n"; // TODO: this is arbitrary for now
++		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS " + itos(GLES3::MaterialStorage::global_shader_uniforms_get_size()) + "\n";
+ 		global_defines += "\n#define MAX_LIGHT_DATA_STRUCTS " + itos(config->max_renderable_lights) + "\n";
+ 		global_defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "\n";
+ 		global_defines += "\n#define MAX_FORWARD_LIGHTS " + itos(config->max_lights_per_object) + "u\n";
+@@ -4670,7 +4670,7 @@ void fragment() {
+ 		sky_globals.roughness_layers = GLOBAL_GET("rendering/reflections/sky_reflections/roughness_layers");
+ 
+ 		String global_defines;
+-		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS 256\n"; // TODO: this is arbitrary for now
++		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS " + itos(GLES3::MaterialStorage::global_shader_uniforms_get_size()) + "\n";
+ 		global_defines += "\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS " + itos(sky_globals.max_directional_lights) + "\n";
+ 		material_storage->shaders.sky_shader.initialize(global_defines);
+ 		sky_globals.shader_default_version = material_storage->shaders.sky_shader.version_create();
+diff --git a/drivers/gles3/storage/material_storage.cpp b/drivers/gles3/storage/material_storage.cpp
+index de059cc379be8a29383bb02dc8e8c477e31083ec..27f92909768fbc01a606d3a7dad165bd7b97f05c 100644
+--- a/drivers/gles3/storage/material_storage.cpp
++++ b/drivers/gles3/storage/material_storage.cpp
+@@ -1143,6 +1143,12 @@ MaterialStorage *MaterialStorage::get_singleton() {
+ 	return singleton;
+ }
+ 
++uint32_t MaterialStorage::global_shader_uniforms_get_size() {
++	uint32_t size = MAX(16, (int)GLOBAL_GET("rendering/limits/global_shader_variables/buffer_size"));
++	// Limit to maximum support UBO size.
++	return MIN(size, uint32_t(Config::get_singleton()->max_uniform_buffer_size) / uint32_t(sizeof(GlobalShaderUniforms::Value)));
++}
++
+ MaterialStorage::MaterialStorage() {
+ 	singleton = this;
+ 
+@@ -1162,11 +1168,7 @@ MaterialStorage::MaterialStorage() {
+ 
+ 	static_assert(sizeof(GlobalShaderUniforms::Value) == 16);
+ 
+-	global_shader_uniforms.buffer_size = MAX(16, (int)GLOBAL_GET("rendering/limits/global_shader_variables/buffer_size"));
+-	if (global_shader_uniforms.buffer_size * sizeof(GlobalShaderUniforms::Value) > uint32_t(Config::get_singleton()->max_uniform_buffer_size)) {
+-		// Limit to maximum support UBO size.
+-		global_shader_uniforms.buffer_size = uint32_t(Config::get_singleton()->max_uniform_buffer_size) / sizeof(GlobalShaderUniforms::Value);
+-	}
++	global_shader_uniforms.buffer_size = global_shader_uniforms_get_size();
+ 
+ 	global_shader_uniforms.buffer_values = memnew_arr(GlobalShaderUniforms::Value, global_shader_uniforms.buffer_size);
+ 	memset(global_shader_uniforms.buffer_values, 0, sizeof(GlobalShaderUniforms::Value) * global_shader_uniforms.buffer_size);
+@@ -2094,12 +2096,13 @@ GLuint MaterialStorage::global_shader_parameters_get_uniform_buffer() const {
+ 	return global_shader_uniforms.buffer;
+ }
+ 
+-int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance) {
++int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance, int p_indices) {
+ 	ERR_FAIL_COND_V(global_shader_uniforms.instance_buffer_pos.has(p_instance), -1);
+-	int32_t pos = _global_shader_uniform_allocate(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
++	// A uniform buffer has room for 4096 values, so an instance gets only as many as its materials use.
++	int32_t pos = _global_shader_uniform_allocate(p_indices);
+ 	global_shader_uniforms.instance_buffer_pos[p_instance] = pos; //save anyway
+ 	ERR_FAIL_COND_V_MSG(pos < 0, -1, vformat("Too many instances using shader instance variables. Consider increasing rendering/limits/global_shader_variables/buffer_size in the Project Settings. Maximum items supported by this hardware is: %d.", Config::get_singleton()->max_uniform_buffer_size / sizeof(GlobalShaderUniforms::Value)));
+-	global_shader_uniforms.buffer_usage[pos].elements = ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES;
++	global_shader_uniforms.buffer_usage[pos].elements = p_indices;
+ 	return pos;
+ }
+ 
+diff --git a/drivers/gles3/storage/material_storage.h b/drivers/gles3/storage/material_storage.h
+index 982e7b2844894d26351f901716616ed9c73acf38..5a86a0bee25129b004662c9ed801e957b482b31f 100644
+--- a/drivers/gles3/storage/material_storage.h
++++ b/drivers/gles3/storage/material_storage.h
+@@ -635,10 +635,15 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) override;
+ 	virtual void global_shader_parameters_clear() override;
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) override;
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, int p_indices) override;
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) override;
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) override;
+ 
++	// How many values the uniform buffer holds: what the shaders must declare to reach all of them.
++
++	// Static, since the texture storage is made before this one.
++	static uint32_t global_shader_uniforms_get_size();
++
+ 	GLuint global_shader_parameters_get_uniform_buffer() const;
+ 
+ 	/* SHADER API */
+diff --git a/drivers/gles3/storage/mesh_storage.cpp b/drivers/gles3/storage/mesh_storage.cpp
+index 420702a25850959a08dc456f12271114a37dbd79..e37791d7306c4f0b9620615e41869d2d02de9419 100644
+--- a/drivers/gles3/storage/mesh_storage.cpp
++++ b/drivers/gles3/storage/mesh_storage.cpp
+@@ -591,9 +591,11 @@ void MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p_surface, in
+ 	ERR_FAIL_COND(p_offset + data_size > mesh->surfaces[p_surface]->index_buffer_size);
+ 	const uint8_t *r = p_data.ptr();
+ 
+-	glBindBuffer(GL_ARRAY_BUFFER, mesh->surfaces[p_surface]->index_buffer);
+-	glBufferSubData(GL_ARRAY_BUFFER, p_offset, data_size, r);
+-	glBindBuffer(GL_ARRAY_BUFFER, 0);
++	// WebGL never lets an index buffer be bound to another target. Without a vertex array the binding stays ours.
++	glBindVertexArray(0);
++	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->surfaces[p_surface]->index_buffer);
++	glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, p_offset, data_size, r);
++	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+ }
+ 
+ void MeshStorage::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) {
+diff --git a/drivers/gles3/storage/particles_storage.cpp b/drivers/gles3/storage/particles_storage.cpp
+index 48f5d4ead2e4dfe71f26a7ca47d63d27c30a2def..1da307d8d6f3a36a25dfd9fe082197229cdd89f6 100644
+--- a/drivers/gles3/storage/particles_storage.cpp
++++ b/drivers/gles3/storage/particles_storage.cpp
+@@ -53,7 +53,7 @@ ParticlesStorage::ParticlesStorage() {
+ 
+ 	{
+ 		String global_defines;
+-		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS 256\n"; // TODO: this is arbitrary for now
++		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS " + itos(GLES3::MaterialStorage::global_shader_uniforms_get_size()) + "\n";
+ 		material_storage->shaders.particles_process_shader.initialize(global_defines, 1);
+ 	}
+ 	{
+diff --git a/drivers/gles3/storage/texture_storage.cpp b/drivers/gles3/storage/texture_storage.cpp
+index 83f8e898a8fe84a0b7f06ed1296f4bcfee348ddb..45a34dbee927089e07608b4cc3844af1e2f0d107 100644
+--- a/drivers/gles3/storage/texture_storage.cpp
++++ b/drivers/gles3/storage/texture_storage.cpp
+@@ -311,7 +311,7 @@ void TextureStorage::_tex_blit_shader_initialize() {
+ 
+ 	{
+ 		String global_defines;
+-		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS 256\n"; // TODO: this is arbitrary for now
++		global_defines += "#define MAX_GLOBAL_SHADER_UNIFORMS " + itos(GLES3::MaterialStorage::global_shader_uniforms_get_size()) + "\n";
+ 		material_storage->shaders.tex_blit_shader.initialize(global_defines, 1);
+ 	}
+ 
+diff --git a/platform/web/SCsub b/platform/web/SCsub
+index 88cf83b4e8e1ed602d2d4061a69bd0128c6f3bc0..b0f4809253764a89f9c0b4bb3a737241eebedad5 100644
+--- a/platform/web/SCsub
++++ b/platform/web/SCsub
+@@ -27,6 +27,7 @@ web_files = [
+     "display_server_web.cpp",
+     "http_client_web.cpp",
+     "javascript_bridge_singleton.cpp",
++    "net_socket_web.cpp",
+     "os_web.cpp",
+ ]
+ 
+diff --git a/platform/web/ip_web.h b/platform/web/ip_web.h
+index 7f9ae44f38f995a7cc666942b3445a1ad17d4e96..126f80f44cfc8cc8c3dc45934615938491736e9a 100644
+--- a/platform/web/ip_web.h
++++ b/platform/web/ip_web.h
+@@ -30,12 +30,20 @@
+ 
+ #pragma once
+ 
++#include "net_relay_web.h"
++
+ #include "core/io/ip.h"
+ 
+ class IPWeb : public IP {
+ 	GDCLASS(IPWeb, IP);
+ 
+-	virtual void _resolve_hostname(List<IPAddress> &r_addresses, const String &p_hostname, Type p_type = TYPE_ANY) const override {}
++	virtual void _resolve_hostname(List<IPAddress> &r_addresses, const String &p_hostname, Type p_type = TYPE_ANY) const override {
++		// A page cannot look names up. With a relay, which can, the name gets an address that stands for it.
++		IPAddress address = godot_web_relay_address(p_hostname);
++		if (address.is_valid() && p_type != TYPE_IPV6) {
++			r_addresses.push_back(address);
++		}
++	}
+ 
+ private:
+ 	static IP *_create_web() {
+diff --git a/platform/web/net_relay_web.h b/platform/web/net_relay_web.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fed5c7b87ce1882365961fa72977e5047e39024
+--- /dev/null
++++ b/platform/web/net_relay_web.h
+@@ -0,0 +1,36 @@
++/**************************************************************************/
++/*  net_relay_web.h                                                       */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/io/ip_address.h"
++
++// The address that stands for a host name in packets sent through the relay; not valid when the page has no relay.
++IPAddress godot_web_relay_address(const String &p_name);
+diff --git a/platform/web/net_socket_web.cpp b/platform/web/net_socket_web.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b575e3657b7b01f7e7ef6135fa39749d6fb4c2b
+--- /dev/null
++++ b/platform/web/net_socket_web.cpp
+@@ -0,0 +1,196 @@
++/**************************************************************************/
++/*  net_socket_web.cpp                                                    */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "net_socket_web.h"
++
++#include "net_relay_web.h"
++
++#include <emscripten.h>
++
++// The relay's state lives in the page: one WebSocket for every socket, and the names asked for, each under a made-up
++// address in 240.0.0.0/8 (the relay looks names up, a page cannot).
++EM_JS(int, godot_js_udp_open, (), {
++	const url = globalThis.godotUdpRelay;
++	if (!url) return 0;
++	const u = globalThis.godotUdp = globalThis.godotUdp || { socks: new Map(), names: [], early: [] };
++	u.start = u.start || (() => {
++		const ws = u.ws = new WebSocket(url, 'dp-udp-relay');
++		ws.binaryType = 'arraybuffer';
++		ws.onopen = () => { for (const m of u.early) ws.send(m); u.early = []; };
++		ws.onmessage = (e) => {
++			const d = new Uint8Array(e.data), sock = u.socks.get(d[0]);
++			if (!sock || d.length < 8) return;
++			let a, o;
++			if (d[1] === 4) { a = [d[2], d[3], d[4], d[5]]; o = 6; } else if (d[1] === 1) {
++				o = 3 + d[2];
++				const n = u.names.indexOf(String.fromCharCode(...d.subarray(3, o)));
++				if (n < 0) return;
++				a = [240, 0, n >> 8, n & 255];
++			} else return;
++			if (sock.length < 2048) sock.push({ a, port: d[o] << 8 | d[o + 1], data: d.slice(o + 2) });
++		};
++		ws.onclose = () => { u.ws = null; };
++	});
++	for (let id = 1; id < 256; id++) if (!u.socks.has(id)) { u.socks.set(id, []); return id; }
++	return 0;
++});
++
++EM_JS(void, godot_js_udp_close, (int id), {
++	const u = globalThis.godotUdp;
++	if (!u || !u.socks.delete(id)) return;
++	if (u.ws && u.ws.readyState === 1) u.ws.send(new Uint8Array([id, 0]));
++});
++
++EM_JS(int, godot_js_udp_send, (int id, const uint8_t *ip, int port, const uint8_t *data, int len), {
++	const u = globalThis.godotUdp;
++	if (!u.ws) u.start();
++	const ws = u.ws, name = HEAPU8[ip] === 240 ? u.names[HEAPU8[ip + 2] << 8 | HEAPU8[ip + 3]] : null;
++	const head = name ? [id, 1, name.length, ...Array.from(name, (c) => c.charCodeAt(0))] : [id, 4, ...HEAPU8.subarray(ip, ip + 4)];
++	const m = new Uint8Array(head.length + 2 + len);
++	m.set(head); m[head.length] = port >> 8; m[head.length + 1] = port & 255;
++	m.set(HEAPU8.subarray(data, data + len), head.length + 2);
++	if (ws.readyState === 1) { if (ws.bufferedAmount < 1 << 18) ws.send(m); } else if (u.early.length < 64) u.early.push(m);
++	return len;
++});
++
++EM_JS(int, godot_js_udp_waiting, (int id), {
++	const q = globalThis.godotUdp.socks.get(id);
++	return q && q.length ? q[0].data.length : -1;
++});
++
++EM_JS(int, godot_js_udp_recv, (int id, uint8_t *buffer, int len, uint8_t *ip, int *port, int peek), {
++	const q = globalThis.godotUdp.socks.get(id);
++	if (!q || !q.length) return -1;
++	const p = peek ? q[0] : q.shift(), n = Math.min(len, p.data.length);
++	HEAPU8.set(p.data.subarray(0, n), buffer);
++	HEAPU8.set(p.a, ip);
++	HEAP32[port >> 2] = p.port;
++	return n;
++});
++
++EM_JS(int, godot_js_udp_name, (const char *host), {
++	const name = UTF8ToString(host);
++	if (!globalThis.godotUdpRelay || !(/^[a-zA-Z0-9.-]{1,253}$/).test(name)) return -1;
++	const u = globalThis.godotUdp = globalThis.godotUdp || { socks: new Map(), names: [], early: [] };
++	let n = u.names.indexOf(name);
++	if (n < 0 && u.names.length < 65536) n = u.names.push(name) - 1;
++	return n;
++});
++
++IPAddress godot_web_relay_address(const String &p_name) {
++	int n = godot_js_udp_name(p_name.utf8().get_data());
++	if (n < 0) {
++		return IPAddress();
++	}
++	uint8_t ip[4] = { 240, 0, uint8_t(n >> 8), uint8_t(n & 255) };
++	IPAddress address;
++	address.set_ipv4(ip);
++	return address;
++}
++
++Error NetSocketWeb::open(Family p_family, Type p_sock_type, IP::Type &ip_type) {
++	ERR_FAIL_COND_V(is_open(), ERR_ALREADY_IN_USE);
++	if (p_family != Family::INET || p_sock_type != TYPE_UDP) {
++		return ERR_UNAVAILABLE;
++	}
++	id = godot_js_udp_open();
++	if (id == 0) {
++		return ERR_UNAVAILABLE;
++	}
++	ip_type = IP::TYPE_IPV4;
++	return OK;
++}
++
++void NetSocketWeb::close() {
++	if (id != 0) {
++		godot_js_udp_close(id);
++	}
++	id = 0;
++	peer = IPAddress();
++	peer_port = 0;
++}
++
++Error NetSocketWeb::bind(Address p_addr) {
++	// Nobody can reach a page, so a fixed port means a server, which cannot run here.
++	return is_open() && p_addr.port() == 0 ? OK : ERR_UNAVAILABLE;
++}
++
++Error NetSocketWeb::connect_to_host(Address p_addr) {
++	ERR_FAIL_COND_V(!is_open(), ERR_UNCONFIGURED);
++	peer = p_addr.ip();
++	peer_port = p_addr.port();
++	return OK;
++}
++
++Error NetSocketWeb::poll(PollType p_type, int timeout) const {
++	ERR_FAIL_COND_V(!is_open(), ERR_UNCONFIGURED);
++	return p_type == POLL_TYPE_IN && godot_js_udp_waiting(id) < 0 ? ERR_BUSY : OK;
++}
++
++Error NetSocketWeb::recv(uint8_t *p_buffer, int p_len, int &r_read) {
++	IPAddress ip;
++	uint16_t port = 0;
++	return recvfrom(p_buffer, p_len, r_read, ip, port);
++}
++
++Error NetSocketWeb::recvfrom(uint8_t *p_buffer, int p_len, int &r_read, IPAddress &r_ip, uint16_t &r_port, bool p_peek) {
++	ERR_FAIL_COND_V(!is_open(), ERR_UNCONFIGURED);
++	uint8_t ip[4] = {};
++	int port = 0;
++	r_read = godot_js_udp_recv(id, p_buffer, p_len, ip, &port, p_peek ? 1 : 0);
++	if (r_read < 0) {
++		return ERR_BUSY;
++	}
++	r_ip.set_ipv4(ip);
++	r_port = port;
++	return OK;
++}
++
++Error NetSocketWeb::send(const uint8_t *p_buffer, int p_len, int &r_sent) {
++	return sendto(p_buffer, p_len, r_sent, peer, peer_port);
++}
++
++Error NetSocketWeb::sendto(const uint8_t *p_buffer, int p_len, int &r_sent, IPAddress p_ip, uint16_t p_port) {
++	ERR_FAIL_COND_V(!is_open(), ERR_UNCONFIGURED);
++	if (!p_ip.is_ipv4() || p_port == 0) {
++		return ERR_UNAVAILABLE;
++	}
++	r_sent = godot_js_udp_send(id, p_ip.get_ipv4(), p_port, p_buffer, p_len);
++	return OK;
++}
++
++int NetSocketWeb::get_available_bytes() const {
++	return is_open() ? MAX(0, godot_js_udp_waiting(id)) : -1;
++}
++
++Error NetSocketWeb::get_socket_address(Address *r_addr) const {
++	// The relay's own port is not told to the page.
++	return ERR_UNAVAILABLE;
++}
+diff --git a/platform/web/net_socket_web.h b/platform/web/net_socket_web.h
+index dfc0c342372658389ef4b99fac853043c81d81f8..fd613418e9610e51d97f91827d7db26b7f6ce6c5 100644
+--- a/platform/web/net_socket_web.h
++++ b/platform/web/net_socket_web.h
+@@ -34,9 +34,16 @@
+ 
+ #include <sys/socket.h>
+ 
++// UDP over a WebSocket, for pages that set `globalThis.godotUdpRelay` to the address of a relay. Each message carries one
++// datagram: socket id, then 4 and an IPv4 address or 1, a length and a host name, then the port (big endian), then the
++// payload. An id followed by 0 closes that socket. Without a relay every call fails, as it did before. No TCP, no servers.
+ class NetSocketWeb : public NetSocket {
+ 	GDSOFTCLASS(NetSocketWeb, NetSocket);
+ 
++	int id = 0;
++	IPAddress peer;
++	uint16_t peer_port = 0;
++
+ protected:
+ 	static Ref<NetSocket> _create_func() {
+ 		return memnew(NetSocketWeb);
+@@ -47,21 +54,21 @@ public:
+ 		_create = _create_func;
+ 	}
+ 
+-	virtual Error open(Family p_family, Type p_sock_type, IP::Type &ip_type) override { return ERR_UNAVAILABLE; }
+-	virtual void close() override {}
+-	virtual Error bind(Address p_addr) override { return ERR_UNAVAILABLE; }
++	virtual Error open(Family p_family, Type p_sock_type, IP::Type &ip_type) override;
++	virtual void close() override;
++	virtual Error bind(Address p_addr) override;
+ 	virtual Error listen(int p_max_pending) override { return ERR_UNAVAILABLE; }
+-	virtual Error connect_to_host(Address p_addr) override { return ERR_UNAVAILABLE; }
+-	virtual Error poll(PollType p_type, int timeout) const override { return ERR_UNAVAILABLE; }
+-	virtual Error recv(uint8_t *p_buffer, int p_len, int &r_read) override { return ERR_UNAVAILABLE; }
+-	virtual Error recvfrom(uint8_t *p_buffer, int p_len, int &r_read, IPAddress &r_ip, uint16_t &r_port, bool p_peek = false) override { return ERR_UNAVAILABLE; }
+-	virtual Error send(const uint8_t *p_buffer, int p_len, int &r_sent) override { return ERR_UNAVAILABLE; }
+-	virtual Error sendto(const uint8_t *p_buffer, int p_len, int &r_sent, IPAddress p_ip, uint16_t p_port) override { return ERR_UNAVAILABLE; }
++	virtual Error connect_to_host(Address p_addr) override;
++	virtual Error poll(PollType p_type, int timeout) const override;
++	virtual Error recv(uint8_t *p_buffer, int p_len, int &r_read) override;
++	virtual Error recvfrom(uint8_t *p_buffer, int p_len, int &r_read, IPAddress &r_ip, uint16_t &r_port, bool p_peek = false) override;
++	virtual Error send(const uint8_t *p_buffer, int p_len, int &r_sent) override;
++	virtual Error sendto(const uint8_t *p_buffer, int p_len, int &r_sent, IPAddress p_ip, uint16_t p_port) override;
+ 	virtual Ref<NetSocket> accept(Address &r_addr) override { return Ref<NetSocket>(); }
+ 
+-	virtual bool is_open() const override { return false; }
+-	virtual int get_available_bytes() const override { return -1; }
+-	virtual Error get_socket_address(Address *r_addr) const override { return ERR_UNAVAILABLE; }
++	virtual bool is_open() const override { return id != 0; }
++	virtual int get_available_bytes() const override;
++	virtual Error get_socket_address(Address *r_addr) const override;
+ 
+ 	virtual Error set_broadcasting_enabled(bool p_enabled) override { return ERR_UNAVAILABLE; }
+ 	virtual void set_blocking_enabled(bool p_enabled) override {}
+@@ -70,4 +77,6 @@ public:
+ 	virtual void set_reuse_address_enabled(bool p_enabled) override {}
+ 	virtual Error join_multicast_group(const IPAddress &p_multi_address, const String &p_if_name) override { return ERR_UNAVAILABLE; }
+ 	virtual Error leave_multicast_group(const IPAddress &p_multi_address, const String &p_if_name) override { return ERR_UNAVAILABLE; }
++
++	~NetSocketWeb() { close(); }
+ };
+diff --git a/servers/rendering/dummy/storage/material_storage.h b/servers/rendering/dummy/storage/material_storage.h
+index 3d7e5a9cc98142f8f1a3dc7c21111b0586e916a0..11ffa782a3c73f4d9c011b20768991e808d02af8 100644
+--- a/servers/rendering/dummy/storage/material_storage.h
++++ b/servers/rendering/dummy/storage/material_storage.h
+@@ -82,7 +82,7 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) override;
+ 	virtual void global_shader_parameters_clear() override {}
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) override { return 0; }
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, int p_indices) override { return 0; }
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) override {}
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) override {}
+ 
+diff --git a/servers/rendering/instance_uniforms.cpp b/servers/rendering/instance_uniforms.cpp
+index 425e35992c18c54163f0dbd22b3ca6dd53a3fcc4..c8b7ca47e6d7f98aaa23927b37918018575fc09f 100644
+--- a/servers/rendering/instance_uniforms.cpp
++++ b/servers/rendering/instance_uniforms.cpp
+@@ -84,10 +84,21 @@ bool InstanceUniforms::materials_finish(RID p_self) {
+ 		return false;
+ 	}
+ 
+-	const bool should_alloc = !is_allocated();
++	int indices = 1;
++	for (const KeyValue<StringName, Item> &kv : _parameters) {
++		if (kv.value.is_valid()) {
++			indices = MAX(indices, kv.value.index + 1);
++		}
++	}
++
++	const bool should_alloc = !is_allocated() || indices > _indices;
+ 
+ 	if (should_alloc) {
+-		_location = RSG::material_storage->global_shader_parameters_instance_allocate(p_self);
++		if (is_allocated()) {
++			RSG::material_storage->global_shader_parameters_instance_free(p_self);
++		}
++		_location = RSG::material_storage->global_shader_parameters_instance_allocate(p_self, indices);
++		_indices = indices;
+ 	}
+ 
+ 	for (KeyValue<StringName, Item> &kv : _parameters) {
+diff --git a/servers/rendering/instance_uniforms.h b/servers/rendering/instance_uniforms.h
+index 4682c311b00c5d15476f978c08a18d47029d9360..08906c2cc180cf7a614d4c3ea0e64d4e65c48407 100644
+--- a/servers/rendering/instance_uniforms.h
++++ b/servers/rendering/instance_uniforms.h
+@@ -63,6 +63,7 @@ private:
+ 		inline bool is_valid() const { return index != -1; }
+ 	};
+ 	int32_t _location = -1;
++	int _indices = 0;
+ 	HashMap<StringName, Item> _parameters;
+ 
+ 	void _init_param(Item &r_item, const RendererMaterialStorage::InstanceShaderParam &p_param) const;
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+index d4906c944de118354270e39274413d2c28363c77..483cac819c93f03a571c79c23d7046efc093f865 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.cpp
+@@ -2024,7 +2024,7 @@ RID MaterialStorage::global_shader_uniforms_get_storage_buffer() const {
+ 	return global_shader_uniforms.buffer;
+ }
+ 
+-int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance) {
++int32_t MaterialStorage::global_shader_parameters_instance_allocate(RID p_instance, int p_indices) {
+ 	ERR_FAIL_COND_V(global_shader_uniforms.instance_buffer_pos.has(p_instance), -1);
+ 	int32_t pos = _global_shader_uniform_allocate(ShaderLanguage::MAX_INSTANCE_UNIFORM_INDICES);
+ 	global_shader_uniforms.instance_buffer_pos[p_instance] = pos; //save anyway
+diff --git a/servers/rendering/renderer_rd/storage_rd/material_storage.h b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+index 46c7352aff9cb7ecdf7a7bc2e45066d7e4d480f9..0e94fea1330787c42798696455f2726bebb09758 100644
+--- a/servers/rendering/renderer_rd/storage_rd/material_storage.h
++++ b/servers/rendering/renderer_rd/storage_rd/material_storage.h
+@@ -450,7 +450,7 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) override;
+ 	virtual void global_shader_parameters_clear() override;
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) override;
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, int p_indices) override;
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) override;
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) override;
+ 
+diff --git a/servers/rendering/storage/material_storage.h b/servers/rendering/storage/material_storage.h
+index 2c30cade413b0502ca827c563939879e793ae7da..543e9897ae7e0c6373d2800bff95144ae1d18a38 100644
+--- a/servers/rendering/storage/material_storage.h
++++ b/servers/rendering/storage/material_storage.h
+@@ -51,7 +51,7 @@ public:
+ 	virtual void global_shader_parameters_load_settings(bool p_load_textures = true) = 0;
+ 	virtual void global_shader_parameters_clear() = 0;
+ 
+-	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance) = 0;
++	virtual int32_t global_shader_parameters_instance_allocate(RID p_instance, int p_indices) = 0;
+ 	virtual void global_shader_parameters_instance_free(RID p_instance) = 0;
+ 	virtual void global_shader_parameters_instance_update(RID p_instance, int p_index, const Variant &p_value, int p_flags_count = 0) = 0;
+ 

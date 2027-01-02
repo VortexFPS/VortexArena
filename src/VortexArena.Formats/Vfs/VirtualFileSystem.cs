@@ -721,6 +721,7 @@ public sealed class VirtualFileSystem : IDisposable
         {
             try
             {
+                LogRead(key);
                 return m.ReadBytes(key);
             }
             catch (Exception ex) when (ex is not AssetParseException)
@@ -751,6 +752,7 @@ public sealed class VirtualFileSystem : IDisposable
         {
             try
             {
+                LogRead(key);
                 return m.ReadBytesInto(key, ref buffer);
             }
             catch (Exception ex) when (ex is not AssetParseException)
@@ -761,6 +763,17 @@ public sealed class VirtualFileSystem : IDisposable
         }
 
         throw new AssetParseException($"Asset not found in any mount: \"{key}\".");
+    }
+
+    // VORTEX_VFS_LOG=<file>: every file read, once each: the list a small browser pack is made from.
+    private static readonly string? s_readLog = Environment.GetEnvironmentVariable("VORTEX_VFS_LOG");
+    private static readonly HashSet<string> s_logged = new(StringComparer.Ordinal);
+
+    private static void LogRead(string key)
+    {
+        if (s_readLog is null) return;
+        lock (s_logged)
+            if (s_logged.Add(key)) File.AppendAllText(s_readLog, key + "\n");
     }
 
     /// <summary>Grow-only capacity helper for <see cref="ReadBytesInto"/> buffers.</summary>

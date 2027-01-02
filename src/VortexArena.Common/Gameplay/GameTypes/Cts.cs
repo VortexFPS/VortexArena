@@ -476,6 +476,7 @@ public sealed class Cts : GameType
         if (_playerSpawnHandler is not null) { MutatorHooks.PlayerSpawn.Remove(_playerSpawnHandler);            _playerSpawnHandler = null; }
         if (_physicsHandler is not null)     { MutatorHooks.PlayerPhysics.Remove(_physicsHandler);             _physicsHandler = null; }
         if (_makeObserverHandler is not null){ MutatorHooks.MakePlayerObserver.Remove(_makeObserverHandler);   _makeObserverHandler = null; }
+        SpawnSystem.RaceSpawnsActive = false; // set by the stage's info_player_race spots (GameWorld); the next mode's spots have no target
     }
 
     public CtsState GetState(Player p)

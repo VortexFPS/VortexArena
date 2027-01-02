@@ -302,6 +302,9 @@ void fragment() {
     float tn = max(max(lo.x, max(lo.y, lo.z)), 0.0);
     float tf = min(hi.x, min(hi.y, hi.z));
     float dz = texture(depth_tex, SCREEN_UV).r;
+    #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    dz = dz * 2.0 - 1.0;
+    #endif
     vec4 vp = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, dz, 1.0);
     vec3 vpos = vp.xyz / vp.w;
     vec3 sp = inv_mv_0 * vpos.x + inv_mv_1 * vpos.y + inv_mv_2 * vpos.z + ocam;
@@ -435,6 +438,9 @@ void fragment() {
     float tn = max(max(lo.x, max(lo.y, lo.z)), 0.0);
     float tf = min(hi.x, min(hi.y, hi.z));
     float dz = texture(depth_tex, SCREEN_UV).r;
+    #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
+    dz = dz * 2.0 - 1.0;
+    #endif
     vec4 vp = INV_PROJECTION_MATRIX * vec4(SCREEN_UV * 2.0 - 1.0, dz, 1.0);
     vec3 vpos = vp.xyz / vp.w;
     vec3 sp = inv_mv_0 * vpos.x + inv_mv_1 * vpos.y + inv_mv_2 * vpos.z + ocam;

@@ -1,0 +1,21 @@
+<Project>
+  <PropertyGroup>
+    <!-- Override used in the project dynamic loading, kind of a bad taste, but this whole combined LibGodot approach is very messy. -->
+    <OutputType Condition="'$(LibGodotSetOutputType)' == 'true'">Exe</OutputType>
+    <EnableDynamicLoading Condition="'$(LibGodotSetOutputType)' == 'true'">false</EnableDynamicLoading>
+
+    <PublishDir Condition="'$(LibGodotSetPublishDir)' == 'true'">$([MSBuild]::NormalizePath($(MSBuildThisFileDirectory), 'template', $(GodotTargetPlatform), $(LibGodotTemplateName)))</PublishDir>
+  
+    <DebugSymbols Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' != 'ExportRelease'">true</DebugSymbols>
+    <DebugSymbols Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' == 'ExportRelease'">false</DebugSymbols>
+    <DebugType Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' != 'ExportRelease'">Full</DebugType>
+    <DebugType Condition="'$(LibGodotSetDebugSymbols)' == 'true' And '$(Configuration)' == 'ExportRelease'">None</DebugType>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(OutputType)' != 'Exe' Or '$(LibGodotDisableMain)' == 'true'">
+    <DefineConstants>$(DefineConstants);LIBGODOT_DISABLE_MAIN</DefineConstants>
+  </PropertyGroup>
+  
+  <Import Project="$(LibGodotPlatformDir)LibGodotPlatform.targets" Condition="Exists('$(LibGodotPlatformDir)LibGodotPlatform.targets')" />
+  <Import Project="$(LibGodotDefaultPlatformDir)LibGodotPlatform.targets" Condition="!Exists('$(LibGodotPlatformDir)LibGodotPlatform.targets')" />
+</Project>

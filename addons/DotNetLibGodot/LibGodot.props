@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <UsingLibGodot Condition="'$(LibGodotLibraryType)' != ''">true</UsingLibGodot>
+
+    <LibGodotImportsMicrosoftNetSdkWebAssembly Condition="'$(LibGodotLibraryType)' != '' And '$(GodotTargetPlatform)' == 'web' And '$(GodotSdkImportsMicrosoftNetSdk)' != 'true' And $(UsingMicrosoftNETSdkWebAssembly) != 'true'">true</LibGodotImportsMicrosoftNetSdkWebAssembly>
+  </PropertyGroup>
+
+  <Import Sdk="Microsoft.NET.Sdk.WebAssembly" Project="Sdk.props" Condition="'$(LibGodotImportsMicrosoftNetSdkWebAssembly)' == 'true'" />
+
+  <Import Project="$(MSBuildThisFileDirectory)LibGodotActive.props" Condition="'$(LibGodotLibraryType)' != ''" />
+</Project>

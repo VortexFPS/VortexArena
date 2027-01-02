@@ -830,6 +830,8 @@ public static class Cvars
         // See ServerNet.BuildEntitySet/RelevantEntitiesFor.
         new("sv_cullentities_pvs", "1", "PVS-cull networked entities per client (DP SV_MarkWriteEntityStateToClient)"),
 
+        new("sv_country_flags", "1", "pass on the country a player chose to show (cl_country) to the other players; 0 = show nobody's"),
+
         // ---- client-side weapon prediction (planning/specs/predicted-weapons.md, section 7) ----
         // Each of the first three is 0 = off for everyone, 1 = the player's own cl_predict_* choice, 2 = on for
         // everyone. Clients learn the values through WeaponBalanceBlock. Prediction only changes what a player sees

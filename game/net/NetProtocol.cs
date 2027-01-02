@@ -182,7 +182,8 @@ public static class NetProtocol
     /// v44: optional entity field extension for cosmetics and projectile identity, owner weapon state,
     ///      weapon settings, shot tags, damage numbers and input view time.
     /// v45: refire timers of the weapons not in hand, in the owner weapon state.
-    public const uint ProtocolVersion = 45;
+    /// v46: scoreboard rows carry the country a player chose to show.
+    public const uint ProtocolVersion = 46;
 
     /// <summary>Ordered, reliable ENet channel — handshake, spawns/removes, notifications, scores.</summary>
     public const int ReliableChannel = 0;

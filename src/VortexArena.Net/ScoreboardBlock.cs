@@ -37,9 +37,11 @@ public readonly struct ScoreRowWire
     /// (ENet RoundTripTime). -1 = unknown (a bot, or not measured); 0 renders as "N/A" (the QC connecting case),
     /// a positive value colorizes by the ping bands. The port has no entcs ping slice, so it rides this block.</summary>
     public readonly int PingMs;
+    /// <summary>The country the player chose to show, as a code from <see cref="Countries"/>, or "".</summary>
+    public readonly string Country;
     public ScoreRowWire(int netId, int[] columns, string name = "", int team = 0, bool isSpectator = false,
-        int packetLossByte = 0, int handicapLevel = 0, int pingMs = -1)
-    { NetId = netId; Columns = columns; Name = name ?? ""; Team = team; IsSpectator = isSpectator; PacketLossByte = packetLossByte; HandicapLevel = handicapLevel; PingMs = pingMs; }
+        int packetLossByte = 0, int handicapLevel = 0, int pingMs = -1, string country = "")
+    { NetId = netId; Columns = columns; Name = name ?? ""; Team = team; IsSpectator = isSpectator; PacketLossByte = packetLossByte; HandicapLevel = handicapLevel; PingMs = pingMs; Country = country ?? ""; }
 }
 
 /// <summary>The parsed scoreboard (client side after <see cref="ScoreboardBlock.Deserialize"/>).</summary>
@@ -150,6 +152,7 @@ public static class ScoreboardBlock
             // sentinel; a real ping (0..65534) rides as a ushort so values past 255 ms survive (unlike packet
             // loss, ping commonly exceeds a byte). Clamp a stray over-range value to 65534 so it can't alias 0xFFFF.
             w.WriteUShort(row.PingMs < 0 ? 0xFFFF : System.Math.Min(row.PingMs, 0xFFFE));
+            w.WriteString(row.Country);
             int m = System.Math.Min(row.Columns.Length, n);
             for (int j = 0; j < n; j++)
                 w.WriteInt24(j < m ? row.Columns[j] : 0);
@@ -216,9 +219,10 @@ public static class ScoreboardBlock
             int handicap = r.ReadByte();        // QC ENTCS handicap_level ReadByte (common/ent_cs.qc:182)
             int pingRaw = r.ReadUShort();       // QC SP_PING (0xFFFF = unknown)
             int pingMs = pingRaw == 0xFFFF ? -1 : pingRaw;
+            string country = Countries.Normalize(r.ReadString());
             var cols = new int[n];
             for (int j = 0; j < n; j++) cols[j] = r.ReadInt24();
-            if (!r.BadRead) sb.Rows.Add(new ScoreRowWire(netId, cols, name, team, isSpec, plByte, handicap, pingMs));
+            if (!r.BadRead) sb.Rows.Add(new ScoreRowWire(netId, cols, name, team, isSpec, plByte, handicap, pingMs, country));
         }
         int teams = r.ReadByte();
         for (int i = 0; i < teams; i++)

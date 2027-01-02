@@ -109,7 +109,7 @@ public sealed partial class NetGame
         {
             if (row.NetId != _killerCam.KillerId) continue;
             Weapon? weapon = _killerWeapon >= 0 && _killerWeapon < Weapons.All.Count ? Weapons.All[_killerWeapon] : null;
-            banner.SetKiller(row.Name, weapon, IsTeamplay ? row.Team : 0);
+            banner.SetKiller(row.Name, weapon, IsTeamplay ? row.Team : 0, row.Country);
             return true;
         }
         return false;

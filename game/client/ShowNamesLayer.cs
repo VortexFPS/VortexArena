@@ -108,6 +108,9 @@ public partial class ShowNamesLayer : Control
     /// the tag then shows nothing for the name but still draws the status bar. Host-wired by the net layer.</summary>
     public Func<int, string>? NameResolver { get; set; }
 
+    /// <summary>The country the player with this net id chose to show, or "".</summary>
+    public Func<int, string>? CountryOf { get; set; }
+
     /// <summary>QC <c>autocvar_hud_panel_healtharmor_maxhealth</c> — the status-bar full-scale health. Read from
     /// the menu store live; fallback 200 (the shipped _hud_common.cfg:89 default) so the teammate bar scales like
     /// the QC HUD's (Draw_ShowNames divides healthvalue by this exact cvar).</summary>
@@ -522,18 +525,20 @@ public partial class ShowNamesLayer : Control
                     tag.Armor / MaxArmor, new Color(0f, 1f, 0f, a), rightAlign: false, statusTex);
         }
 
+        int countryLook = (int)CvarF("hud_shownames_country", 0f);
         for (int i = 0; i < _drawIds.Count; i++)
         {
             int netId = _drawIds[i];
             TagState tag = _tags[netId];
             float a = tag.DrawAlpha;
             if (a <= 0f) continue;
+            string country = countryLook is >= 1 and <= 3 ? CountryOf?.Invoke(netId) ?? "" : "";
             string name = NameResolver?.Invoke(netId) ?? "";
             if (string.IsNullOrEmpty(name)) continue;
             float resize = tag.Resize;
             Vector2 o = tag.ScreenAnchor;
             float maxW = aspectCv * fontsizeCv * resize;
-            DrawName(tag, font, o, name, fontsizeCv * resize, a, tag.DrawDecolor, maxW, tag.TeamId);
+            DrawName(tag, font, o, name, fontsizeCv * resize, a, tag.DrawDecolor, maxW, tag.TeamId, country, countryLook);
         }
     }
 
@@ -549,7 +554,8 @@ public partial class ShowNamesLayer : Control
     /// (<c>Team_ColorCode(teamid)</c>) is prepended, exactly as QC's <c>playername(s, team, true)</c> does
     /// (<c>strcat(Team_ColorCode(teamid), strdecolorize(name))</c>); the rebuilt string flows through the same
     /// color-coded path, so the tint is the engine palette colour of that code. <paramref name="teamId"/> = team.</summary>
-    private void DrawName(TagState tag, Font font, Vector2 o, string name, float fontPx, float alpha, bool decolor, float maxWidth, int teamId)
+    private void DrawName(TagState tag, Font font, Vector2 o, string name, float fontPx, float alpha, bool decolor, float maxWidth, int teamId,
+        string country, int countryLook)
     {
         int size = Mathf.Max(6, Mathf.RoundToInt(fontPx));
         int maxWPx = Mathf.RoundToInt(maxWidth);
@@ -593,6 +599,21 @@ public partial class ShowNamesLayer : Control
 
         float x = o.X - total * 0.5f;
         float y = o.Y - size;
+        if (country.Length > 0)
+        {
+            float flag = size * 0.8f, gap = size * 0.35f;
+            if (countryLook == 2)
+                CountryFlag.Draw(this, country, o.X - CountryFlag.Width(size) * 0.5f, y - size * 0.7f, size, alpha);
+            else
+            {
+                string letters = Countries.Letters(country);
+                float w = (countryLook == 1 ? CountryFlag.Width(flag) : DpText.Measure(DpText.Hud, letters, size)) + gap;
+                x -= w * 0.5f;
+                if (countryLook == 1) CountryFlag.Draw(this, country, x, y + size * 0.5f, flag, alpha);
+                else DpText.Draw(this, DpText.Hud, new Vector2(x, y), letters, size, new Color(0.75f, 0.75f, 0.75f, alpha));
+                x += w;
+            }
+        }
         for (int i = 0; i < runs.Count; i++)
         {
             HudText.Run run = runs[i];

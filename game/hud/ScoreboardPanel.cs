@@ -173,13 +173,15 @@ public partial class ScoreboardPanel : HudPanel
         public readonly int HandicapLevel;
         public readonly bool Ignored;
         public readonly int ClientSlotOrder;
+        /// <summary>The country the player chose to show, or "".</summary>
+        public readonly string Country;
         /// <summary>QC <c>pl.sv_entnum</c> stand-in: the player's stable net id, used for the playerid '#N' name
         /// prefix (Scoreboard_AddPlayerId). 0 = none.</summary>
         public readonly int NetId;
 
         public ScoreRow(string name, int score, int team = 0, int deaths = -1, int ping = -1,
             bool isLocal = false, int[]? columns = null, bool eliminated = false, float packetLoss = 0f,
-            int handicapLevel = 0, int netId = 0, bool ignored = false, int clientSlotOrder = 0)
+            int handicapLevel = 0, int netId = 0, bool ignored = false, int clientSlotOrder = 0, string country = "")
         {
             Name = name ?? "";
             Score = score;
@@ -193,6 +195,7 @@ public partial class ScoreboardPanel : HudPanel
             HandicapLevel = handicapLevel;
             Ignored = ignored;
             ClientSlotOrder = clientSlotOrder;
+            Country = country;
             NetId = netId;
         }
 
@@ -238,9 +241,11 @@ public partial class ScoreboardPanel : HudPanel
         public readonly string Name;   // may carry ^N color codes
         public readonly int Ping;      // ms; &lt; 0 = unknown (bot / not networked)
         public readonly bool Ignored;
+        public readonly string Country;
 
-        public SpectatorRow(string name, int ping = -1, bool ignored = false)
+        public SpectatorRow(string name, int ping = -1, bool ignored = false, string country = "")
         {
+            Country = country;
             Name = name ?? "";
             Ping = ping;
             Ignored = ignored;
@@ -732,7 +737,7 @@ public partial class ScoreboardPanel : HudPanel
                 if (wr.IsSpectator)
                 {
                     _spectators.Add(new SpectatorRow(wr.Name, wr.PingMs,
-                        ignored: ignoredNetIds?.Contains(wr.NetId) == true));
+                        ignored: ignoredNetIds?.Contains(wr.NetId) == true, country: wr.Country));
                     continue;
                 }
 
@@ -760,7 +765,7 @@ public partial class ScoreboardPanel : HudPanel
                     // QC entcs handicap_level (scoreboard.qc:1003): the player_handicap icon level (0 = none).
                     handicapLevel: wr.HandicapLevel,
                     netId: wr.NetId, ignored: ignoredNetIds?.Contains(wr.NetId) == true,
-                    clientSlotOrder: rowIndex));
+                    clientSlotOrder: rowIndex, country: wr.Country));
             }
 
             _teamScores.Clear();
@@ -1999,7 +2004,13 @@ public partial class ScoreboardPanel : HudPanel
             FieldText ft = GetField(r, c);
             if (c.Kind == ColumnKind.Name)
             {
-                float nameX = layout.ColX[i];
+                float nameX = layout.ColX[i], nameEnd = nameX + layout.ColW[i] - layout.CountryRight;
+                if (layout.CountryLeft + layout.CountryRight > 0f)
+                {
+                    DrawCountry(r.Country, layout.CountryRight > 0f ? nameEnd + _fs * 0.35f : nameX, y + rowH * 0.5f, _fs * 0.8f, rowAlpha,
+                        (x, cy, t) => DrawText(new Vector2(x, cy - _fs * 0.5f), t, new Color(0.75f, 0.75f, 0.75f, rowAlpha), _fs));
+                    nameX += layout.CountryLeft;
+                }
                 // QC scoreboard.qc:1003-1009 — the player_handicap extra icon (a 32x32 square drawn next to the
                 // name) when handicap_level != 0, tinted '1 0 0' + '0 1 1' * ((16 - lvl) / 15): white at level 1,
                 // red at level 16. Draw the REAL gfx/scoreboard/player_handicap art from the mounted game data
@@ -2020,11 +2031,9 @@ public partial class ScoreboardPanel : HudPanel
                     nameX += sq + _fs * 0.25f;
                 }
                 if (r.Ignored)
-                {
                     nameX += DrawIgnoredIcon(nameX, textY, rowAlpha);
-                    DrawColoredWithin(new Vector2(nameX, textY), ft.Text, rowFg,
-                        layout.ColW[i] - (nameX - layout.ColX[i]));
-                }
+                if (r.Ignored || layout.CountryLeft + layout.CountryRight > 0f)
+                    DrawColoredWithin(new Vector2(nameX, textY), ft.Text, rowFg, nameEnd - nameX);
                 else
                     DrawColored(new Vector2(nameX, textY), ft.Text, rowFg, _fs);
             }
@@ -2034,6 +2043,41 @@ public partial class ScoreboardPanel : HudPanel
         }
 
         y += rowH;
+    }
+
+    private enum CountryLook { Off, Before, After, BeforeWithLetters, Letters }
+
+    private CountryLook CountryMode => (CountryLook)Mathf.Clamp((int)CvarF("country", 1f), 0, 4);
+
+    /// <summary>The room a country takes beside a name, with the gap to the name. 0 when there is none to show.</summary>
+    private float CountryWidth(string country, float flag, float gap, System.Func<string, float> measure)
+    {
+        CountryLook look = CountryMode;
+        if (look == CountryLook.Off || country.Length == 0) return 0f;
+        float w = look == CountryLook.Letters ? 0f : CountryFlag.Width(flag);
+        if (look == CountryLook.BeforeWithLetters) w += gap;
+        if (look >= CountryLook.BeforeWithLetters) w += measure(Countries.Letters(country));
+        return w + gap;
+    }
+
+    /// <summary>The same for the whole table: names start in one line whether or not their player has a country.</summary>
+    private float CountryRoom(float flag, float gap, System.Func<string, float> measure)
+    {
+        float w = 0f;
+        foreach (ScoreRow r in _rows) w = Mathf.Max(w, CountryWidth(r.Country, flag, gap, measure));
+        return w;
+    }
+
+    private void DrawCountry(string country, float x, float cy, float flag, float alpha, System.Action<float, float, string> letters)
+    {
+        CountryLook look = CountryMode;
+        if (look == CountryLook.Off || country.Length == 0) return;
+        if (look != CountryLook.Letters)
+        {
+            CountryFlag.Draw(this, country, x, cy, flag, alpha);
+            x += CountryFlag.Width(flag) + Mathf.Round(flag * 0.4f);
+        }
+        if (look >= CountryLook.BeforeWithLetters) letters(x, cy, Countries.Letters(country));
     }
 
     private float IgnoredIconWidth => _fs * 1.25f;
@@ -2074,6 +2118,8 @@ public partial class ScoreboardPanel : HudPanel
             float nameW = MeasureText(HudText.Strip(sp.Name), _fs);
 
             float iconW = sp.Ignored ? IgnoredIconWidth : 0f;
+            float countryW = CountryWidth(sp.Country, _fs * 0.8f, _fs * 0.35f, t => MeasureText(t, _fs));
+            iconW += countryW;
             if (cx + pingW + iconW + nameW + gap > x + w && cx > x + _fs * 0.5f)
             {
                 cx = x + _fs * 0.5f; y += _rowH;
@@ -2084,6 +2130,12 @@ public partial class ScoreboardPanel : HudPanel
                 DrawText(new Vector2(cx, y), pingTxt,
                     new Color(PingColor(sp.Ping).R, PingColor(sp.Ping).G, PingColor(sp.Ping).B, rowAlpha), _fs);
                 cx += pingW;
+            }
+            if (countryW > 0f)
+            {
+                DrawCountry(sp.Country, cx, y + _fs * 0.5f, _fs * 0.8f, rowAlpha,
+                    (x, cy, t) => DrawText(new Vector2(x, cy - _fs * 0.5f), t, new Color(0.75f, 0.75f, 0.75f, rowAlpha), _fs));
+                cx += countryW;
             }
             if (sp.Ignored)
                 cx += DrawIgnoredIcon(cx, y, rowAlpha);
@@ -2765,6 +2817,8 @@ public partial class ScoreboardPanel : HudPanel
     private sealed class Layout
     {
         public float X, W, RankX, NumW;
+        /// <summary>Room kept free for countries at the left or the right end of the name column.</summary>
+        public float CountryLeft, CountryRight;
         /// <summary>Y of the table's first (header) row — so a header column band can run the full table height.</summary>
         public float TableTop;
         public float[] ColX = System.Array.Empty<float>();      // left edge of each column (used by Name)
@@ -2789,6 +2843,8 @@ public partial class ScoreboardPanel : HudPanel
         for (int i = 0; i < n; i++) l.ColTitleCondense[i] = 1f;
 
         int fs = Mathf.Max(6, Cfg.FontSize);
+        float country = CountryRoom(fs * 0.8f, fs * 0.35f, t => MeasureText(t, fs));
+        (l.CountryLeft, l.CountryRight) = CountryMode == CountryLook.After ? (0f, country) : (country, 0f);
         float rankW = 2.5f * fs;                 // the rank gutter, in font widths like every other metric
         l.NumW = 0f;
 

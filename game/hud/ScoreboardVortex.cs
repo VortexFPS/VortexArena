@@ -29,6 +29,7 @@ public partial class ScoreboardPanel
         c.Register(Prefix + "maxwidth", "0.6", CvarFlags.Save, "widest the Vortex scoreboard gets, as a share of the screen (0.4 to 0.95); columns that do not fit move to a line under your own row");
         c.Register(Prefix + "align", "0", CvarFlags.Save, "where the Vortex scoreboard stands: 0 = in the middle for teams and at the left otherwise, so the crosshair stays free, 1 = left, 2 = middle, 3 = right");
         c.Register(Prefix + "opacity", "0.88", CvarFlags.Save, "how solid the Vortex scoreboard's background is, from 0.3 to 1");
+        c.Register(Prefix + "country", "1", CvarFlags.Save, "the country of players who chose to show one (cl_country): 0 = do not show it, 1 = flag before the name, 2 = flag after the name, 3 = flag and letters before the name, 4 = letters only");
         c.Register(Prefix + "details", "1", CvarFlags.Save, "show accuracy and picked-up items on the Vortex scoreboard when there is room for them (S switches this while the scoreboard has the keyboard)");
     }
 
@@ -118,6 +119,7 @@ public partial class ScoreboardPanel
     private readonly List<(string Title, string Text, float X, int Line)> _strip = new();
     private RowView? _stripRow;
     private float _nameRoom, _standingExtra;
+    private float _countryLeft, _countryRight;      // room kept free for countries, at either end of the names
     private readonly List<Block> _blocks = new();
     private readonly List<(Rect2 Area, Hit Kind, int Id)> _hits = new();
     private Vector2 _pointer = new(-1f, -1f);    // screen position; the hit list changes under it as scores move
@@ -319,11 +321,13 @@ public partial class ScoreboardPanel
         float most = (usable - (_across - 1) * Px(Gap)) / _across;
         float gutter = Px(34), all = 0f;
         foreach (float w in width) all += Mathf.Max(0f, w);
-        float nameRoom = Mathf.Clamp(nameWide + Px(20), Px(190), Px(300));
+        float country = CountryRoom(Px(17), Px(8), t => Wide(t, Face.Semi, 18));
+        (_countryLeft, _countryRight) = CountryMode == CountryLook.After ? (0f, country) : (country, 0f);
+        float nameRoom = Mathf.Clamp(nameWide + Px(20), Px(190), Px(300)) + country;
         _tableW = Mathf.Round(Mathf.Clamp(gutter + nameRoom + all, Mathf.Min(most, Px(TeamPlay ? 470 : 620)), most));
 
         Span<bool> keep = stackalloc bool[n];
-        float used = ScoreboardFit.KeepColumns(width, priority, _tableW - gutter - Mathf.Min(nameRoom, Px(190)), keep);
+        float used = ScoreboardFit.KeepColumns(width, priority, _tableW - gutter - Mathf.Min(nameRoom, Px(190) + country), keep);
         _nameRoom = _tableW - gutter - used - Px(8);
         float right = _tableW - Px(10);
         for (int pass = 0; pass < 2; pass++)      // the main score closes the row whatever the column list says
@@ -640,15 +644,16 @@ public partial class ScoreboardPanel
         if (_spectators.Count == 0) return;
         string label = string.Format(Localization.Tr("Watching ({0})"), _spectators.Count);
         float x = Wide(label, Face.Medium, 19) + Px(16), end = room - Px(60);
-        var names = new List<(Part[] Name, string Ping, Color Tone, bool Ignored, float X, float NameX)>();
+        var names = new List<(Part[] Name, string Ping, Color Tone, bool Ignored, string Country, float X, float NameX)>();
         int missing = 0;
         foreach (SpectatorRow s in _spectators)
         {
             Part[] name = Parts(s.Name, Face.Semi, 20, out float w);
             string ping = SpectatorsShowPing() && s.Ping >= 0 ? s.Ping == 0 ? "N/A" : s.Ping.ToString() : "";
-            float before = s.Ignored ? Px(22) : 0f, after = ping.Length > 0 ? Px(6) + Wide(ping, Face.Medium, 18) : 0f;
+            float flag = CountryWidth(s.Country, Px(14), Px(6), t => Wide(t, Face.Semi, 16));
+            float before = (s.Ignored ? Px(22) : 0f) + flag, after = ping.Length > 0 ? Px(6) + Wide(ping, Face.Medium, 18) : 0f;
             if (missing > 0 || x + before + w + after > end && names.Count > 0) { missing++; continue; }
-            names.Add((name, ping, PingTone(s.Ping).Item1, s.Ignored, x, x + before));
+            names.Add((name, ping, PingTone(s.Ping).Item1, s.Ignored, s.Country, x + flag, x + before));
             x += before + w + after + Px(20);
         }
         _blocks.Add(new Block(Px(38), (left, y) =>
@@ -658,6 +663,8 @@ public partial class ScoreboardPanel
             Put(left, cy, label, Face.Medium, 19, Vx.Muted);
             foreach (var n in names)
             {
+                DrawCountry(n.Country, left + n.X - CountryWidth(n.Country, Px(14), Px(6), t => Wide(t, Face.Semi, 16)), cy, Px(14), 1f,
+                    (at, mid, letters) => Put(at, mid, letters, Face.Semi, 16, Vx.Muted));
                 if (n.Ignored) DrawMark("gfx/scoreboard/player_ignored", left + n.X, cy, 18, Vx.Frost);
                 float at = left + n.NameX;
                 foreach (Part p in n.Name) at = left + n.NameX + p.X + Put(left + n.NameX + p.X, cy, p.Text, Face.Semi, 20, p.OnDark);
@@ -1004,7 +1011,10 @@ public partial class ScoreboardPanel
         Color ink = light ? Vx.Ink : Vx.Frost, soft = light ? Vx.MutedInk : Vx.Muted;
         Put(x, cy, v.Rank, leader ? Face.Bold : Face.Medium, (leader ? 25 : 20) * k, leader && !light ? Vx.Amber : Vx.A(soft, alpha), Px(34), 0);
 
-        float nx = x + Px(34), end = nx + _nameRoom;
+        float nx = x + Px(34), end = nx + _nameRoom - _countryRight;
+        DrawCountry(v.Row.Country, _countryRight > 0f ? end + Px(8) : nx, cy, Px(17) * k, alpha,
+            (at, mid, letters) => Put(at, mid, letters, Face.Semi, 18 * k, Vx.A(soft, alpha)));
+        nx += _countryLeft;
         if (v.Row.Eliminated) nx += DrawMark($"gfx/hud/{HudSkin.SkinName}/notify_death", nx, cy, 20 * k, ink);
         if (v.Row.HandicapLevel != 0)
         {

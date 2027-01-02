@@ -538,6 +538,8 @@ public sealed partial class SettingsPage
             S.Toggle("Weapons and items below", Board + "details", "Your accuracy and pickups, under the scores. S hides them while the scoreboard is open.").If(NewBoard),
             S.Toggle("Mark every other line", "hud_panel_scoreboard_table_highlight", "Makes long lists easier to follow."),
             S.Toggle("Accuracy below the scores", "hud_panel_scoreboard_accuracy", "How often each of your weapons hit."),
+            S.Choice("Countries", Board + "country", "Of players who chose to show one. Yours is under Profile.",
+                ("Off", "0"), ("Flag before the name", "1"), ("Flag after the name", "2"), ("Flag and letters", "3"), ("Letters", "4")),
             S.Choice("Team sizes", "hud_panel_scoreboard_team_size_position", "How many are on each team, beside its score.", ("Off", "0"), ("On the left", "1"), ("On the right", "2")),
 
             S.Group("Names over players"),
@@ -547,6 +549,8 @@ public sealed partial class SettingsPage
             S.Slide("How solid", "hud_shownames_alpha", 0.1f, 1f, 0.1f, "Lower lets you see through them.", Share).If(Names),
             S.Slide("Seen from", "hud_shownames_maxdistance", 2000f, 10000f, 500f, "Players farther away have no name.", Units).If(Names),
             S.Choice("Plain names", "hud_shownames_decolorize", "Drops the colors players put in their names.", ("Never", "0"), ("In team games", "1"), ("Always", "2")).If(Names),
+            S.Choice("Countries", "hud_shownames_country", "Of players who chose to show one.",
+                ("Off", "0"), ("Flag before the name", "1"), ("Flag above the name", "2"), ("Letters", "3")).If(Names),
             S.Toggle("Only near the crosshair", "hud_shownames_crosshairdistance", "Hides every other name.", "25", "0").If(Names),
 
             S.Group("Markers in the world"),
@@ -567,6 +571,10 @@ public sealed partial class SettingsPage
             S.Toggle("Hits on your own team", "cl_damagetext_friendlyfire", "Shows those too.").If(Numbers),
 
             S.Group("Messages"),
+            S.Choice("Countries in the list of kills", "hud_panel_notify_country", "Of players who chose to show one.",
+                ("Off", "0"), ("Flags outside the names", "1"), ("Flags beside the weapon", "2"), ("Letters", "3")),
+            S.Choice("Country of who killed you", "hud_panel_killedby_country", "With their name, while the camera follows them.",
+                ("Off", "0"), ("Flag before the name", "1"), ("Large flag", "2"), ("In words", "3")),
             S.Toggle("Kill streaks", "notification_show_sprees", "Says when somebody has several kills in a row."),
             S.Toggle("Streaks in the middle", "notification_show_sprees_center", "Your own, in large letters.").If(Sprees),
             S.Toggle("Streaks in the list of kills", "notification_show_sprees_info", "Everyone's, beside the kill.", "3", "0").If(Sprees),

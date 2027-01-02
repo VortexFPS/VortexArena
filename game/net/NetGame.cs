@@ -4117,6 +4117,7 @@ public sealed partial class NetGame : Node3D
         {
             _fullHud = new VortexArena.Game.Hud.Hud { Name = "FullHud", Layer = 4 };
             AddChild(_fullHud);
+            _fullHud.Notify.CountryOf = CountryOfName;
         }
         // Pre-pack stock HUD borders, progress bars, weapon icons, common icons, and common ASCII HUD glyphs
         // AFTER _fullHud._Ready() has synced the active hud_skin so the active skin's borders/icons are packed
@@ -4359,6 +4360,7 @@ public sealed partial class NetGame : Node3D
         _shownamesLayer = new VortexArena.Game.Client.ShowNamesLayer { Name = "ShowNames", Camera = _camera, Net = _client };
         _shownamesLayer.SetAnchorsPreset(Control.LayoutPreset.FullRect);
         _shownamesLayer.NameResolver = ResolveScoreboardName;
+        _shownamesLayer.CountryOf = CountryOf;
         waypointLayer.AddChild(_shownamesLayer);
 
         // Networked scoreboard (QC HUD panel #25 + the +showscores toggle). The real play path is NetGame, whose
@@ -10183,6 +10185,32 @@ public sealed partial class NetGame : Node3D
             if (row.NetId == netId)
                 return row.Name ?? "";
         return "";
+    }
+
+    /// <summary>The country the player with this net id chose to show, or "".</summary>
+    private string CountryOf(int netId)
+    {
+        if (_client?.LatestScoreboard is { } board)
+            foreach (ScoreRowWire row in board.Rows)
+                if (row.NetId == netId)
+                    return row.Country;
+        return "";
+    }
+
+    /// <summary>The same by name, which is all a kill message has. "" when two players share the name but not the country.</summary>
+    private string CountryOfName(string name)
+    {
+        if (_client?.LatestScoreboard is not { } board)
+            return "";
+        string plain = HudText.Strip(name), country = "";
+        bool found = false;
+        foreach (ScoreRowWire row in board.Rows)
+        {
+            if (HudText.Strip(row.Name) != plain) continue;
+            if (found && row.Country != country) return "";
+            (found, country) = (true, row.Country);
+        }
+        return country;
     }
 
     /// <summary>[T68] The local client's team for the shownames <c>sameteam</c> gate — the C# stand-in for the

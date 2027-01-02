@@ -51,3 +51,4 @@ checkout and travelled with nothing. Now that we redistribute the content, the l
 has to travel with it. See planning/repo-restructure-2026-07-29.md D1/D2 and section 10.
 
   playerforge.txt       Human shape, wardrobe and armor sources for Player Forge.
+  LICENSE.flag-icons    The country flags in core.pk3dir/gfx/flags. MIT.

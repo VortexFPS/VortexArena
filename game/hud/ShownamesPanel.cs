@@ -58,6 +58,7 @@ public partial class ShownamesPanel : HudPanel
         c.Register("hud_shownames_statusbar_highlight", "1", S);           // :339 / shownames.qh:11
         c.Register("hud_shownames_aspect", "8", S);                        // :340
         c.Register("hud_shownames_fontsize", "12", S);                     // :341
+        c.Register("hud_shownames_country", "0", S, "the country of players who chose to show one, with their name: 0 = do not show it, 1 = flag before the name, 2 = flag above the name, 3 = letters before the name");
         c.Register("hud_shownames_decolorize", "1", S);                    // :342
         c.Register("hud_shownames_alpha", "0.7", S);                       // :343
         c.Register("hud_shownames_resize", "1", S);                        // :344

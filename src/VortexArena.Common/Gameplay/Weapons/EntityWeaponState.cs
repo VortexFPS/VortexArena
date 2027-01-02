@@ -174,11 +174,41 @@ public sealed class WeaponSlotState
     public Shotgun.MeleeSwing? Swing;
 
     /// <summary>
-    /// QC <c>ATTACK_FINISHED(actor, weaponentity)</c> (the per-slot attack-finished server time). A fire is
+    /// QC <c>ATTACK_FINISHED(actor, weaponentity)</c>: when the weapon in hand may attack again. A fire is
     /// only allowed once <c>time &gt;= AttackFinished</c>; <see cref="WeaponFireDriver"/> advances it by the
     /// weapon's refire on every shot (the refire gate). Starts at 0 (ready immediately).
     /// </summary>
     public float AttackFinished;
+
+    /// <summary>
+    /// The <see cref="AttackFinished"/> of the weapons that are not in hand, by RegistryId; 0 where there is none.
+    /// Base keeps one per weapon (<c>INDEPENDENT_ATTACK_FINISHED</c>, weaponsystem.qh:10): the cooldown of a fired
+    /// weapon does not hold back the next one, and it is still running when the player switches back.
+    /// </summary>
+    public float[] StowedAttackFinished = System.Array.Empty<float>();
+
+    /// <summary>Take <paramref name="weaponId"/> in hand: its refire timer replaces that of the weapon put away.</summary>
+    public void TakeInHand(int weaponId)
+    {
+        if (StowedAttackFinished.Length < Registry<Weapon>.Count)
+            System.Array.Resize(ref StowedAttackFinished, Registry<Weapon>.Count);
+        if ((uint)CurrentWeaponId < (uint)StowedAttackFinished.Length)
+            StowedAttackFinished[CurrentWeaponId] = AttackFinished;
+        CurrentWeaponId = weaponId;
+        AttackFinished = 0f;
+        if ((uint)weaponId < (uint)StowedAttackFinished.Length)
+        {
+            AttackFinished = StowedAttackFinished[weaponId];
+            StowedAttackFinished[weaponId] = 0f;
+        }
+    }
+
+    /// <summary>Make every weapon ready to attack at once.</summary>
+    public void ClearAttackFinished()
+    {
+        AttackFinished = 0f;
+        System.Array.Clear(StowedAttackFinished);
+    }
 
     /// <summary>
     /// QC <c>.wframe</c> for the last committed attack: 1 = <c>WFRAME_FIRE1</c>, 2 = <c>WFRAME_FIRE2</c> (0 until

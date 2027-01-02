@@ -57,6 +57,8 @@ public sealed class OwnerWeaponState
     // Magazines by weapon id, only ever used on a server whose balance has weapons with magazines.
     private readonly short[] _loads = new short[MaxWeapons];
     private const int MaxWeapons = 64;
+    // Refire timers of the weapons not in hand, by weapon id. 0 when that weapon is ready.
+    private readonly float[] _stowed = new float[MaxWeapons];
 
     public OwnerWeaponState() => System.Array.Fill(_loads, NotSeeded);
 
@@ -183,6 +185,10 @@ public sealed class OwnerWeaponState
         r[(int)Real.Cells] = p.AmmoCells;
         r[(int)Real.Fuel] = p.AmmoFuel;
 
+        float[] stowed = st.StowedAttackFinished;
+        for (int i = 0; i < MaxWeapons; i++)
+            _stowed[i] = i < stowed.Length && stowed[i] >= over ? stowed[i] : 0f;
+
         int loads = System.Math.Min(st.WeaponLoad.Length, MaxWeapons);
         for (int i = 0; i < MaxWeapons; i++)
             _loads[i] = i < loads && st.WeaponLoadSeeded is { } seeded && seeded.Contains(i)
@@ -250,6 +256,11 @@ public sealed class OwnerWeaponState
         p.AmmoCells = r[(int)Real.Cells];
         p.AmmoFuel = r[(int)Real.Fuel];
 
+        if (st.StowedAttackFinished.Length < Registry<Weapon>.Count)
+            System.Array.Resize(ref st.StowedAttackFinished, Registry<Weapon>.Count);
+        for (int i = 0; i < st.StowedAttackFinished.Length; i++)
+            st.StowedAttackFinished[i] = i < MaxWeapons ? _stowed[i] : 0f;
+
         st.RunningThinkDue = null;
         int think = w[(int)Whole.Think];
         Weapon? held = st.CurrentWeaponId >= 0 && st.CurrentWeaponId < Registry<Weapon>.Count
@@ -315,6 +326,7 @@ public sealed class OwnerWeaponState
         System.Array.Copy(other._whole, _whole, _whole.Length);
         System.Array.Copy(other._real, _real, _real.Length);
         System.Array.Copy(other._loads, _loads, _loads.Length);
+        System.Array.Copy(other._stowed, _stowed, _stowed.Length);
     }
 
     /// <summary>Whether both describe the same weapons, give or take the rounding of a sum of small times.</summary>
@@ -330,16 +342,22 @@ public sealed class OwnerWeaponState
         for (int i = 0; i < _whole.Length; i++)
             if (_whole[i] != other._whole[i])
                 return ((Whole)i).ToString();
+        // Right at the edge of being forgotten one side may still remember a timer.
+        float edge = (float)Clock - TimerMemory + Tolerance * 2f;
         for (int i = 0; i < _real.Length; i++)
         {
             float a = _real[i], b = other._real[i];
             if (System.MathF.Abs(a - b) <= Tolerance)
                 continue;
-            // Right at the edge of being forgotten one side may still remember a timer.
-            float edge = (float)Clock - TimerMemory + Tolerance * 2f;
             if (i < TimerCount && a <= edge && b <= edge)
                 continue;
             return ((Real)i).ToString();
+        }
+        for (int i = 0; i < _stowed.Length; i++)
+        {
+            float a = _stowed[i], b = other._stowed[i];
+            if (System.MathF.Abs(a - b) > Tolerance && (a > edge || b > edge))
+                return "StowedAttackFinished";
         }
         for (int i = 0; i < _loads.Length; i++)
             if (_loads[i] != other._loads[i])
@@ -349,6 +367,9 @@ public sealed class OwnerWeaponState
 
     private const byte FlagPerCommand = 1, FlagActive = 2, FlagForbidden = 4, FlagLocked = 8, FlagFactors = 16,
         FlagLoads = 32, FlagSpreadKey = 64, FlagPushes = 128;
+
+    /// <summary>In the mask of whole numbers, above the last of them: refire timers of stowed weapons follow.</summary>
+    private const uint StowedFollow = 1u << 31;
 
     /// <summary>Append the block. One byte while the server does not run this player's weapons per command.</summary>
     public void Write(BitWriter w)
@@ -386,6 +407,12 @@ public sealed class OwnerWeaponState
         for (int i = 0; i < WireCount; i++)
             if (_real[i] != UsualReal(i))
                 realMask |= 1u << i;
+        int stowed = 0;
+        foreach (float timer in _stowed)
+            if (timer != 0f)
+                stowed++;
+        if (stowed != 0)
+            wholeMask |= StowedFollow;
         w.WriteULong(wholeMask);
         w.WriteUShort((int)realMask);
         for (int i = 0; i < _whole.Length; i++)
@@ -394,6 +421,16 @@ public sealed class OwnerWeaponState
         for (int i = 0; i < WireCount; i++)
             if ((realMask & (1u << i)) != 0)
                 w.WriteFloat(_real[i]);
+        if (stowed != 0)
+        {
+            w.WriteByte(stowed);
+            for (int i = 0; i < _stowed.Length; i++)
+                if (_stowed[i] != 0f)
+                {
+                    w.WriteByte(i);
+                    w.WriteFloat(_stowed[i]);
+                }
+        }
 
         if (PushCount != 0)
         {
@@ -442,6 +479,16 @@ public sealed class OwnerWeaponState
             _whole[i] = (wholeMask & (1u << i)) != 0 ? (short)r.ReadShort() : UsualWhole(i);
         for (int i = 0; i < WireCount; i++)
             _real[i] = (realMask & (1u << i)) != 0 ? r.ReadFloat() : UsualReal(i);
+
+        System.Array.Clear(_stowed);
+        int stowed = (wholeMask & StowedFollow) != 0 ? r.ReadByte() : 0;
+        for (int i = 0; i < stowed && !r.BadRead; i++)
+        {
+            int id = r.ReadByte();
+            float timer = r.ReadFloat();
+            if (id < MaxWeapons)
+                _stowed[id] = timer;
+        }
 
         int pushes = (flags & FlagPushes) != 0 ? r.ReadByte() : 0;
         for (int i = 0; i < pushes && !r.BadRead; i++)

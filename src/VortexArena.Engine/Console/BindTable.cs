@@ -380,6 +380,50 @@ public static class BindTable
         _attack2.Clear();
     }
 
+    /// <summary>
+    /// Lets go of the trigger when a weapon runs dry and the game picks another one, so that the new weapon does not
+    /// open fire unasked. Only the press that emptied the old weapon is let go: a press made after the switch began is
+    /// meant for the new weapon, and so is a trigger held while the player picks the weapon. The switch can
+    /// take the lowering of the old weapon plus the connection's delay to show, which is ample time for either.
+    /// </summary>
+    public sealed class EmptySwitchRelease
+    {
+        /// <summary>How long after a weapon key a switch still counts as the player's own, in seconds.</summary>
+        public const double ChoiceMemory = .5;
+
+        private double _choseAt = double.NegativeInfinity, _beganAt;
+        private bool _switching, _done;
+        private uint _attackPress, _attack2Press;
+
+        /// <summary>The player asked for a weapon at <paramref name="now"/> (seconds).</summary>
+        public void Chose(double now) => _choseAt = now;
+
+        /// <summary>Call every frame with whether a switch is under way.</summary>
+        public void Watch(bool switching, double now)
+        {
+            if (!switching)
+                _switching = _done = false;
+            else if (!_switching)
+                (_switching, _beganAt, _attackPress, _attack2Press) = (true, now, _attack.Presses, _attack2.Presses);
+        }
+
+        /// <summary>The dry weapon is being replaced. Returns which of the two triggers were let go.</summary>
+        public (bool Attack, bool Attack2) Release(double now)
+        {
+            Watch(true, now);
+            if (_done)
+                return default;
+            _done = true;
+            if (_choseAt >= _beganAt - ChoiceMemory)
+                return default;
+            (bool, bool) released = (_attack.Down && _attack.Presses == _attackPress,
+                _attack2.Down && _attack2.Presses == _attack2Press);
+            if (released.Item1) _attack.Clear();
+            if (released.Item2) _attack2.Clear();
+            return released;
+        }
+    }
+
     /// <summary>Release zoom (DP <c>-zoom</c>, what Base's <c>cl_unpress_zoom_on_*</c> run) until it is pressed again.</summary>
     public static void ReleaseZoom() => _zoom.Clear();
 

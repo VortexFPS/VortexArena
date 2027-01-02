@@ -2966,7 +2966,7 @@ public sealed partial class TrainingEnv
                 st.CurrentWeaponId = blaster.RegistryId;
                 st.SwitchWeaponId = blaster.RegistryId;
                 st.SwitchingWeaponId = blaster.RegistryId;
-                st.AttackFinished = 0f;
+                st.ClearAttackFinished();
                 st.WeaponNextThink = 0f;
                 st.WeaponThink = null;
                 st.Reloading = false;

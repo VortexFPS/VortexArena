@@ -552,32 +552,10 @@ public abstract partial class Weapon
     // =====================================================================================================
 
     /// <summary>
-    /// Port of <c>W_SwitchToOtherWeapon</c> (server/weapons/selection.qc) + <c>w_getbestweapon</c>: switch the
-    /// actor to the best owned weapon OTHER than the one currently held, preferring one that actually has ammo
-    /// (so a dry weapon yields to a usable one), and falling back to the highest-impulse owned weapon if none
-    /// has ammo. No-op if nothing else is owned.
+    /// Port of <c>W_SwitchToOtherWeapon</c> (server/weapons/selection.qc): switch to the first weapon of the player's
+    /// priority list that has ammo and is not this one. Without such a weapon this one stays in hand.
     /// </summary>
-    protected void SwitchToOtherWeapon(Entity actor, WeaponSlot slot)
-    {
-        Weapon? bestWithAmmo = null;
-        Weapon? bestAny = null;
-        bool unlimited = HasUnlimitedAmmo(actor);
-        foreach (Weapon w in actor.OwnedWeaponSet.Weapons())
-        {
-            if (w.RegistryId == RegistryId) continue;
-            if (bestAny is null || w.Impulse > bestAny.Impulse)
-                bestAny = w;
-            // Has-ammo preference (QC w_getbestweapon wants a usable weapon): either mode can fire.
-            bool usable = unlimited
-                || WeaponAmmo.Check(w, actor, secondary: false)
-                || WeaponAmmo.Check(w, actor, secondary: true);
-            if (usable && (bestWithAmmo is null || w.Impulse > bestWithAmmo.Impulse))
-                bestWithAmmo = w;
-        }
-        Weapon? best = bestWithAmmo ?? bestAny;
-        if (best is not null)
-            Inventory.SwitchWeapon(actor, best);
-    }
+    protected void SwitchToOtherWeapon(Entity actor, WeaponSlot slot) => Inventory.SwitchToOtherWeapon(actor, this);
 
     /// <summary>QC <c>IT_UNLIMITED_AMMO</c> = BIT(0) (common/items/item.qh).</summary>
     protected static bool HasUnlimitedAmmo(Entity actor)

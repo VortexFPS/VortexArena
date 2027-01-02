@@ -33,6 +33,7 @@ public class ScoreboardColumnsTests
         GS.RegisterAll();      // ensure the registry exists
         GS.ResetToDefaults();  // start every test from the canonical default state (client-after-RegisterAll)
         GS.ResetTeams();
+        GS.GameStopped = false; // a prior test may have left scoring frozen
         GS.Gametype = "dm";
         GS.Teamplay = false;
     }

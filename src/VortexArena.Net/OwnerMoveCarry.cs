@@ -116,6 +116,7 @@ public static class MoverPredictionCarry
         Vector3 colliderLead,
         WarpzoneManager? warpzones)
     {
+        carrier.Ledge = state.Ledge;
         carrier.Gravity = carry.Gravity;
         carrier.ConveyorMoveDir = carry.ConveyorMoveDir;
 
@@ -133,6 +134,7 @@ public static class MoverPredictionCarry
 
             Movement.Move(carrier, input, warpzones);
 
+            state.Ledge = carrier.Ledge;
             state.WarpFrame = carrier.WarpFrame;
             state.Origin = carrier.Origin;
             state.Velocity = carrier.Velocity;
@@ -183,6 +185,7 @@ public static class MoverPredictionCarry
             state.OnGroundMover = false;
         }
 
+        state.Ledge = carrier.Ledge;
         state.WarpFrame = carrier.WarpFrame;
         state.Velocity = carrier.Velocity;
         state.OnGround = carrier.OnGround;

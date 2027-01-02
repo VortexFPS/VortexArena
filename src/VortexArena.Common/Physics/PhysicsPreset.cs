@@ -74,6 +74,8 @@ public static class PhysicsPreset
         // every existing preset is unchanged. sv_step_upspeed_scale stays GLOBAL (no preset needs to vary it yet).
         ("step_upspeed_max",                     "sv_step_upspeed_max"),
         ("uphill_recovery",                      "sv_uphill_recovery"),
+        ("jump_stepheight",                      "sv_jump_stepheight"),
+        ("ledge_climb_height",                   "sv_ledge_climb_height"),
         ("ramp_boost_max",                       "sv_ramp_boost_max"),
     };
 

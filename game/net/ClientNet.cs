@@ -181,6 +181,7 @@ public sealed partial class ClientNet : IDisposable
     /// state, seeded from the owner block's onground bool) — feeds the HUD mirror's OnGround flag so the
     /// physics/strafehud panels take the same ground branches on a pure client as on the listen host.</summary>
     public bool PredictedOnGround => _reconciler.Predicted.OnGround;
+    public VortexArena.Common.Physics.LedgeMotion PredictedLedge => _reconciler.Predicted.Ledge;
 
     /// <summary>QC view punch (<c>punchangle</c>): the weapon-recoil view kick the server applies on firing and
     /// decays (PM_check_punch). Added to the rendered view angles ONLY (not the aim), so the gun kicks the
@@ -2007,6 +2008,7 @@ public sealed partial class ClientNet : IDisposable
         // Reconstruct brush poses before replaying input. A missing baseline must not
         // erase the last good scene. Never feed inline models to the alias-model renderer.
         Dictionary<int, NetEntityState>? entities = _snapHistory.DecodeSnapshot(ref r);
+        var ledge = entities is null ? default : LedgeMotionWire.Read(ref r);
         if (entities is not null)
         {
             DemoTap?.RecordSnapshot(serverTime, entities);
@@ -2086,6 +2088,7 @@ public sealed partial class ClientNet : IDisposable
                 Origin = origin,
                 Velocity = velocity,
                 OnGround = onGround,
+                Ledge = ledge,
                 OnGroundMover = onGround && localMoveCarry.GroundBrushNetId != 0 && localMoveCarry.GroundVelocity != NVec3.Zero,
                 MoverCarryOffset = NVec3.Zero,
             };
@@ -2197,6 +2200,7 @@ public sealed partial class ClientNet : IDisposable
     public StairProbe? PlayerStairs;
     /// <summary>Seconds another player's body takes to glide over a single step.</summary>
     public float PlayerStairTime;
+    public float PlayerJumpStepHeight;
 
     // Smoothed from snapshot to snapshot, where a step is whole, and blended between them with the origin.
     private float StairOffsetOf(RemoteEntity re, in NetEntityState s, float serverTime, bool snapped)
@@ -2210,12 +2214,14 @@ public sealed partial class ClientNet : IDisposable
         StairSmoother stairs = re.Stairs ??= new StairSmoother { ClockSlack = 1f / 72f };
         stairs.Probe = PlayerStairs;
         stairs.StepHeight = PlayerStairs.StepHeight;
+        stairs.JumpStepHeight = PlayerJumpStepHeight;
         stairs.EaseTime = PlayerStairTime;
         float passed = serverTime - re.LastServerTime;
         return stairs.Advance(new(s.Origin, s.Velocity, passed, (s.Flags & NetEntityFlags.OnGround) != 0)
         {
             // Out of sight for a while, or a replay that was wound back: what happened between is not known.
-            Snap = snapped || passed < 0f || passed >= InterpolationBuffer.MaxInterval || s.VehicleView.VehKind != 0,
+            Snap = snapped || passed < 0f || passed >= InterpolationBuffer.MaxInterval || s.VehicleView.VehKind != 0
+                || (s.Flags & NetEntityFlags.Climbing) != 0,
         });
     }
 

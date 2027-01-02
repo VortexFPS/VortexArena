@@ -141,5 +141,6 @@ public static class Movement
         // Never interpret the discontinuity of a gun crossing as a long map sweep.
         if (frame == player.WarpFrame)
             zones.MovePlayer(player, start, input.Predicted, Services.Api.Services?.Trace);
+        if (frame != player.WarpFrame) player.Ledge = default;
     }
 }

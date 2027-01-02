@@ -107,6 +107,8 @@ public struct MovementParameters
     public float UphillRecovery;
     /// <summary>Soft ceiling on upward ramp carry at takeoff, in units/s. Zero disables it.</summary>
     public float RampBoostMax;
+    public float JumpStepHeight;
+    public float LedgeClimbHeight;
 
     // --- the high-speed modifier + remaining MOVEVARS breadth (T54) ---
     /// <summary>QC <c>STAT(MOVEVARS_HIGHSPEED) = autocvar_g_movement_highspeed</c> (player.qc:47) — the BASE
@@ -253,6 +255,8 @@ public struct MovementParameters
         p.StepUpSpeedScale          = CvarRaw(N(prefix, "step_upspeed_scale"),     p.StepUpSpeedScale);
         p.StepUpSpeedMax            = CvarRaw(N(prefix, "step_upspeed_max"),        p.StepUpSpeedMax);
         p.UphillRecovery            = RecoveryFraction(Api.Cvars.GetFloat(N(prefix, "uphill_recovery")));
+        p.JumpStepHeight = Reach(Api.Cvars.GetFloat(N(prefix, "jump_stepheight")));
+        p.LedgeClimbHeight = Reach(Api.Cvars.GetFloat(N(prefix, "ledge_climb_height")));
         p.RampBoostMax              = RampLimit(Api.Cvars.GetFloat(N(prefix, "ramp_boost_max")));
 
         // T54 breadth. g_movement_highspeed: unset must read 1, and a deliberate 0 must be honored (it would
@@ -539,6 +543,8 @@ public struct MovementParameters
         p.PlayerSoftCollision = B(p.PlayerSoftCollision);
         p.UphillRecovery = RecoveryFraction(Raw(0f));
         p.RampBoostMax = RampLimit(Raw(0f));
+        p.JumpStepHeight = Reach(Raw(0f));
+        p.LedgeClimbHeight = Reach(Raw(0f));
 
         return p;
     }
@@ -547,6 +553,8 @@ public struct MovementParameters
 
     private static float RecoveryFraction(float value)
         => float.IsFinite(value) ? System.Math.Clamp(value, 0f, 1f) : 0f;
+
+    private static float Reach(float value) => float.IsFinite(value) ? System.Math.Clamp(value, 0f, 72f) : 0f;
 
     private static float RampLimit(float value)
         => float.IsFinite(value) && value > 0f ? value : 0f;

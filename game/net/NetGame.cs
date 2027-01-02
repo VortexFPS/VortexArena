@@ -4574,6 +4574,8 @@ public sealed partial class NetGame : Node3D
     private bool _gunAppears;  // replay: the next installed gun is simply there instead of being raised
     private int _rlMirrorWeaponId = -1;
 
+    private readonly BindTable.EmptySwitchRelease _emptySwitch = new();
+
     private void EquipNetworkedWeapon()
     {
         if (_viewModel is null || !GodotObject.IsInstanceValid(_viewModel) || _client is not { Accepted: true })
@@ -4583,6 +4585,9 @@ public sealed partial class NetGame : Node3D
         // The owner now receives the physically held weapon, not the selection target.
         // The already-networked own-entity phase supplies its real drop/raise timing.
         byte? phase = _client.LocalState is { } own && own.Weapon == id ? own.WepPhase : null;
+        bool switching = _client.PredictedWeapons is { } mine ? mine.ActiveWeaponId != mine.HeldWeaponId
+            : _client.LocalState is { SwitchWeapon: >= 0 } me && me.SwitchWeapon != me.Weapon;
+        _emptySwitch.Watch(switching || id != _equippedWeaponId, VisualClock.Seconds);
         // Hide the gun when holstered (id<0), dead (Health<=0), the event/death chase camera is active — QC
         // view.qc viewmodel_draw masks the viewmodel when STAT(HEALTH)<=0 || chase_active (the shared view tracks
         // ChaseActive after UpdateCamera ran this frame), so the third-person death-cam doesn't show a floating gun.
@@ -4721,14 +4726,16 @@ public sealed partial class NetGame : Node3D
                 // cvar localcmds) until a physical re-press — but ONLY when the outgoing weapon is genuinely dry
                 // (the forced-switch signature; ClientHasWeapon(andAmmo) is the server's own W_SwitchToOtherWeapon
                 // dry test, so the Devastator's ammo>=4 floor counts as dry). A held trigger through a MANUAL
-                // switch (old weapon still usable) keeps firing, and a non-dry forced cycle (NIX) is untouched.
+                // switch keeps firing, and a non-dry forced cycle (NIX) is untouched. So does a trigger pressed again
+                // since the switch began (EmptySwitchRelease).
                 if ((BindTable.AttackHeld || BindTable.Attack2Held) && outgoing is not null
                     && MenuState.Cvars.GetString("cl_unpress_attack_on_empty_switch") != "0"
                     && (LocalServerPlayer ?? _hudMirror) is { } fireActor
                     && !VortexArena.Common.Gameplay.Inventory.ClientHasWeapon(fireActor, outgoing, andAmmo: true, complain: false))
                 {
-                    BindTable.ReleaseAttack();
-                    _attackLatch = _attack2Latch = false; // pending sub-tick taps die with the release
+                    (bool attack, bool attack2) = _emptySwitch.Release(VisualClock.Seconds);
+                    _attackLatch &= !attack; // pending sub-tick taps die with the release
+                    _attack2Latch &= !attack2;
                 }
             }
             _switchDropLeft -= (float)GetProcessDeltaTime();
@@ -5143,6 +5150,12 @@ public sealed partial class NetGame : Node3D
             float af = st.AttackFinished;
             // The refire timer follows the player's weapon clock, or the server's time while it has none.
             float weaponNow = p.HasWeaponClock ? WeaponTime.Now(p) : _serverWorld?.Time ?? 0f;
+            // Each weapon has its own timer: one that is still running when its weapon is taken up again is no new shot.
+            if (st.CurrentWeaponId != _viewmodelAttackWeapon)
+            {
+                _viewmodelAttackWeapon = st.CurrentWeaponId;
+                _viewmodelLastAttackFinished = af;
+            }
             if (!reloading && st.CurrentWeaponId == _equippedWeaponId && af > _viewmodelLastAttackFinished
                 && af > weaponNow)
             {
@@ -5168,9 +5181,9 @@ public sealed partial class NetGame : Node3D
     }
 
     /// <summary>Last seen slot-0 ATTACK_FINISHED — the per-shot fire-anim edge for the listen host (see
-    /// <see cref="UpdateViewModelReloadAnim"/>). Reset on equip is unnecessary: a stale higher value only
-    /// suppresses until the first shot pushes past it.</summary>
+    /// <see cref="UpdateViewModelReloadAnim"/>), and the weapon it belongs to.</summary>
     private float _viewmodelLastAttackFinished;
+    private int _viewmodelAttackWeapon = -1;
 
     /// <summary>
     /// (#41, upgraded r14 B/C) Sample the map's baked lightgrid at the camera and drive the viewmodel's
@@ -10954,6 +10967,8 @@ public sealed partial class NetGame : Node3D
             return false;
         _pendingImpulse = imp; // edge-triggered: SampleInput consumes it on the next command, then clears it
         _pendingImpulseFromConsole |= fromConsole;
+        if (IsWeaponSwitchImpulse(imp))
+            _emptySwitch.Chose(VisualClock.Seconds);
         // Instant local feedback: begin lowering the gun the moment a weapon-SELECT key is pressed, so the
         // switch starts visibly the same frame instead of waiting for the server round-trip (EquipNetworkedWeapon
         // then raises the new gun when the change confirms). Only weapon-select impulses (group/next/prev/last/

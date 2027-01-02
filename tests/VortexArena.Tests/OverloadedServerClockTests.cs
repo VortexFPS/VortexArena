@@ -83,11 +83,15 @@ public class OverloadedServerClockTests
         var player = new Entity();
         WeaponSlotState slot = player.WeaponState(new WeaponSlot(0));
         slot.AttackFinished = world + 1f;
+        slot.StowedAttackFinished = [0f, world + 2f]; // weapons that are not in hand
 
         WeaponTime.Advance(player, 0f, world + 30.0);
         Assert.Equal(1f, slot.AttackFinished - WeaponTime.Now(player), 3);
+        Assert.Equal(2f, slot.StowedAttackFinished[1] - WeaponTime.Now(player), 3);
         WeaponTime.Release(player);
         Assert.Equal(1f, slot.AttackFinished - WeaponTime.Now(player), 3);
+        Assert.Equal(2f, slot.StowedAttackFinished[1] - WeaponTime.Now(player), 3);
+        Assert.Equal(0f, slot.StowedAttackFinished[0]);
         Assert.Equal(0f, slot.ShotgunPrimaryTime); // never ran
     }
 

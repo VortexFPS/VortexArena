@@ -131,6 +131,8 @@ namespace VortexArena.Common.Gameplay
             actor.ForEachWeaponSlot(st =>
             {
                 Move(ref st.AttackFinished);
+                foreach (ref float stowed in System.MemoryExtensions.AsSpan(st.StowedAttackFinished))
+                    Move(ref stowed);
                 Move(ref st.WeaponNextThink);
                 Move(ref st.ElectroSecondaryTime);
                 Move(ref st.ShotgunPrimaryTime);

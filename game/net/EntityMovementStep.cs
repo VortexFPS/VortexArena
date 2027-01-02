@@ -132,6 +132,7 @@ public sealed class EntityMovementStep : IMovementStep
             state.OnGroundMover = false;
             state.MoverCarryOffset = NVec3.Zero;
         }
+        state.Ledge = _carrier.Ledge;
         state.Origin = _carrier.Origin;
         state.Velocity = _carrier.Velocity;
         state.OnGround = _carrier.OnGround;

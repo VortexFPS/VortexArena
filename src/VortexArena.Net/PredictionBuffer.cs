@@ -116,6 +116,7 @@ public struct PredictedState
     public Vector3 Origin;
     public Vector3 Velocity;
     public bool OnGround;
+    public Common.Physics.LedgeMotion Ledge;
     /// <summary>True while the predicted player is riding the snapshot's moving <c>Solid.Bsp</c> ground brush.</summary>
     public bool OnGroundMover;
     /// <summary>Cumulative carry displacement applied to the rider during the current replay.</summary>
@@ -390,6 +391,7 @@ public sealed class Reconciler
             && serverState.Origin == _incBaseState.Origin
             && serverState.Velocity == _incBaseState.Velocity
             && serverState.WarpFrame == _incBaseState.WarpFrame
+            && serverState.Ledge == _incBaseState.Ledge
             && serverState.OnGround == _incBaseState.OnGround
             && serverState.OnGroundMover == _incBaseState.OnGroundMover
             && serverState.MoverCarryOffset == _incBaseState.MoverCarryOffset)

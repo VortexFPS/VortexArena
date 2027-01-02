@@ -1093,6 +1093,7 @@ public static class SpawnSystem
         // QC .fixangle channel (reused for teleporters) so the client snaps the view to it on the respawn edge.
         p.FixAngle = true;
         p.FixAngleAngles = sp.Angles;
+        p.Ledge = default;
         p.Velocity = Vector3.Zero;
         p.OldOrigin = Vector3.Zero;        // recomputed below after placement
         p.AVelocity = Vector3.Zero;
@@ -1345,6 +1346,7 @@ public static class SpawnSystem
         p.Items = cfg.StartItemsBits;
         Inventory.SwitchToBest(p);
 
+        p.Ledge = default;
         p.Velocity = Vector3.Zero;
         p.AVelocity = Vector3.Zero;
         p.PunchAngle = Vector3.Zero;

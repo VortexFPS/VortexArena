@@ -260,6 +260,7 @@ public static class Jumppads
             return false; // a velocity pad with no target is an error in QC
         }
 
+        targ.Ledge = default;
         if (!isVelocityPad)
             targ.Flags &= ~EntFlags.OnGround; // QC UNSET_ONGROUND (velocity pads keep ground for add-modes) — BOTH cl+sv
 

@@ -44,6 +44,8 @@ public sealed class StairSmoother
     public float EaseTime = 0.22f;
     /// <summary>The highest step (sv_stepheight). A bigger jump in height is no step, and is not smoothed.</summary>
     public float StepHeight = 31f;
+    /// <summary>Allow a higher upward discontinuity during a jump without changing walking or drop limits.</summary>
+    public float JumpStepHeight;
     /// <summary>How far in seconds the origin may run ahead of or behind the clock.</summary>
     public float ClockSlack = 0.002f;
     /// <summary>Sees the next step, and the floor of a player when <see cref="Motion.GroundNormal"/> is not known.
@@ -155,7 +157,8 @@ public sealed class StairSmoother
 
         if (step != 0f)
         {
-            if (MathF.Abs(step) > StepHeight + 8f)
+            float limit = step > 0f && !(ground && m.OnGround) ? MathF.Max(StepHeight, JumpStepHeight) : StepHeight;
+            if (MathF.Abs(step) > limit + 8f)
             {
                 Reset();
                 Remember(m);

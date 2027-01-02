@@ -4111,6 +4111,7 @@ public sealed partial class ServerNet : IDisposable
             // status timers, hitsound damage diff, the own name tag). Matches Base, where CSQC receives the local
             // player's own entity too.
             st.SnapHistory.EncodeSnapshot(_snapshotWriter, sendSet, _snapshotSeq);
+            LedgeMotionWire.Write(_snapshotWriter, owner.Ledge);
 
             // Snapshots are normally unreliable (latest-wins, loss-tolerant), but the FIRST frame to a client is a
             // full baseline of every networked entity (all of the map's static items at once) and exceeds the
@@ -4389,6 +4390,7 @@ public sealed partial class ServerNet : IDisposable
                 Weapon = HeldWeaponId(p),
                 Model = p.Model,           // QC .model (playermodel) — the client loads the skeletal IQM by name
                 Flags = (p.OnGround ? NetEntityFlags.OnGround : 0)
+                      | (p.Ledge.Climbing ? NetEntityFlags.Climbing : 0)
                       | (p.SpawnParity ? NetEntityFlags.SpawnParity : 0)
                       | (p.IsDead ? NetEntityFlags.Dead : 0)
                       | (p.IsDucked ? NetEntityFlags.Crouched : 0) // QC FL_DUCKED → remote crouch anim/hull

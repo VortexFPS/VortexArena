@@ -242,6 +242,7 @@ public sealed partial class NetGame : Node3D
     private ViewEffects _viewEffects = null!;   // SEAM: T4's reusable screen-effects layer, on the net play path
     private AssetLoader? _assets;
     private AssetLoader? _injectedAssets;        // shared process-lifetime loader from MenuState — persists model/sound/material/texture/shader caches across maps & servers; null (or cl_persist_asset_cache 0) → build a fresh per-match loader
+    private LedgeHand _ledgeHand = null!;
     private ViewModel _viewModel = null!;       // first-person weapon view-model (CSQC viewmodel / wepent)
     private int _equippedWeaponId = int.MinValue; // weapon id currently in the viewmodel; rebuild only on a change
     private string _equippedVmOverride = "";       // per-weapon wr_viewmodel override (Tuba note model); rebuild on change
@@ -4063,6 +4064,8 @@ public sealed partial class NetGame : Node3D
         _viewModel.FireOutside = FireOutside;
         _render.OwnShotStart = StartShotAtGun;
         _camera.AddChild(_viewModel);
+        _ledgeHand = new LedgeHand { Name = "LedgeHand" };
+        _camera.AddChild(_ledgeHand);
         _render.ViewModel = _viewModel;
         _render.Muzzles.Source = TryGetMuzzlePose;
         _render.Projectiles.ShooterOf = ShooterOfProjectile;
@@ -17468,6 +17471,8 @@ public sealed partial class NetGame : Node3D
         _stairProbe.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
         _stairs.Probe = _stairProbe;
         _stairs.StepHeight = _stairProbe.StepHeight;
+        _client!.PlayerJumpStepHeight = CvarOr(cv, "sv_jump_stepheight", 0f);
+        _stairs.JumpStepHeight = MovementParameters.PredictionOverride?.JumpStepHeight ?? _client.PlayerJumpStepHeight;
         _stairs.EaseTime = time;
         _client!.PlayerStairs = time > 0f && CvarOr(cv, "cl_stairsmooth_players", 1f) != 0f ? _stairProbe : null;
         _client.PlayerStairTime = time;
@@ -17489,7 +17494,9 @@ public sealed partial class NetGame : Node3D
             GroundNormal = _carrier?.GroundNormal ?? default,
             OnMover = carried || _client.LocalGroundBrushNetId != 0 || _carrier is { OnGround: true, GroundEntity.Solid: Solid.Bsp },
             MoverRise = carried ? _client.LocalGroundVelocity.Z : 0f,
-            Snap = snap,
+            // The pull-up already moves continuously. A second stair glide would drag
+            // the eye and the local body below the hand planted on the lip.
+            Snap = snap || _client.PredictedLedge.Climbing,
         });
         return offset > 0f ? _stairProbe.UnderCeiling(origin + new NVec3(0f, 0f, eye), offset) : offset;
     }
@@ -18238,6 +18245,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null || _camera is null)
             return;
+        if (_ledgeHand.Visible) _ledgeHand.Visible = false;
         ConfigureStairs(Api.Cvars);
         float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
@@ -18536,6 +18544,10 @@ public sealed partial class NetGame : Node3D
             && _client.SpectatingNetId == 0 && !_client.MatchIntermission && !_view.InVehicle
             && _client.ActiveViewLocation is null);
         bool showLocalBody = !IsLocalObserving && (_view.ChaseActive || _client.ActiveViewLocation is not null);
+        if (_client.PredictedLedge is { Climbing: true } grip && !showLocalBody && !localDead
+            && !IsLocalObserving && _client.SpectatingNetId == 0 && !_client.MatchIntermission
+            && !_view.InVehicle && _viewModel is { Visible: true })
+            _ledgeHand.Pose(grip, _camera, _viewModel.GunAlign == 4);
         if (_entityView is not null)
         {
             // r_drawexteriormodel keeps the body in first person too, for its shadow (or, at 2, all of it).

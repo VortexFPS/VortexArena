@@ -92,6 +92,8 @@ public static class Cvars
         new("sv_step_upspeed_scale", "1", "step-up upward-velocity multiplier (1 = vanilla launch, 0 = step up without launching)"),
         new("sv_step_upspeed_max", "-1", "step-up upward-velocity hard cap in u/s (-1 = disabled/uncapped)"),
         new("sv_uphill_recovery", "0", "fraction of lost uphill speed recovered along a walkable ramp on landing (0 = stock, 1 = carry horizontal approach speed along the ramp)"),
+        new("sv_jump_stepheight", "0", "maximum step during a recent jump (0 = normal steps only)"),
+        new("sv_ledge_climb_height", "0", "maximum ledge pull-up height above feet after a jump (0 = off, max 72)"),
         new("sv_ramp_boost_max", "0", "soft limit on extra upward speed from a ramp jump or crest in units/s (0 = off, 200 leaves the first 150 unchanged)"),
 
         // Global time scale (Darkplaces host_timescale / Xonotic slowmo): the real->sim time mapping for the WHOLE

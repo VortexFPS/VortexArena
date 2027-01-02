@@ -518,6 +518,7 @@ public static class Teleporters
         MapMover.SetOrigin(player, to);
         player.OldOrigin = to; // don't unstick back through the portal
         player.Angles = toAngles;
+        player.Ledge = default;
         player.Velocity = toVelocity;
         player.Flags &= ~EntFlags.OnGround; // QC UNSET_ONGROUND
 

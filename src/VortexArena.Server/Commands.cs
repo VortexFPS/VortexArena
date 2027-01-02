@@ -907,6 +907,7 @@ public sealed partial class Commands
         Register("set", "set <cvar> <value> — set a console variable", CmdSet);
         Register("seta", "seta <cvar> <value> — set + archive a console variable", CmdSet);
         Register("cvar", "cvar <name> [value] — get or set a console variable", CmdCvar);
+        Register("cvar_reset", "cvar_reset <name> — restore a server variable to its default", CmdCvarReset);
         Register("toggle", "toggle <cvar> [a b ...] — cycle a cvar through values (default 0/1)", CmdToggle);
 
         // ---- match flow (QC GameCommand restart/endmatch/reducematchtime/extendmatchtime) ----
@@ -1211,6 +1212,17 @@ public sealed partial class Commands
             return true;
         }
         ctx.Print($"\"{name}\" is \"{Cvars.String(name)}\"");
+        return true;
+    }
+
+    private bool CmdCvarReset(CommandContext ctx)
+    {
+        if (ctx.ArgCount != 2)
+            ctx.Print("usage: cvar_reset <name>");
+        else if (!_world.Services.CvarsImpl.Has(ctx.Arg(1)))
+            ctx.Print($"Unknown cvar \"{ctx.Arg(1)}\"");
+        else
+            _world.Services.CvarsImpl.ResetToDefault(ctx.Arg(1));
         return true;
     }
 

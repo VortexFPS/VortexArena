@@ -377,10 +377,12 @@ public sealed class ConfigInterpreter
                 if (argv.Count >= 2) ExecuteFile(argv[1]);
                 return;
             case "unset":
+                if (argv.Count >= 2) SafeSet(argv[1], "");
+                return;
             case "cvar_reset":
             case "reset":
-                // No erase on the facade; reset to empty so a later read sees "unset" rather than a stale value.
-                if (argv.Count >= 2) SafeSet(argv[1], "");
+                if (argv.Count >= 2 && _cvars.Has(argv[1]))
+                    SafeSet(argv[1], _cvars.GetDefault(argv[1]));
                 return;
         }
 

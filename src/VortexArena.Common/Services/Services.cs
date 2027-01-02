@@ -164,6 +164,8 @@ public interface ICvarService
 {
     float GetFloat(string name);
     string GetString(string name);
+    /// <summary>Reset target for a registered or configured cvar. Minimal stores may have no baseline.</summary>
+    string GetDefault(string name) => "";
     void Set(string name, string value);
     void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None);
     void Register(string name, string defaultValue, CvarFlags flags, string? description)

@@ -900,6 +900,9 @@ public sealed partial class GameWorld
             LoadedConfig = PreloadedServerConfig is not null
                 ? PreloadedServerConfig.ApplyTo(Api.Cvars, ConfigReader)
                 : ConfigLoader.LoadServerConfig(Api.Cvars, ConfigReader);
+            // Match the menu's reset baseline. A private server must reset to the shipped physics
+            // (e.g. gravity 730), before operator overrides, even if code registered a fallback first.
+            Services.CvarsImpl.LockDefaults();
             loadedTree = true;
         }
 

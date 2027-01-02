@@ -225,31 +225,33 @@ public static class ConfigLoader
 
         private sealed class SnapshotCvarStore : ICvarService
         {
-            private readonly Dictionary<string, string> _all = new(StringComparer.Ordinal);
+            private readonly Dictionary<string, string> _defaults = new(StringComparer.Ordinal);
             public readonly Dictionary<string, string> Assigned = new(StringComparer.Ordinal);
             public readonly HashSet<string> Private = new(StringComparer.Ordinal);
 
             public float GetFloat(string name)
-                => _all.TryGetValue(name, out string? s) && float.TryParse(s, System.Globalization.NumberStyles.Float,
+                => float.TryParse(GetString(name), System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out float f) ? f : 0f;
 
             public string GetString(string name)
-                => _all.TryGetValue(name, out string? s) ? s : "";
+                => Assigned.TryGetValue(name, out string? s) ? s : GetDefault(name);
+
+            public string GetDefault(string name)
+                => _defaults.TryGetValue(name, out string? s) ? s : "";
 
             public void Set(string name, string value)
             {
-                _all[name] = value;
+                _defaults.TryAdd(name, value);
                 Assigned[name] = value;
             }
 
             public void Register(string name, string defaultValue, CvarFlags flags = CvarFlags.None)
             {
-                if (!_all.ContainsKey(name))
-                    _all[name] = defaultValue;
+                _defaults[name] = defaultValue;
             }
 
             public void MarkPrivate(string name) => Private.Add(name);
-            public bool Has(string name) => _all.ContainsKey(name);
+            public bool Has(string name) => _defaults.ContainsKey(name);
         }
     }
 }

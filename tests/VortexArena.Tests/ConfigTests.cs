@@ -33,6 +33,40 @@ public class ConfigInterpreterTests
         Assert.Equal(2, interp.CvarsAssigned);
     }
 
+    [Theory]
+    [InlineData("reset")]
+    [InlineData("cvar_reset")]
+    public void Reset_RestoresLockedConfigDefault_AndUnsetStillClears(string verb)
+    {
+        var cvars = new CvarService();
+        cvars.Register("sv_gravity", "800");
+        cvars.Set("sv_gravity", "730");
+        cvars.LockDefaults();
+        var interp = New(cvars);
+        interp.ExecuteLine($"sv_gravity 650; {verb} sv_gravity; {verb} absent");
+        Assert.Equal("730", cvars.GetString("sv_gravity"));
+        Assert.False(cvars.Has("absent"));
+        interp.ExecuteLine("unset sv_gravity");
+        Assert.Equal("", cvars.GetString("sv_gravity"));
+    }
+
+    [Fact]
+    public void PreloadedServerReset_MatchesDirectConfigLoad()
+    {
+        const string name = "sv_player_softcollision_pushspeed";
+        string? Read(string path) => path == ConfigLoader.ServerEntry
+            ? $"{name} 0; cvar_reset {name}; set extra first; set extra second; reset extra" : null;
+        var direct = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(direct);
+        ConfigLoader.LoadServerConfig(direct, Read);
+        var replay = new CvarService();
+        ConfigLoader.ServerConfigSnapshot.Build(Read, VortexArena.Server.Cvars.RegisterDefaultsInto).ApplyTo(replay, Read);
+        Assert.Equal("250", direct.GetString(name));
+        Assert.Equal("first", direct.GetString("extra"));
+        Assert.Equal(direct.GetString(name), replay.GetString(name));
+        Assert.Equal(direct.GetString("extra"), replay.GetString("extra"));
+    }
+
     [Fact]
     public void LineComments_BlockComments_And_TrailingComments_Are_Stripped()
     {

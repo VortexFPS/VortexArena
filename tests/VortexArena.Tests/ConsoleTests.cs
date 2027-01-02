@@ -201,6 +201,25 @@ public class ConsoleTests
     }
 
     [Fact]
+    public void ServerDefaults_AreSearchableByDescription_AndCompleteByName()
+    {
+        const string name = "sv_player_softcollision_pushspeed";
+        var (interp, cvars, output) = Make();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(cvars);
+        Assert.False(cvars.IsArchived(name));
+        interp.ExecuteLine("search horizontal separation");
+        Assert.Contains(output, line => line.Contains(name));
+        var completion = new CommandCompletion(interp, cvars, Array.Empty<string>(), _ => "");
+        string prefix = "sv_player_softcollision_push";
+        Assert.Equal(name + " ", completion.Complete(prefix, prefix.Length).Line);
+
+        // The menu registers defaults before the cfg description hook runs.
+        cvars.SetDescription(name, "shipped help");
+        VortexArena.Server.Cvars.RegisterDefaultsInto(cvars);
+        Assert.Equal("shipped help", cvars.GetDescription(name));
+    }
+
+    [Fact]
     public void Search_EchoesItsOwnNameInUsage()
     {
         var (interp, _, output) = Make();

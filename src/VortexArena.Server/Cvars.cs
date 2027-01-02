@@ -21,7 +21,7 @@ public readonly struct CvarDef
     /// <summary>Engine cvar flags (QC the <c>set</c> vs <c>seta</c> archive/notify distinction).</summary>
     public readonly CvarFlags Flags;
 
-    /// <summary>One-line description (QC the trailing config comment); diagnostics only.</summary>
+    /// <summary>Console help when the shipped config and engine help table have no description.</summary>
     public readonly string Description;
 
     public CvarDef(string name, string defaultValue, CvarFlags flags = CvarFlags.None, string description = "")
@@ -477,7 +477,7 @@ public static class Cvars
         // ---- soft player collision (Vortex port extension) ----
         // Players slip through each other's movement hulls while the server gently slides overlapping hulls apart.
         new("sv_player_softcollision", "1", "soft player-vs-player collision (1 = pass-through with gentle push-apart, 0 = hard blocking)"),
-        new("sv_player_softcollision_pushspeed", "250", "total horizontal separation speed in qu/s when overlapping players are pushed apart (0 = pure pass-through)"),
+        new("sv_player_softcollision_pushspeed", "250", "horizontal separation speed shared by overlapping players in units per second (0 = pass through without a push, does not change velocity)"),
 
         // ---- server identity / admin (xonotic-server.cfg) ----
         new("sv_dedicated", "0", CvarFlags.ReadOnly),
@@ -857,8 +857,15 @@ public static class Cvars
     {
         if (Api.Services is null)
             return;
+        RegisterDefaultsInto(Api.Cvars);
+    }
+
+    /// <summary>Register every entry of <see cref="Defaults"/> plus <c>g_vortexversion</c> into an explicit
+    /// <see cref="ICvarService"/> (thread-safe when <paramref name="cvars"/> is thread-local).</summary>
+    public static void RegisterDefaultsInto(ICvarService cvars)
+    {
         foreach (CvarDef d in Defaults)
-            Api.Cvars.Register(d.Name, d.DefaultValue, d.Flags);
+            cvars.Register(d.Name, d.DefaultValue, d.Flags, d.Description);
 
         // g_vortexversion: this build's version string, the counterpart of upstream's g_xonoticversion.
         //
@@ -870,15 +877,6 @@ public static class Cvars
         // is also simply absent here — it is set only in xonotic-common.cfg, which the port's boot chain
         // does not exec, so `$g_xonoticversion` expanded to nothing and took the default hostname's version
         // with it.)
-        Api.Cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
-    }
-
-    /// <summary>Register every entry of <see cref="Defaults"/> plus <c>g_vortexversion</c> into an explicit
-    /// <see cref="ICvarService"/> (thread-safe when <paramref name="cvars"/> is thread-local).</summary>
-    public static void RegisterDefaultsInto(ICvarService cvars)
-    {
-        foreach (CvarDef d in Defaults)
-            cvars.Register(d.Name, d.DefaultValue, d.Flags);
         cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
     }
 

@@ -1,4 +1,5 @@
 using System.Numerics;
+using VortexArena.Common.Config;
 using VortexArena.Common.Framework;
 using VortexArena.Common.Physics;
 using VortexArena.Common.Services;
@@ -183,6 +184,35 @@ public class PlayerSoftCollisionTests
         Assert.Equal(1f, cvars.GetFloat("sv_player_softcollision"));
         Assert.Equal(250f, cvars.GetFloat("sv_player_softcollision_pushspeed"));
         Assert.Equal(250f, PlayerSeparation.DefaultPushSpeed);
+    }
+
+    [Fact]
+    public void PushSpeed_ConsoleChangesApplyOnNextTick_WithoutChangingVelocity()
+    {
+        const string name = "sv_player_softcollision_pushspeed";
+        var svc = new EngineServices(new CollisionWorld());
+        Api.Services = svc;
+        VortexArena.Server.Cvars.RegisterDefaults();
+        var console = new ConfigInterpreter(svc.CvarsImpl, _ => null);
+        var a = SpawnBody(svc, Vector3.Zero);
+        var b = SpawnBody(svc, new Vector3(4, 0, 0));
+        var players = new[] { a, b };
+        a.Velocity = new Vector3(900, 0, 120);
+
+        console.ExecuteLine($"{name} 0");
+        RunTicks(svc, players, 1);
+        Assert.Equal(4f, b.Origin.X - a.Origin.X);
+
+        console.ExecuteLine($"{name} 72");
+        RunTicks(svc, players, 1);
+        Assert.Equal(5f, b.Origin.X - a.Origin.X, 4);
+
+        console.ExecuteLine($"cvar_reset {name}");
+        Assert.Equal("250", svc.CvarsImpl.GetString(name));
+        RunTicks(svc, players, 1);
+        Assert.Equal(5f + 250f * Dt, b.Origin.X - a.Origin.X, 4);
+        Assert.Equal(new Vector3(900, 0, 120), a.Velocity);
+        Assert.Equal(Vector3.Zero, b.Velocity);
     }
 
     [Fact]

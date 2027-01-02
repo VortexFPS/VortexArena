@@ -286,7 +286,7 @@ public sealed partial class NetGame : Node3D
 
     /// <summary>Sub-stages of the post-_Ready handshake/spawn phase, used by <see cref="_Process"/> to drive
     /// the loading bar to BeginStage on each transition (not every frame).</summary>
-    private enum HandshakeStage { None, Connecting, WaitingForServer, Joining, Spawned }
+    private enum HandshakeStage { None, Connecting, DownloadingMap, WaitingForServer, Joining, Spawned }
     private MapBgmModels? _bgmModels;
     private MusicPlayer? _musicPlayer;          // client-side map music (cdtrack / target_music / trigger_music)
 
@@ -301,6 +301,9 @@ public sealed partial class NetGame : Node3D
     // matches stock Xonotic exactly. The port's adaptive stair offset + error-comp glide is the alternative
     // (faithful 0). Reset on respawn/teleport via the same path that clears the reconciler smoothing.
     private readonly VortexArena.Net.FaithfulViewSmoothing _faithfulSmoothing = new();
+    // One for the own view and body, one for all other players: they live on different clocks.
+    private readonly VortexArena.Net.StairSmoother _stairs = new();
+    private readonly VortexArena.Net.StairProbe _stairProbe = new(Client.PlayerGround.SweepHull);
 
     // The zoom scope reticle overlay (QC crosshair.qc DrawReticle), fed each frame in _Process from the networked
     // active weapon (ClientNet.ActiveWeaponId) + the zoom/button state — the net-path twin of PlayerController's.
@@ -1975,10 +1978,10 @@ public sealed partial class NetGame : Node3D
         // cl_bench_spectate (demo/benchmark captures) rides this cleanly: the host must stay an OBSERVER camera,
         // so BenchSpectateActive gates the [#44] host-join off and BenchSpectateThink glues the observer to a bot.
         //
-        // [#47] Port-default divergence: no idle auto-spectate by default. This now lives in the shipped cfg tree
-        // (xonotic-server.cfg sets sv_maxidle_playertospectator 0, was 60) instead of a post-load code Set — so an
-        // operator's config.cfg/console value actually wins and survives map changes, rather than being clobbered
-        // on every StartListenServer. The Base-faithful machinery in PlayerFrameIdleAll is intact either way.
+        // [#47] sv_maxidle_playertospectator lives in Cvars.cs / vortex-server.cfg (Vortex default 120, Base 60)
+        // instead of a post-load code Set — so an operator's config.cfg/console value actually wins and survives
+        // map changes, rather than being clobbered on every StartListenServer. The PlayerFrameIdleAll machinery
+        // runs from that live cvar either way.
 
         // A single-player campaign is "host AND play" too: g_campaign arms its own spectator-hold, so opt the
         // local host out (CampaignHostAutojoin) AND let the [#44] host-join block above spawn it — at the shipped
@@ -2127,6 +2130,7 @@ public sealed partial class NetGame : Node3D
             }
             _server = server;
             server.ContentVfs = _vfs;
+            server.BeginResolveActiveMapPackage();
             if (bsp is not null)
             {
                 string advertisedGametype = _serverWorld.GameType?.RegistryName ?? "dm";
@@ -2268,6 +2272,16 @@ public sealed partial class NetGame : Node3D
             string report = Menu.MenuState.RescanContent();
             _serverWorld?.VoteMenu.Reload();   // it lists the maps
             return report;
+        };
+        cmd.ExecConfigReader = path =>
+        {
+            if (!VortexArena.Legacy.Csqc.LegacyQcHost.IsSafePath(path))
+                return null;
+            string local = System.IO.Path.Combine(VortexArena.Game.UserPaths.BaseDir,
+                VortexArena.Game.UserPaths.GameDirFolderName, path);
+            if (System.IO.File.Exists(local))
+                return System.IO.File.ReadAllText(local);
+            return _vfs?.ReadBaseText(path);
         };
 
         // Resolve map commands and rotation against the host's mounted content and cvars.
@@ -4469,11 +4483,12 @@ public sealed partial class NetGame : Node3D
                 Crouched = FollowedPlayerCrouched,
             };
         }
+        (NVec3 velocity, bool onGround) = DrawnMotion(_client?.PredictedVelocity ?? default, _carrier?.OnGround ?? false);
         return new ViewModel.ViewState
         {
-            VelocityQuake = _client?.PredictedVelocity ?? default,
+            VelocityQuake = velocity,
             ViewAnglesQuake = _viewAngles,
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = onGround,
             Crouched = _carrier?.IsDucked ?? false,
         };
     }
@@ -6451,6 +6466,7 @@ public sealed partial class NetGame : Node3D
         _demoPlayback = null;
         DisposeCampath(); // [T75] the camera-path sampler's private reader of the same demo
 
+        CancelClientMapDownload();
         if (_client is not null)
         {
             _client.EffectReceived -= OnEffectReceived;
@@ -7002,6 +7018,8 @@ public sealed partial class NetGame : Node3D
         if (_connectFailed)
             return; // Shell may already have torn down this match. Do not dispatch pending UI.
 
+        PumpClientMapDownload();
+
         // Advance the render clock: free-run by this frame's elapsed time with a BOUNDED RATE SLEW toward
         // server time (r16 rubberband fix). The previous design free-ran then corrected 20% of the error
         // as a STEP on each fresh snapshot — every step jolted the interpolation sampling clock, visibly
@@ -7351,8 +7369,10 @@ public sealed partial class NetGame : Node3D
         // DismissLoadingScreen when the player spawns. Final dismiss uses UpdateProgress to snap to 1.
         if (LoadingScreen is not null || _fallbackOverlay is not null)
         {
-            // What the server sends before the match can start: its client mod and the packages that go with it.
-            if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
+            // What the server sends before the match can start: a missing map .pk3 download, or its client mod.
+            if (_mapDownloadProgress is { } mapDownload)
+                LoadingScreen?.SetDownloadProgress(mapDownload);
+            else if (VortexArena.Game.Modding.ModLayer.Instance?.DownloadState(_client.ServerName) is { } download)
                 LoadingScreen?.SetDownloadProgress(download);
             else
                 LoadingScreen?.ClearDownloadProgress();
@@ -7360,7 +7380,8 @@ public sealed partial class NetGame : Node3D
             // [T63] A replay viewer never spawns (it stays a Health-0 observer forever), so treat the first
             // snapshot as "spawned" there — otherwise the loading screen would never dismiss.
             HandshakeStage stage =
-                clientSpawned || welcomeReady || _demoPlayback is not null ? HandshakeStage.Spawned
+                IsMapDownloadActive    ? HandshakeStage.DownloadingMap
+                : clientSpawned || welcomeReady || _demoPlayback is not null ? HandshakeStage.Spawned
                 : !_client.Accepted    ? HandshakeStage.Connecting
                 : !viewReady           ? HandshakeStage.WaitingForServer
                 : HandshakeStage.Joining;
@@ -7372,6 +7393,9 @@ public sealed partial class NetGame : Node3D
                 {
                     case HandshakeStage.Connecting:
                         LoadingScreen?.BeginStage(LoadingStage.Ready, "Connecting to the server", 0.94f, 1.0f);
+                        break;
+                    case HandshakeStage.DownloadingMap:
+                        LoadingScreen?.BeginStage(LoadingStage.Ready, $"Downloading map {_mapDownloadTargetMap}", 0.95f, 5.0f);
                         break;
                     case HandshakeStage.WaitingForServer:
                         LoadingScreen?.BeginStage(LoadingStage.Ready, "Waiting for the match", 0.97f, 0.5f);
@@ -9252,7 +9276,7 @@ public sealed partial class NetGame : Node3D
             else if (state.Kind != NetEntityKind.Generic || state.Health <= 0 || (state.TurFlags & 2) != 0
                 || !AimHulls.TryModelHull(state.Model, out mins, out maxs))
                 continue;
-            if (!_client.SampleRemote(id, time, out NVec3 origin, out _)) origin = state.Origin;
+            if (!_client.SampleRemoteHull(id, time, out NVec3 origin)) origin = state.Origin;
             _aimHulls.Add(new AimHull(origin + mins, origin + maxs));
         }
         return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_aimHulls);
@@ -17420,6 +17444,55 @@ public sealed partial class NetGame : Node3D
     // Ordinary teleporter smoothing pulse.
     private float _lastSmoothedTeleportTime = -1f;
 
+    private bool TeleportedSinceSmoothing()
+    {
+        if (_carrier is null) return false;
+        bool teleported = _carrier.FixAngle;
+        if (_carrier.LastTeleportTime != _lastSmoothedTeleportTime)
+        {
+            _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
+            teleported |= _carrier.LastTeleportTime > 0f;
+        }
+        return teleported;
+    }
+
+    private void ConfigureStairs(VortexArena.Common.Services.ICvarService cv)
+    {
+        float time = CvarOr(cv, "cl_stairsmoothspeed", 200f) > 0f ? CvarOr(cv, "cl_stairsmooth_time", 0.22f) : 0f;
+        _stairProbe.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
+        _stairs.Probe = _stairProbe;
+        _stairs.StepHeight = _stairProbe.StepHeight;
+        _stairs.EaseTime = time;
+        _client!.PlayerStairs = time > 0f && CvarOr(cv, "cl_stairsmooth_players", 1f) != 0f ? _stairProbe : null;
+        _client.PlayerStairTime = time;
+    }
+
+    /// <summary>What to add to the height of the own view and body, so that stairs are a slope to them.</summary>
+    private float OwnStairOffset(VortexArena.Common.Services.ICvarService cv, NVec3 origin, float eye, NVec3 velocity,
+        float dt, bool dead)
+    {
+        using var scope = VortexArena.Common.Diagnostics.Prof.Sample("ng.stairs");
+        bool snap = TeleportedSinceSmoothing() || IsLocalObserving || _fullHud?.Vehicle.InVehicle == true;
+        // A corpse follows the server's steps, and the view stands still at the end of a match. Only finish the glide.
+        if (dead || _client!.MatchIntermission) _stairs.CrossWarp();
+        // Without a command for every frame, the height is that of the last tick.
+        _stairs.ClockSlack = _perFrameInput ? 0.002f : SimulationLoop.TicRate + 0.002f;
+        bool carried = _client!.PredictedOnGroundMover;
+        float offset = _stairs.Advance(new(origin, velocity, dt, _carrier?.OnGround ?? true)
+        {
+            GroundNormal = _carrier?.GroundNormal ?? default,
+            OnMover = carried || _client.LocalGroundBrushNetId != 0 || _carrier is { OnGround: true, GroundEntity.Solid: Solid.Bsp },
+            MoverRise = carried ? _client.LocalGroundVelocity.Z : 0f,
+            Snap = snap,
+        });
+        return offset > 0f ? _stairProbe.UnderCeiling(origin + new NVec3(0f, 0f, eye), offset) : offset;
+    }
+
+    // The motion that goes with the drawn height. Hopping up stairs the view climbs evenly, so neither it nor the
+    // weapon may nod at every jump and landing on the way.
+    private (NVec3 Velocity, bool OnGround) DrawnMotion(NVec3 velocity, bool onGround)
+        => _stairs.Hopping ? (velocity with { Z = _stairs.DrawnRise }, false) : (velocity, onGround);
+
     private WarpFrame _viewFrame;
     private bool _levelPortalRoll;
 
@@ -17435,6 +17508,7 @@ public sealed partial class NetGame : Node3D
             && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
+        _stairs.CrossWarp();
         _view.NotifyTeleported();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
             _viewModel.NotifyTeleported();
@@ -18158,6 +18232,7 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null || _camera is null)
             return;
+        ConfigureStairs(Api.Cvars);
         float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
         if (_killerCam.Active && (_client.Health > 0 || _client.MatchIntermission || IsLocalObserving
@@ -18348,7 +18423,11 @@ public sealed partial class NetGame : Node3D
             forceWindow: faithfulSmoothing ? 0f : CvarOr(cv, "cl_movement_errorcompensation_force_time", 0.12f));
 
         float eyeOfsZ = _carrier?.ViewOfs.Z ?? EyeHeight;
-        if (faithfulSmoothing)
+        bool lookAhead = CvarOr(cv, "cl_stairsmooth_predict", 1f) != 0f;
+        if (!lookAhead) _stairs.Reset();
+        if (lookAhead)
+            predicted.Z += OwnStairOffset(cv, predicted, eyeOfsZ, viewVelocity, dtSim, localDead);
+        else if (faithfulSmoothing)
         {
             // Faithful stair smoothing on the predicted origin (driven by the real frame dt). The smoothed origin Z
             // feeds OriginQuake.Z. The PredictionErrorOffset above is 0 here (errorcomp forced off).
@@ -18358,13 +18437,7 @@ public sealed partial class NetGame : Node3D
             bool groundNetworkEntity = _client.LocalGroundBrushNetId != 0
                 || (onground && _carrier?.GroundEntity is { Solid: Solid.Bsp });
             // ApplyWarpFrame resets the smoother directly for map crossings.
-            bool teleported = _carrier?.FixAngle ?? false;
-            if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
-            {
-                _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
-                if (_carrier.LastTeleportTime > 0f)
-                    teleported = true;
-            }
+            bool teleported = TeleportedSinceSmoothing();
             VortexArena.Net.FaithfulViewSmoothing.Result r =
                 _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported, groundNetworkEntity);
             predicted.Z = r.StairZ;
@@ -18391,10 +18464,11 @@ public sealed partial class NetGame : Node3D
 
         UpdateKillerCam(dt, localDead && !IsLocalObserving, predicted, eyeOfsZ);
 
+        (NVec3 viewMotion, bool viewOnGround) = DrawnMotion(viewVelocity, _carrier?.OnGround ?? false);
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
-            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
+            VelocityQuake = viewMotion, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
             // Dead, the view turns to the killer instead (_viewAngles stays: the server sets it anew at respawn).
@@ -18419,7 +18493,7 @@ public sealed partial class NetGame : Node3D
             EyeHeightZ = eyeOfsZ,
             // QC IS_ONGROUND / (input_buttons & BIT(1)): drive the horizontal view-bob smooth ramp (cl_bob2, off
             // by default) and the fall-bob swing trigger (cl_bobfall 0.05 — ON in stock Xonotic: the landing dip).
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = viewOnGround,
             JumpHeld = BindTable.JumpHeld,
         };
         // QC cl_eventchase_vehicle: while seated in a vehicle the shared view engages the cockpit/chase pull-back
@@ -19675,7 +19749,7 @@ public sealed partial class NetGame : Node3D
     /// One-shot (<see cref="_clientMapLoaded"/>); inert on a listen server (its map is loaded in
     /// <see cref="StartListenServer"/>) and when the map can't be resolved in the VFS (stays on the flat floor).
     /// </summary>
-    private void LoadClientMapFromServer(string mapName, string gametype)
+    private void LoadClientMapFromServer(string mapName, string gametype, bool allowDownload = true)
     {
         if (_clientMapLoaded || _isListenServer || string.IsNullOrWhiteSpace(mapName))
             return;
@@ -19699,6 +19773,11 @@ public sealed partial class NetGame : Node3D
                 _map = mapName;
                 _gametype = gametype;
                 GD.Print($"[NetGame] client: map '{mapName}' not installed locally — waiting for host editor snapshot.");
+                return;
+            }
+            if (allowDownload)
+            {
+                BeginClientMapDownload(mapName, gametype);
                 return;
             }
             GD.PrintErr($"[NetGame] client: server map '{mapName}' not found in the VFS — staying on the flat " +

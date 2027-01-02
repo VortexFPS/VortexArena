@@ -189,6 +189,8 @@ public sealed partial class ServerNet : IDisposable
     private long _lastRosterSig = long.MinValue;
     private int _lastBuiltScoreVersion = int.MinValue;
     private int _lastBuiltPeerStatsSeq = int.MinValue;
+    private long _lastMeasuredPingSig;
+    private float _nextMeasuredPingSampleTime;
     private readonly List<(int team, int score)> _scoreTeams = new();
     // QC Scoreboard_Rankings_Draw records for this map, in best-first order.
     private readonly List<(int timeEncoded, string holder)> _scoreRankings = new();
@@ -378,6 +380,7 @@ public sealed partial class ServerNet : IDisposable
         /// 0 = never sent (so the first snapshot always carries the layout, even if it equals the default hash).</summary>
         public uint LastScoreInfoHash;
         public bool SentScoreInfo;
+        public bool SentMapPackageInfo;
 
         /// <summary>FNV hash of the last GametypeStatusBlock sent to this client (0 = never) — the per-mode
         /// round/objective HUD stats (T53) are personalized (the KH "31 = self" slot, the SURV hunter
@@ -1272,7 +1275,11 @@ public sealed partial class ServerNet : IDisposable
         OnMapChanged();
     }
 
-    private void OnContentRescanned() => _announce?.RequestCatalogRefresh();
+    private void OnContentRescanned()
+    {
+        _announce?.RequestCatalogRefresh();
+        _mapPackageRefreshRequested = true;
+    }
 
     /// <summary>DS-7: re-announce at the next pump instead of waiting out the 180 s cadence, per the protocol's
     /// freshness contract (a listing showing the previous map is worse than a listing a few seconds late).
@@ -1390,9 +1397,9 @@ public sealed partial class ServerNet : IDisposable
                 break;
             Player p = kv.Key;
             PeerState st = kv.Value;
-            int? pingMs = _peerNetStats.TryGetValue(st.PeerId, out var ns) && ns.PingMs >= 0
-                ? ns.PingMs
-                : (st.HasRtt ? System.Math.Max(0, (int)System.MathF.Round(st.MeasuredRtt * 1000f)) : null);
+            int transportPing = _peerNetStats.TryGetValue(st.PeerId, out var ns) ? ns.PingMs : -1;
+            int effectivePing = VortexArena.Net.ScoreboardBlock.EffectivePingMs(transportPing, st.HasRtt, st.MeasuredRtt);
+            int? pingMs = effectivePing >= 0 ? effectivePing : null;
             list.Add(new Conductor.Protocol.ServerPlayer
             {
                 Name = SanitizeAnnouncePlayerName(p.NetName, isBot: false),
@@ -3064,6 +3071,7 @@ public sealed partial class ServerNet : IDisposable
     private void PumpPendingDrops()
     {
         PumpDelayedRejects(); // [T80] wrong-password answers held back (ServerNet.Access.cs)
+        PumpMapPackageInfo();
         if (_pendingDrops.Count == 0) return;
         double now = WallSeconds;
         for (int i = _pendingDrops.Count - 1; i >= 0; i--)
@@ -3192,6 +3200,10 @@ public sealed partial class ServerNet : IDisposable
                 _world.HasInlineModels ? _world.MapBsp?.Entities ?? _world.MapEntityFields : null, _world.Warpzones);
         WriteAcceptReplayTail(_scratchWriter, warpzoneKey, st); // the optional warpzone key, then [T80] the replay flag
         SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        if (_mapPackageResolver?.Current is { } activeMapPkg)
+            SendMapPackageInfo(peerId, st, activeMapPkg);
+        else if ((st.Features & HandshakeWire.ClientFeatures.MapPackageInfo) != 0)
+            _allPeersNotifiedMapPackage = false;
         if (_mapTransitionAnnounced)
             SendPacket(peerId, stackalloc byte[] { (byte)NetControl.MapTransition }, reliable: true);
         SendActiveFireballBlasts(peerId);
@@ -3218,6 +3230,67 @@ public sealed partial class ServerNet : IDisposable
     }
 
     internal VirtualFileSystem? ContentVfs { get; set; }
+
+    private MapPackageResolver? _mapPackageResolver;
+    private MapPackageInfo? _lastSentMapPackage;
+    private bool _allPeersNotifiedMapPackage = true;
+    private volatile bool _mapPackageRefreshRequested;
+
+    /// <summary>
+    /// Begin resolving and off-thread SHA-256 hashing of the active map's <c>.pk3</c> package so joining clients
+    /// that support <see cref="HandshakeWire.ClientFeatures.MapPackageInfo"/> receive its download URL and hash
+    /// without stalling the simulation thread.
+    /// </summary>
+    public void BeginResolveActiveMapPackage()
+    {
+        _mapPackageResolver ??= new MapPackageResolver(msg => GD.Print($"[ServerNet] {msg}"));
+        var cv = _world.Services.Cvars;
+        _mapPackageResolver.BeginResolve(
+            ContentVfs,
+            cv.GetString("mapname"),
+            cv.GetString("sv_master_catalog_url"),
+            cv.GetString("sv_curl_defaulturl"));
+        _allPeersNotifiedMapPackage = false;
+    }
+
+    private void SendMapPackageInfo(int peerId, PeerState st, MapPackageInfo pkg)
+    {
+        if ((st.Features & HandshakeWire.ClientFeatures.MapPackageInfo) == 0)
+            return;
+        _scratchWriter.Reset();
+        MapPackageWire.WritePacket(_scratchWriter, pkg);
+        SendPacket(peerId, _scratchWriter.WrittenSpan, reliable: true);
+        st.SentMapPackageInfo = true;
+    }
+
+    private void PumpMapPackageInfo()
+    {
+        if (_mapPackageRefreshRequested)
+        {
+            _mapPackageRefreshRequested = false;
+            BeginResolveActiveMapPackage();
+        }
+        MapPackageInfo? pkg = _mapPackageResolver?.Current;
+        if (pkg is null)
+            return;
+        if (!ReferenceEquals(pkg, _lastSentMapPackage))
+        {
+            _lastSentMapPackage = pkg;
+            _allPeersNotifiedMapPackage = false;
+            foreach (PeerState peer in _peers.Values)
+                peer.SentMapPackageInfo = false;
+        }
+        if (_allPeersNotifiedMapPackage)
+            return;
+        foreach (KeyValuePair<int, PeerState> kv in _peers)
+        {
+            PeerState st = kv.Value;
+            if (!st.Accepted || st.SentMapPackageInfo)
+                continue;
+            SendMapPackageInfo(kv.Key, st, pkg);
+        }
+        _allPeersNotifiedMapPackage = true;
+    }
 
     private void SendQuickMenuFile(int peerId)
     {
@@ -5043,8 +5116,25 @@ public sealed partial class ServerNet : IDisposable
 
         int scoreVer = VortexArena.Common.Gameplay.Scoring.GameScores.Version;
         int peerStatsSeq = System.Threading.Volatile.Read(ref _peerNetStatsSeq);
+        bool measuredPingChanged = false;
+        if (_world.Time >= _nextMeasuredPingSampleTime || _world.Time < _nextMeasuredPingSampleTime - 1f)
+        {
+            _nextMeasuredPingSampleTime = _world.Time + PeerStatsIntervalSeconds;
+            long measuredSig = 17;
+            foreach (PeerState st in _byPlayer.Values)
+            {
+                int ms = st.HasRtt ? System.Math.Max(0, (int)System.MathF.Round(st.MeasuredRtt * 1000f)) : -1;
+                measuredSig = unchecked(measuredSig * 31 + st.PeerId);
+                measuredSig = unchecked(measuredSig * 31 + ms);
+            }
+            if (measuredSig != _lastMeasuredPingSig)
+            {
+                _lastMeasuredPingSig = measuredSig;
+                measuredPingChanged = true;
+            }
+        }
         bool hasLiveRankingsOrAward = _world.GameType is Race or Cts or Ctf { LeaderboardEnabled: true };
-        if (!hasLiveRankingsOrAward && scoreVer == _lastBuiltScoreVersion && peerStatsSeq == _lastBuiltPeerStatsSeq && _scoreRows.Count == players.Count)
+        if (!hasLiveRankingsOrAward && !measuredPingChanged && scoreVer == _lastBuiltScoreVersion && peerStatsSeq == _lastBuiltPeerStatsSeq && _scoreRows.Count == players.Count)
             return;
         _lastBuiltScoreVersion = scoreVer;
         _lastBuiltPeerStatsSeq = peerStatsSeq;
@@ -5056,18 +5146,19 @@ public sealed partial class ServerNet : IDisposable
             // QC ping_packetloss (server/world.qc:74): a connected human's measured ENet packet loss, quantized
             // to a 0..255 byte (min(ceil(loss*255),255)); bots and unmapped players send 0.
             int plByte = 0;
-            // QC SP_PING (scoreboard.qc:1041): a connected human's measured ENet round-trip time (ms); bots and
-            // unmapped players send -1 (unknown → the client renders the neutral '-' rather than a fake number).
+            // QC SP_PING (scoreboard.qc:1041): a connected human's effective round-trip time (ms), combining
+            // ENet's transport RTT and the server's gameplay-measured RTT (so client net_fakelag shows on remote
+            // scoreboards too). Bots and unmapped players send -1.
             int pingMs = -1;
-            // Read the main-thread sample (SamplePeerStats), NOT the live ENet peer: this encode runs on the sim
-            // worker when threaded and ENetMultiplayerPeer is main-thread-affine. A peer that connected inside the
-            // current 0.25s sample window simply reads as unmapped for one window (ping -1 → the neutral '-'),
-            // which is what it already rendered before its first RTT estimate existed.
-            if (_byPlayer.TryGetValue(p, out PeerState? plSt)
-                && _peerNetStats.TryGetValue(plSt.PeerId, out (int PingMs, float Loss) ns))
+            if (_byPlayer.TryGetValue(p, out PeerState? plSt))
             {
-                plByte = System.Math.Min((int)System.MathF.Ceiling(ns.Loss * 255f), 255);
-                pingMs = ns.PingMs;
+                int transportPing = -1;
+                if (_peerNetStats.TryGetValue(plSt.PeerId, out (int PingMs, float Loss) ns))
+                {
+                    plByte = System.Math.Min((int)System.MathF.Ceiling(ns.Loss * 255f), 255);
+                    transportPing = ns.PingMs;
+                }
+                pingMs = VortexArena.Net.ScoreboardBlock.EffectivePingMs(transportPing, plSt.HasRtt, plSt.MeasuredRtt);
             }
             // carry the entcs name/team slice so the client can label/group the row without an entcs stream
             // (the port has no entcs name source; the scoreboard would otherwise have an opaque net id).
@@ -6367,6 +6458,8 @@ public sealed partial class ServerNet : IDisposable
         Menu.MenuState.ContentRescanned -= OnContentRescanned;
         // DS-7 first: it joins its in-flight announce (bounded wait) while the transport is still alive, so a
         // map change that tears this down mid-announce does not race the socket out from under the worker.
+        _mapPackageResolver?.Dispose();
+        _mapPackageResolver = null;
         _announce?.Dispose();
         _master?.Dispose();
         _master = null; // a _Process still queued this frame must not poll the closed socket

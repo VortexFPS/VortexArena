@@ -161,4 +161,35 @@ public class SoundLoopTests
         Assert.Same(actor, stops[0].Source);
         Assert.False(stops[0].Loop);
     }
+
+    [Fact]
+    public void Play2_And_Play2Raw_TagRecipientForUnicastDelivery()
+    {
+        var services = new EngineServices(new CollisionWorld());
+        Api.Services = services;
+        GameRegistries.Reset();
+        GameRegistries.Bootstrap();
+
+        var events = new List<SoundEvent>();
+        services.SoundImpl.Broadcast += events.Add;
+
+        Entity recipient = Api.Entities.Spawn();
+        recipient.ClassName = "player";
+        recipient.Flags |= EntFlags.Client;
+
+        SoundSystem.Play2(recipient, "UNAVAILABLE");
+        SoundSystem.Play2Raw(recipient, "misc/talk", 0.35f);
+
+        Assert.Equal(2, events.Count);
+        Assert.Null(events[0].Source);
+        Assert.Same(recipient, events[0].Recipient);
+        Assert.Equal(SoundLevels.AttenNone, events[0].Attenuation);
+        Assert.Equal(SoundLevels.VolBase, events[0].Volume, precision: 3);
+
+        Assert.Null(events[1].Source);
+        Assert.Same(recipient, events[1].Recipient);
+        Assert.Equal("misc/talk", events[1].Sample);
+        Assert.Equal(0.35f, events[1].Volume, precision: 3);
+        Assert.Equal(SoundLevels.AttenNone, events[1].Attenuation);
+    }
 }

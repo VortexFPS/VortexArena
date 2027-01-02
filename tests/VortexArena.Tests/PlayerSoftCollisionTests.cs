@@ -173,6 +173,19 @@ public class PlayerSoftCollisionTests
     }
 
     [Fact]
+    public void ServerDefaultsRegisterSoftCollisionCvarsWith250PushSpeed()
+    {
+        var cvars = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(cvars);
+
+        Assert.True(cvars.Has("sv_player_softcollision"));
+        Assert.True(cvars.Has("sv_player_softcollision_pushspeed"));
+        Assert.Equal(1f, cvars.GetFloat("sv_player_softcollision"));
+        Assert.Equal(250f, cvars.GetFloat("sv_player_softcollision_pushspeed"));
+        Assert.Equal(250f, PlayerSeparation.DefaultPushSpeed);
+    }
+
+    [Fact]
     public void Frozen_Player_Stays_Put_And_NonFinite_PushSpeed_Falls_Back_Safely()
     {
         var svc = new EngineServices(new CollisionWorld());

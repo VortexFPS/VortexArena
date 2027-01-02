@@ -26,7 +26,7 @@ public static class PlayerSeparation
 {
     /// <summary>Total pair separation speed, u/s (cvar <c>sv_player_softcollision_pushspeed</c>, unset →
     /// this). Split evenly across the movable bodies of a pair. 0 disables the pass (pure pass-through).</summary>
-    public const float DefaultPushSpeed = 150f;
+    public const float DefaultPushSpeed = 250f;
 
     /// <summary>Run one separation tick over the live roster. <paramref name="players"/> is the server's
     /// client list (players + bots); non-playing entries (spectators, dead, vehicles' transmuted solids)

@@ -418,7 +418,7 @@ features:
       audio: na
       liveness: partial
     intended_divergence: true
-    divergence_rationale: "Faithful mode (cl_movement_smoothing_faithful, default on) uses the exact bounded stairsmoothz glide + viewheightavg blend; the port-default-mode alternative uses an adaptive render-only stair offset (ClientNet.PredictedStairOffset) to fight the 1/72-quantized server-render-clock jitter (see camera-drift-render-smoothing memory). The stepheight processing is the only intentional divergence in the faithful path."
+    divergence_rationale: "Since 2027-01-01 the default is neither path below but StairSmoother (cl_stairsmooth_predict 1), which climbs at the angle of the stairs; both remain behind cl_stairsmooth_predict 0. Faithful mode (cl_movement_smoothing_faithful, default on) uses the exact bounded stairsmoothz glide + viewheightavg blend; the port-default-mode alternative uses an adaptive render-only stair offset (ClientNet.PredictedStairOffset) to fight the 1/72-quantized server-render-clock jitter (see camera-drift-render-smoothing memory). The stepheight processing is the only intentional divergence in the faithful path."
     gaps: []
     verification:
       - { kind: code, ref: "FaithfulViewSmoothing.Apply mirrors cl_player.qc CSQCPlayer_ApplySmoothing (bound() glide + lowpass eye blend, teleport/airborne/networked-ground snaps); wired live NetGame:5085-5098 when faithfulSmoothing; port-mode adaptive offset (NetGame:5111) is the deliberate alternative", result: pass }

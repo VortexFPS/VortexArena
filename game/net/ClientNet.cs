@@ -80,6 +80,7 @@ public sealed partial class ClientNet : IDisposable
         public readonly InterpolationBuffer Interp = new();
         public float LastServerTime;     // serverprevtime for the next Note()
         public NetEntityState State;     // latest decoded properties (model/frame/health/team) for the renderer
+        public StairSmoother? Stairs;    // players only
     }
 
     /// <summary>The client's own network entity id (assigned by the server at handshake). 0 until accepted.</summary>
@@ -617,6 +618,7 @@ public sealed partial class ClientNet : IDisposable
         _warpzoneCameras.Clear();
         MapPortals = new();
         ServerWarpzonePredictionKey = "";
+        ServerMapPackage = null;
         _radarLinks.Clear();
         _radarLinkSequence = null;
         // Reset the echoed snapshot clock so the first post-reconnect input frame doesn't carry a stale large
@@ -747,7 +749,8 @@ public sealed partial class ClientNet : IDisposable
         _writer.WriteUShort(pub.Length);
         _writer.WriteBytes(pub);
         HandshakeWire.WriteIntent(_writer, Intent); // [T80] tail: play or spectate
-        HandshakeWire.WriteClientFeatures(_writer, HandshakeWire.ClientFeatures.RelayTimeline); // [T80] tail: the relay control bar
+        HandshakeWire.WriteClientFeatures(_writer,
+            HandshakeWire.ClientFeatures.RelayTimeline | HandshakeWire.ClientFeatures.MapPackageInfo);
         _transport.SendToServer(_writer.WrittenSpan, reliable: true);
     }
 
@@ -976,6 +979,13 @@ public sealed partial class ClientNet : IDisposable
             case NetControl.DamageNumbers:
                 if (Accepted)
                     HandleDamageNumbers(ref r);
+                break;
+            case NetControl.MapPackageInfo:
+                if (Accepted && MapPackageWire.ReadBody(ref r) is { } mapPkg)
+                {
+                    ServerMapPackage = mapPkg;
+                    MapPackageReceived?.Invoke(mapPkg);
+                }
                 break;
             case NetControl.EditorOp: HandleEditorOp(ref r); break;
             case NetControl.EditorSnapshot: HandleEditorSnapshot(ref r); break;
@@ -1799,6 +1809,13 @@ public sealed partial class ClientNet : IDisposable
     /// conditional map submodels the server did, so its rendered world + prediction collision match authority.</summary>
     public string ServerGametype { get; private set; } = "";
 
+    /// <summary>Optional active-map <c>.pk3</c> download metadata sent by the server via
+    /// <see cref="NetControl.MapPackageInfo"/>, or null if the server did not advertise one.</summary>
+    public MapPackageInfo? ServerMapPackage { get; private set; }
+
+    /// <summary>Raised on the client poll thread whenever the server delivers <see cref="NetControl.MapPackageInfo"/>.</summary>
+    public event Action<MapPackageInfo>? MapPackageReceived;
+
     /// <summary>The reason string from a server <c>HandshakeReject</c>, or null if we were never rejected. The host
     /// reads this to surface a graceful "couldn't join" notice instead of leaving the loading screen hung — a reject
     /// keeps <see cref="Accepted"/> false forever, which is otherwise indistinguishable from "still connecting".</summary>
@@ -2141,6 +2158,8 @@ public sealed partial class ClientNet : IDisposable
             re.State = s;
             bool teleported = (s.Flags & NetEntityFlags.Teleported) != 0;
             var snap = new Snapshot { Time = serverTime, Origin = s.Origin, Angles = s.Angles, Lean = s.Lean };
+            if (s.Kind == NetEntityKind.Player)
+                snap.StairOffset = StairOffsetOf(re, s, serverTime, teleported || respawned);
             re.Interp.Note(snap, teleported, re.LastServerTime, _entityMovement?.MapWarpzones ?? WarpzoneTrace.AmbientManager,
                 respawned);
             re.LastServerTime = serverTime;
@@ -2172,6 +2191,32 @@ public sealed partial class ClientNet : IDisposable
 
         HasEntitySnapshot = true;
         SnapshotRevision++;
+    }
+
+    /// <summary>Sees the stairs other players are on. Null draws them at the height the server says.</summary>
+    public StairProbe? PlayerStairs;
+    /// <summary>Seconds another player's body takes to glide over a single step.</summary>
+    public float PlayerStairTime;
+
+    // Smoothed from snapshot to snapshot, where a step is whole, and blended between them with the origin.
+    private float StairOffsetOf(RemoteEntity re, in NetEntityState s, float serverTime, bool snapped)
+    {
+        if (PlayerStairs is null)
+        {
+            re.Stairs = null;
+            return 0f;
+        }
+        // A server tick holds whole commands of the player, so the origin may be most of a tick off the clock.
+        StairSmoother stairs = re.Stairs ??= new StairSmoother { ClockSlack = 1f / 72f };
+        stairs.Probe = PlayerStairs;
+        stairs.StepHeight = PlayerStairs.StepHeight;
+        stairs.EaseTime = PlayerStairTime;
+        float passed = serverTime - re.LastServerTime;
+        return stairs.Advance(new(s.Origin, s.Velocity, passed, (s.Flags & NetEntityFlags.OnGround) != 0)
+        {
+            // Out of sight for a while, or a replay that was wound back: what happened between is not known.
+            Snap = snapped || passed < 0f || passed >= InterpolationBuffer.MaxInterval || s.VehicleView.VehKind != 0,
+        });
     }
 
     private RemoteEntity GetOrCreateRemote(int netId)
@@ -2230,6 +2275,17 @@ public sealed partial class ClientNet : IDisposable
         into.Sort();
     }
 
+    /// <summary>As <see cref="SampleRemote(int, float, out NVec3, out NVec3)"/>, but where the player's hull is,
+    /// for what collides or is hit: on stairs the drawn body is up to a step above or below it.</summary>
+    public bool SampleRemoteHull(int netId, float now, out NVec3 origin)
+    {
+        origin = default;
+        if (NoLerp || !_remotes.TryGetValue(netId, out RemoteEntity? re) || !re.Interp.HasData)
+            return false;
+        origin = re.Interp.Sample(now).Origin;
+        return true;
+    }
+
     /// <summary>
     /// The interpolated render pose of remote entity <paramref name="netId"/> at client time
     /// <paramref name="now"/> (origin + seam-safe blended angles). Returns false when interpolation is disabled
@@ -2254,7 +2310,7 @@ public sealed partial class ClientNet : IDisposable
         if (_remotes.TryGetValue(netId, out RemoteEntity? re) && re.Interp.HasData)
         {
             Snapshot s = re.Interp.Sample(now);
-            origin = s.Origin;
+            origin = s.Origin + new NVec3(0f, 0f, s.StairOffset);
             angles = s.Angles;
             lean = s.Lean;
             return true;
@@ -2288,7 +2344,7 @@ public sealed partial class ClientNet : IDisposable
             if (!NoLerp && _remotes.TryGetValue(followId, out RemoteEntity? re) && re.Interp.HasData)
             {
                 Snapshot s = re.Interp.Sample(PlayerRenderTime);
-                origin = s.Origin;
+                origin = s.Origin + new NVec3(0f, 0f, s.StairOffset);
                 angles = s.Angles;
                 velocity = s.Velocity;
                 return true;

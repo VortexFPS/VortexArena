@@ -1272,6 +1272,14 @@ public sealed class SoundService : ISoundService
         Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, point, Recipient: recipient));
     }
 
+    public void PlayFor(Entity recipient, SoundChannel channel, string sample, float volume = 1f, float attenuation = 0f)
+    {
+        if (recipient is null) return;
+        sample = VortexArena.Common.Gameplay.GameHooks.ResolveAsset(recipient, sample, true);
+        using (Prof.Sample("snd.play"))
+            Broadcast?.Invoke(new SoundEvent(null, channel, sample, volume, attenuation, Vector3.Zero, Recipient: recipient));
+    }
+
     public void Stop(Entity e, SoundChannel channel)
     {
         // SND_Null on a channel: end whatever sound is playing on (e, channel). Carries the entity origin so the

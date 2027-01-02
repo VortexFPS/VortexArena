@@ -221,8 +221,14 @@ public class VoteServerTests
     {
         GameWorld world = NewWorld();
         var config = new ConfigInterpreter(Api.Cvars, name => name == "low.cfg" ? "set test_low 1" : null);
+        config.ExecuteScript("""alias lowgrav "exec low.cfg" """);
         world.Commands.VoteInterpreter = config;
         world.Commands.ExecuteVoted("exec low.cfg");
+        Assert.Equal("1", Cvars.String("test_low"));
+        Cvars.Set("test_low", "0");
+        world.Commands.ExecuteVoted("lowgrav");
+        Assert.Equal("1", Cvars.String("test_low"));
+        Assert.Contains("Syntax error", world.Commands.ExecuteVoted("exec low.cfg; set test_low 9").Output);
         Assert.Equal("1", Cvars.String("test_low"));
         world.Commands.ExecuteVoted("sv_gravity 400");
         Assert.Equal("400", Cvars.String("sv_gravity"));

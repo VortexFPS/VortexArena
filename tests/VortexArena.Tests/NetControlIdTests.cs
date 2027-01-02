@@ -26,6 +26,7 @@ public class NetControlIdTests
         ["VortexArena.Net.Replay.ReplayFollowWire.ControlReplayFollow"] = ReplayFollowWire.ControlReplayFollow,
         ["VortexArena.Net.Relay.RelayTimelineWire.Control"] = RelayTimelineWire.Control,
         ["VortexArena.Net.ModeHud.Control"] = ModeHud.Control,
+        ["VortexArena.Net.MapPackageWire.Control"] = MapPackageWire.Control,
     };
 
     [Fact]
@@ -62,5 +63,6 @@ public class NetControlIdTests
         Assert.Matches(new Regex(@"\bReplayFollow = VortexArena\.Net\.Replay\.ReplayFollowWire\.ControlReplayFollow,"), src);
         Assert.Matches(new Regex(@"\bRelayTimeline = VortexArena\.Net\.Relay\.RelayTimelineWire\.Control,"), src);
         Assert.Matches(new Regex(@"\bModeHud = VortexArena\.Net\.ModeHud\.Control,"), src);
+        Assert.Matches(new Regex(@"\bMapPackageInfo = VortexArena\.Net\.MapPackageWire\.Control,"), src);
     }
 }

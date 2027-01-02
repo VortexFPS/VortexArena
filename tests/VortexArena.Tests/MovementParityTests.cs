@@ -81,6 +81,13 @@ public class MovementParityTests
             string full = System.IO.Path.Combine(pk3, path);
             return System.IO.File.Exists(full) ? System.IO.File.ReadAllText(full) : null;
         });
+        // Vortex intentionally ships 730 / 248 in vortex-physics.cfg (preserving stock ~42.2 qu jump height
+        // with ~4.5% more hang time). Verify the layer landed, then restore stock 800 / 260 for the
+        // DarkPlaces golden-trace replay so any *unintended* config divergence still fails loudly.
+        Assert.Equal(730f, cvars.GetFloat("sv_gravity"));
+        Assert.Equal(248f, cvars.GetFloat("sv_jumpvelocity"));
+        cvars.Set("sv_gravity", "800");
+        cvars.Set("sv_jumpvelocity", "260");
         Replay(name, cvars);
     }
 

@@ -58,11 +58,21 @@ internal sealed class PlayerGround
         return new(hit.EndPos.Z, new(low.X, low.Y), new(high.X, high.Y));
     }
 
+    // Stops at what stops a player. A trace takes that from the entity it is for.
+    private static readonly Entity Hull = new() { DpHitContentsMask = SuperContents.Solid | SuperContents.Body | SuperContents.PlayerClip };
+
+    /// <summary>For the smoothing of stairs: a player's hull through the map and its brush models.</summary>
+    public static TraceResult SweepHull(NVec3 from, NVec3 mins, NVec3 maxs, NVec3 to)
+        => Api.Services is null ? TraceResult.Miss(to) : Sweep(from, mins, maxs, to, Hull);
+
+    private static TraceResult Sweep(NVec3 from, NVec3 mins, NVec3 maxs, NVec3 to, Entity? ignore)
+        => Api.Trace is BoundedGateTracer bounded
+            ? bounded.TraceNoMonsters(from, mins, maxs, to, ignore)
+            : Api.Trace.Trace(from, mins, maxs, to, MoveFilter.NoMonsters, ignore);
+
     private bool Trace(NVec3 from, NVec3 to, out NVec3 point, out NVec3 normal)
     {
-        TraceResult hit = Api.Trace is BoundedGateTracer bounded
-            ? bounded.TraceNoMonsters(from, NVec3.Zero, NVec3.Zero, to, null)
-            : Api.Trace.Trace(from, NVec3.Zero, NVec3.Zero, to, MoveFilter.NoMonsters, null);
+        TraceResult hit = Sweep(from, NVec3.Zero, NVec3.Zero, to, null);
         point = hit.EndPos;
         normal = hit.PlaneNormal;
         return !hit.StartSolid && hit.Fraction < 1f && !Moving(hit.Ent);

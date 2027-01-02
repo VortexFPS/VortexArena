@@ -28,7 +28,7 @@ public sealed partial class HostPage : VxPage
         new("Overkill", "g_overkill", "Everyone spawns with a full set of fast, strong weapons."),
         new("NIX", "g_nix", "Everyone has the same weapon, and it changes every so often.", Arena: true),
         new("New toys", "g_new_toys", "Lets maps swap in the newer, odder weapons.", Needs: true),
-        new("Low gravity", "sv_gravity", "Everything falls at a quarter of the usual speed.", "200", "800"),
+        new("Low gravity", "sv_gravity", "Everything falls much slower than usual.", "200", "730"),
         new("Dodging", "g_dodging", "Tap a direction twice to dash that way."),
         new("Vampire", "g_vampire", "Damage you deal comes back to you as health.", Needs: true),
         new("Rocket flying", "g_rocket_flying", "Rockets can be set off at once, for big jumps in mid-air.", Needs: true),
@@ -209,11 +209,20 @@ public sealed partial class HostPage : VxPage
 
     // ------------------------------------------------------------------------------------------------- rules
 
-    private static bool IsOn(Rule r) => r.Cvar == "sv_gravity" ? VxSetting.Num(r.Cvar) is < 800f and > 0f : VxSetting.Num(r.Cvar) > 0f;
+    private static float DefaultGravity()
+        => float.TryParse(MenuState.Cvars.GetDefault("sv_gravity"), System.Globalization.NumberStyles.Float,
+               System.Globalization.CultureInfo.InvariantCulture, out float g) && g > 0f ? g : 730f;
+
+    private static string DefaultGravityString()
+        => MenuState.Cvars.GetDefault("sv_gravity") is { Length: > 0 } def ? def : "730";
+
+    private static bool IsOn(Rule r)
+        => r.Cvar == "sv_gravity" ? VxSetting.Num(r.Cvar) is float g && g > 0f && g < DefaultGravity() : VxSetting.Num(r.Cvar) > 0f;
 
     private static void Turn(Rule r, bool on)
     {
-        MenuState.Cvars.Set(r.Cvar, on ? r.On : r.Off);
+        string value = on ? r.On : (r.Cvar == "sv_gravity" ? DefaultGravityString() : r.Off);
+        MenuState.Cvars.Set(r.Cvar, value);
         MenuState.Cvars.MarkArchived(r.Cvar);
     }
 

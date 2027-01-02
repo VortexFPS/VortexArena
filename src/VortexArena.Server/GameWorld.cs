@@ -3155,14 +3155,13 @@ public sealed partial class GameWorld
                 continue;
             }
 
-            // QC: countdown bangs — play2(this, SND(TALK2)) once per whole second while in the countdown window.
-            // QC play2 is a MSG_ONE, non-positional (ATTEN_NONE) 2D cue heard ONLY by the idle client — route it
-            // through SoundSystem.Play2 (the port's play2 idiom), NOT Api.Sound.Play (that is SV_StartSound, which
-            // emits a 3D positional sound from the player's box to EVERYONE).
+            // Countdown audio cue: gentle blip on first warning and the final 5 seconds, unicast to the idle
+            // client only. Replaces Base's per-second TALK2 (1.5s full-scale ring overlapping across the whole
+            // countdown window) with a brief, lower-volume misc/talk cue.
             if (timeLeft <= countdownTime && p.WantsJoin == 0)
             {
-                if (timeLeft != st.IdleKickLastTimeLeft)
-                    SoundSystem.Play2(p, "TALK2");
+                if (timeLeft != st.IdleKickLastTimeLeft && (st.IdleKickLastTimeLeft == 0f || timeLeft <= 5f))
+                    SoundSystem.Play2Raw(p, "misc/talk", SoundLevels.VolBase * 0.5f);
                 st.IdleKickLastTimeLeft = timeLeft;
             }
         }

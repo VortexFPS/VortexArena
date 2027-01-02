@@ -1050,6 +1050,7 @@ public partial class ProjectileRenderer : Node3D
         var player = new AudioStreamPlayer3D
         {
             Name = "FlySound",
+            Bus = "Weapon",
             Stream = stream,
             MaxDistance = 2048f,
             Autoplay = true,

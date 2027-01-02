@@ -396,6 +396,7 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
     [Fact]
     public void SquadReallocatesOnStealDropAndCapture()
     {
+        var previous = Api.Services;
         var floor = Floor();
         var es = Setup(floor);
         var service = Service(floor);
@@ -403,62 +404,70 @@ public sealed class Wave23PathfindingAndDecisionTests(ITestOutputHelper output)
         var red = ctf.SpawnFlag(Teams.Red, new(1024, 0, 24));
         var blue = ctf.SpawnFlag(Teams.Blue, new(-1024, 0, 24));
         ctf.Activate();
-        var team = Enumerable.Range(0, 8).Select(i => PlayerAt(-900 + i * 224)).ToArray();
-        var brains = team.Select(p => new BotBrain(p)
-            { GameType = ctf, PlayerProvider = () => team, Neural = service }).ToArray();
-        var thief = PlayerAt(300, Teams.Blue);
-        Health(es, -1024, 100);
-        var gun = es.EntityTable.Spawn();
-        gun.ClassName = "weapon_vortex";
-        gun.NetName = "vortex";
-        gun.Solid = Solid.Trigger;
-        gun.Flags = EntFlags.Item;
-        gun.Origin = new(-960, 128, 24);
-        team[0].Enemy = thief;
-        var ratings = brains.Select(_ => new GoalRater()).ToArray();
-        void RateTeam()
+        try
         {
-            for (int i = 0; i < team.Length; ++i)
-                BotObjectiveRoles.RoleCtf(brains[i], ratings[i]);
-        }
+            var team = Enumerable.Range(0, 8).Select(i => PlayerAt(-900 + i * 224)).ToArray();
+            var brains = team.Select(p => new BotBrain(p)
+                { GameType = ctf, PlayerProvider = () => team, Neural = service }).ToArray();
+            var thief = PlayerAt(300, Teams.Blue);
+            Health(es, -1024, 100);
+            var gun = es.EntityTable.Spawn();
+            gun.ClassName = "weapon_vortex";
+            gun.NetName = "vortex";
+            gun.Solid = Solid.Trigger;
+            gun.Flags = EntFlags.Item;
+            gun.Origin = new(-960, 128, 24);
+            team[0].Enemy = thief;
+            var ratings = brains.Select(_ => new GoalRater()).ToArray();
+            void RateTeam()
+            {
+                for (int i = 0; i < team.Length; ++i)
+                    BotObjectiveRoles.RoleCtf(brains[i], ratings[i]);
+            }
 
-        Assert.True(SpinWait.SpinUntil(() =>
-            NavDistanceField.Request(service.Field!, blue.HomeOrigin, null) != null, 5000));
-        RateTeam();
-        var attacks = ratings.Where((_, i) => brains[i].CtfRole == CtfBotRole.Attacker)
-            .Select(r => r.Best.Position).Distinct().ToArray();
-        Assert.Contains(blue.HomeOrigin, attacks);
-        Assert.True(attacks.Length > 1);
-        Assert.Single(brains, b => b.CtfRole == CtfBotRole.Defender);
-        ctf.FlagTouch(blue.Entity!, team[0]);
-        ctf.FlagTouch(red.Entity!, thief);
-        RateTeam();
-        Assert.Single(brains, b => b.CtfRole == CtfBotRole.Carrier);
-        Assert.Single(brains, b => b.CtfRole == CtfBotRole.Escort);
-        Assert.Contains(brains, b => b.CtfRole == CtfBotRole.Interceptor);
-        Assert.Equal(red.HomeOrigin, ratings[0].Best.Position);
-        ctf.DropFlag(thief);
-        RateTeam();
-        var returner = Assert.Single(brains, b => b.CtfRole == CtfBotRole.Returner);
-        Assert.Equal(red.DropOrigin, ratings[Array.IndexOf(brains, returner)].Best.Position);
-        ctf.FlagTouch(red.Entity!, returner.Bot);
-        Assert.Equal(FlagStatus.AtBase, red.Status);
-        RateTeam();
-        Assert.Equal(red.HomeOrigin, ratings[0].Best.Position);
-        // Advance the carrier along the actual field to touch range, checking
-        // every tactical decision for a switch to the off-route bait.
-        var path = NavDistanceField.Build(service.Field!, red.HomeOrigin);
-        for (int i = 0; i < 32 && Vector3.Distance(team[0].Origin, red.HomeOrigin) > 48; ++i)
-        {
-            team[0].Origin = path.PointAlongRoute(team[0].Origin, 96);
-            BotObjectiveRoles.RoleCtf(brains[0], ratings[0]);
+            Assert.True(SpinWait.SpinUntil(() =>
+                NavDistanceField.Request(service.Field!, blue.HomeOrigin, null) != null, 5000));
+            RateTeam();
+            var attacks = ratings.Where((_, i) => brains[i].CtfRole == CtfBotRole.Attacker)
+                .Select(r => r.Best.Position).Distinct().ToArray();
+            Assert.Contains(blue.HomeOrigin, attacks);
+            Assert.True(attacks.Length > 1);
+            Assert.Single(brains, b => b.CtfRole == CtfBotRole.Defender);
+            ctf.FlagTouch(blue.Entity!, team[0]);
+            ctf.FlagTouch(red.Entity!, thief);
+            RateTeam();
+            Assert.Single(brains, b => b.CtfRole == CtfBotRole.Carrier);
+            Assert.Single(brains, b => b.CtfRole == CtfBotRole.Escort);
+            Assert.Contains(brains, b => b.CtfRole == CtfBotRole.Interceptor);
             Assert.Equal(red.HomeOrigin, ratings[0].Best.Position);
+            ctf.DropFlag(thief);
+            RateTeam();
+            var returner = Assert.Single(brains, b => b.CtfRole == CtfBotRole.Returner);
+            Assert.Equal(red.DropOrigin, ratings[Array.IndexOf(brains, returner)].Best.Position);
+            ctf.FlagTouch(red.Entity!, returner.Bot);
+            Assert.Equal(FlagStatus.AtBase, red.Status);
+            RateTeam();
+            Assert.Equal(red.HomeOrigin, ratings[0].Best.Position);
+            // Advance the carrier along the actual field to touch range, checking
+            // every tactical decision for a switch to the off-route bait.
+            var path = NavDistanceField.Build(service.Field!, red.HomeOrigin);
+            for (int i = 0; i < 32 && Vector3.Distance(team[0].Origin, red.HomeOrigin) > 48; ++i)
+            {
+                team[0].Origin = path.PointAlongRoute(team[0].Origin, 96);
+                BotObjectiveRoles.RoleCtf(brains[0], ratings[0]);
+                Assert.Equal(red.HomeOrigin, ratings[0].Best.Position);
+            }
+            Assert.True(Vector3.Distance(team[0].Origin, red.HomeOrigin) <= 48);
+            ctf.FlagTouch(red.Entity!, team[0]);
+            Assert.Null(ctf.CarriedBy(team[0]));
+            Assert.Equal(FlagStatus.AtBase, blue.Status);
+            Assert.Equal(1, ctf.GetTeamCaps(Teams.Red));
         }
-        Assert.True(Vector3.Distance(team[0].Origin, red.HomeOrigin) <= 48);
-        ctf.FlagTouch(red.Entity!, team[0]);
-        Assert.Null(ctf.CarriedBy(team[0]));
-        Assert.Equal(FlagStatus.AtBase, blue.Status);
-        Assert.Equal(1, ctf.GetTeamCaps(Teams.Red));
+        finally
+        {
+            ctf.Deactivate();
+            Api.Services = previous;
+        }
     }
 
     [Fact]

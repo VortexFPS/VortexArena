@@ -317,7 +317,8 @@ public class RelayTimelineBarTests
         w.WriteByte(0xFF); // a newer client asking for things this build does not know
         r = new BitReader(w.WrittenSpan);
         HandshakeWire.ReadIntent(ref r);
-        Assert.Equal(HandshakeWire.ClientFeatures.RelayTimeline, HandshakeWire.ReadClientFeatures(ref r));
+        Assert.Equal(HandshakeWire.ClientFeatures.RelayTimeline | HandshakeWire.ClientFeatures.MapPackageInfo,
+            HandshakeWire.ReadClientFeatures(ref r));
     }
 
     [Fact]

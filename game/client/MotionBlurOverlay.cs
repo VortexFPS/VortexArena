@@ -119,7 +119,7 @@ public sealed partial class MotionBlurOverlay : CanvasLayer
 
         System.Numerics.Vector2 o = VortexArena.Engine.Rendering.MotionBlurMath.Offset(
             N(fwdPrev), N(fwdNow), N(now.Basis.X), N(now.Basis.Y), N(move), (float)delta, strength);
-        var offset = new Vector2(o.X, o.Y);
+        var offset = new Vector2(o.X * ViewMirror.Sign, o.Y); // the picture under this is mirrored already
 
         if (offset.Length() < VortexArena.Engine.Rendering.MotionBlurMath.MinOffset)
         {

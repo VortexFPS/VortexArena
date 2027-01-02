@@ -648,6 +648,9 @@ public sealed partial class Commands
             return System.Math.Clamp(value, 1f, 10f);
         };
 
+        // The host of a listen server predicts with a body of its own, which the host's player owns.
+        static Player? MovingPlayer(Entity e) => e as Player ?? e.Owner as Player;
+
         // Per-client multijump opt-in/out/cap (QC multijump.qc:29-34 PHYS_MULTIJUMP_CLIENT(player) =
         // CS_CVAR(player).cvar_cl_multijump, a REPLICATE'd field). Point the mutator's per-client source at this
         // world's replicated-cvar table, same seam as PriorityProvider/CtsAutoswitchProvider above. Without this
@@ -655,7 +658,7 @@ public sealed partial class Commands
         // (disable) is ignored. Unset defaults to -1 (mutators.cfg:473 seta cl_multijump -1). Non-Player entities
         // (never reached for a real player) read -1 = "server decides".
         MultijumpMutator.ClientMultijumpProvider = e =>
-            e is Player p ? (int)GetClientCvarFloat(p, "cl_multijump", -1f) : -1;
+            MovingPlayer(e) is { } p ? (int)GetClientCvarFloat(p, "cl_multijump", -1f) : -1;
 
         // Per-client dodging opt-in (QC dodging/sv_dodging.qc:49/54 PHYS_DODGING_ENABLED(s) =
         // CS_CVAR(s).cvar_cl_dodging, a REPLICATE'd bool). Consulted by PM_dodging only when
@@ -664,7 +667,7 @@ public sealed partial class Commands
         // cl_dodging, so every client shares one value instead of opting in individually. Unset defaults to false
         // (mutators.cfg:12 seta cl_dodging 0). Non-Player entities (never reached for a real player) read false.
         DodgingMutator.ClientDodgingProvider = e =>
-            e is Player p && GetClientCvarFloat(p, "cl_dodging", 0f) != 0f;
+            MovingPlayer(e) is { } p && GetClientCvarFloat(p, "cl_dodging", 0f) != 0f;
 
         // The replicated bool starts false until the client sends its archived preference (default 1).
         SpawnNearTeammateMutator.ClientPreferenceProvider = e =>
@@ -677,7 +680,7 @@ public sealed partial class Commands
         // above. Without it the timeout is read once server-side at Hook() and shared by every client. Unset
         // defaults to 0.2 (mutators.cfg seta cl_dodging_timeout 0.2). Non-Player entities read the same default.
         DodgingMutator.TimeoutProvider = e =>
-            e is Player p ? GetClientCvarFloat(p, "cl_dodging_timeout", 0.2f) : 0.2f;
+            MovingPlayer(e) is { } p ? GetClientCvarFloat(p, "cl_dodging_timeout", 0.2f) : 0.2f;
 
         // Per-client free-fly spectator wall-collision (QC server/client.qc:2589
         // wouldclip = CS_CVAR(this).cvar_cl_clippedspectating). Point ClientManager's free-fly movetype recompute at

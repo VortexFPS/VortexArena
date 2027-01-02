@@ -31,6 +31,7 @@ public static class ClientSettings
         // store at boot, so they're visible/bindable in the menu and console before a match's overlay registers
         // them. Idempotent — keeps any value the user's config already set.
         Client.VignetteOverlay.RegisterDefaults(MenuState.Cvars);
+        MenuState.Cvars.Register("v_flipped", "0", CvarFlags.None, "mirror the world, which puts the gun in the left hand; turning, strafing and sound are mirrored with it");
         Client.PostProcessOverlay.RegisterDefaults(MenuState.Cvars); // hud_postprocessing*, hud_powerup, r_drawviewmodel, cl_viewmodel_scale
         Hud.DamageIndicatorPanel.RegisterDefaults(MenuState.Cvars);  // hud_damage_indicator, hud_damage_indicator_alpha
         VortexArena.Engine.Rendering.DamageEdgeSettings.RegisterDefaults(MenuState.Cvars); // hud_damage_edge_*

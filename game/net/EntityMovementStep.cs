@@ -35,7 +35,16 @@ public sealed class EntityMovementStep : IMovementStep
     /// for a live brush that has already advanced past the snapshot pose; null on pure remote clients).</summary>
     public Func<int, NVec3?>? BrushLiveOriginLookup { get; set; }
 
-    public EntityMovementStep(Entity carrier) => _carrier = carrier;
+    private readonly PredictedBodyHistory _history;
+
+    /// <param name="carrier">The body the prediction moves.</param>
+    /// <param name="clock">A remote client's own clock, so a command that runs again runs at its own time. Null on a
+    /// listen server, whose clock belongs to the running world.</param>
+    public EntityMovementStep(Entity carrier, VortexArena.Common.Services.ISettableClock? clock = null)
+    {
+        _carrier = carrier;
+        _history = new PredictedBodyHistory(carrier, clock);
+    }
 
     public void SetViewLocation(ViewLocationState? region) => _carrier.PredictedViewLocation = region;
 
@@ -56,6 +65,13 @@ public sealed class EntityMovementStep : IMovementStep
     public bool Frozen { get; set; }
 
     public void Step(ref PredictedState state, in InputCommand cmd, in PlayerState vars)
+    {
+        _history.Begin(cmd.Seq);
+        StepBody(ref state, in cmd);
+        _history.End(cmd.Seq);
+    }
+
+    private void StepBody(ref PredictedState state, in InputCommand cmd)
     {
         // Clear the per-tick teleport view-snap signal (QC .fixangle) before this tick's trigger passes. After the
         // full reconcile replay it reflects ONLY the newest replayed input, so it is true exactly on the tick the

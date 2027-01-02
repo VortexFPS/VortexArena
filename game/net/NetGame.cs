@@ -329,6 +329,9 @@ public sealed partial class NetGame : Node3D
     // edict with a hull to slide-and-step. Mirrors PlayerController's spawned entity.
     private Entity? _carrier;
     private EntityMovementStep? _movementStep; // the client predictor adapter (kept so the pre-match freeze mirrors onto it)
+    /// <summary>The clock of a remote client's world. Nothing ticks that world, so each frame sets it to the server's
+    /// time. Null on a listen server, where the simulation runs its own.</summary>
+    private GameClock? _remoteClock;
     private IEngineServices? _world; // the facade the carrier lives in (captured so teardown removes it correctly)
 
     // Accumulated view angles in DEGREES, Quake convention (X = pitch down-positive, Y = yaw, Z = roll) — the
@@ -2900,6 +2903,7 @@ public sealed partial class NetGame : Node3D
     private void BootClientFacade()
     {
         var services = new EngineServices(BuildTestFloor(), _sharedCvars);
+        _remoteClock = services.ClockImpl;
         GameInit.Boot(services);                 // Api.Services = services; + movement/registries
         // Seed weapon balance from whatever cvars are loaded (the menu preloaded the tree into _sharedCvars).
         VortexArena.Common.Gameplay.Weapons.ConfigureAll();
@@ -2914,6 +2918,13 @@ public sealed partial class NetGame : Node3D
         // hooks onto the client process's static chain so prediction stays in lockstep.
         // Apply() is idempotent (MutatorBase.Added guard) — safe to call even if called again later.
         MutatorActivation.Apply();
+        // This player's own settings decided above. For these three the server sends its own (MovementMutatorBlock), so
+        // they stay off until it has: a guess against the server's pulls the player back at every such jump.
+        MovementMutatorBlock.RemoveAll();
+        // Each player chooses these for themselves, and the predicted body is this player's.
+        MultijumpMutator.ClientMultijumpProvider = _ => (int)CvarOr(services.Cvars, "cl_multijump", -1f);
+        DodgingMutator.ClientDodgingProvider = _ => CvarOr(services.Cvars, "cl_dodging", 0f) != 0f;
+        DodgingMutator.TimeoutProvider = _ => CvarOr(services.Cvars, "cl_dodging_timeout", 0.2f);
     }
 
     /// <summary>
@@ -2929,7 +2940,7 @@ public sealed partial class NetGame : Node3D
         _carrier = SpawnCarrier();
 
         _movementStep = _carrier is not null
-            ? new EntityMovementStep(_carrier)
+            ? new EntityMovementStep(_carrier, _remoteClock)
             {
                 MapWarpzones = _serverWorld?.Warpzones,
                 BrushLiveOriginLookup = _isListenServer ? LookupListenServerBrushOrigin : null,
@@ -4439,6 +4450,8 @@ public sealed partial class NetGame : Node3D
         // cvars, reads them live, and self-drives; no per-frame feeding needed here.
         _vignette = new VortexArena.Game.Client.VignetteOverlay { Name = "Vignette" };
         AddChild(_vignette);
+        _viewMirror = new VortexArena.Game.Client.ViewMirror { Name = "ViewMirror" }; // v_flipped
+        AddChild(_viewMirror);
 
         // Zoom scope reticle (QC crosshair.qc DrawReticle): a CanvasLayer below the HUD, fed each frame in
         // _Process from the networked active weapon + zoom state (see the zoom block there).
@@ -6257,6 +6270,7 @@ public sealed partial class NetGame : Node3D
     private RaceRecordFile? _raceRecordFile;
     private ItemstimeMutator? _cachedItemsTimeMutator;
     private VortexArena.Game.Client.VignetteOverlay? _vignette;
+    private VortexArena.Game.Client.ViewMirror? _viewMirror;
     private WorldPvsCuller? _pumpedPvs;
     private VortexArena.Game.Client.MapBrushModels? _brushModels;
     private bool _managedPumpAttached;
@@ -6725,6 +6739,7 @@ public sealed partial class NetGame : Node3D
 
     private void ProcessNetGameCore(double delta)
     {
+        _viewMirror?.TickFrame(allowed: !IsEditorFreeFly);
         EnsureProcessCvarCache();   // (§11 R11) hot-path cvar values are cached; refreshed on Changed
 
         // (motion trace v3) Wall clock at the TOP of the frame. Godot's `delta` is a start-to-start interval,
@@ -7049,6 +7064,8 @@ public sealed partial class NetGame : Node3D
         _renderClock = _clockSync.Clock;
         _snapInterval = _clockSync.SnapInterval;
         _client.RenderNow = _renderClock;
+        if (_remoteClock is not null)
+            _remoteClock.Time = _renderClock;
         if (firstSnapshot)
         {
             // Seed the carrier from the server's authoritative owner state so the predictor's first replay
@@ -10815,7 +10832,7 @@ public sealed partial class NetGame : Node3D
         if (mx == 0f && my == 0f)
             return;
         float sens = LookSensitivity() * _view.SensitivityScale;
-        _viewAngles.Y -= mx * sens * MYaw();
+        _viewAngles.Y -= mx * sens * MYaw() * VortexArena.Game.Client.ViewMirror.Sign;
         _viewAngles.X += my * sens * MPitch();
         _viewAngles.X = Mathf.Clamp(_viewAngles.X, _pitchMinCv, _pitchMaxCv);
     }
@@ -10840,7 +10857,7 @@ public sealed partial class NetGame : Node3D
                 return;
         }
         float scale = _view.SensitivityScale;
-        _viewAngles.Y += yaw * scale;
+        _viewAngles.Y += yaw * scale * VortexArena.Game.Client.ViewMirror.Sign;
         _viewAngles.X = Mathf.Clamp(_viewAngles.X + pitch * scale, _pitchMinCv, _pitchMaxCv);
     }
 
@@ -18054,7 +18071,7 @@ public sealed partial class NetGame : Node3D
             // to ±1 here; the movement code rescales against sv_maxspeed. Jump/crouch both drive the up axis
             // (via BindTable.Up) and set their button bit.
             forward = BindTable.Forward;
-            side = BindTable.Side;
+            side = BindTable.Side * VortexArena.Game.Client.ViewMirror.Sign;
             up = BindTable.Up;
             if (_tapLatch.Sample(BindTable.MoveButton.Attack)) buttons |= InputButtons.Attack;
             if (_tapLatch.Sample(BindTable.MoveButton.Attack2)) buttons |= InputButtons.Attack2;
@@ -18530,7 +18547,8 @@ public sealed partial class NetGame : Node3D
                 float frustumY = Mathf.Tan(Mathf.DegToRad(fov) * 0.5f) * 0.75f;
                 var frustum = new System.Numerics.Vector2(
                     frustumY * viewport.X / viewport.Y / (pixelHeight > 0f ? pixelHeight : 1f), frustumY);
-                var cursor = new System.Numerics.Vector2(_viewLocationCursor.X, _viewLocationCursor.Y);
+                var cursor = new System.Numerics.Vector2(
+                    VortexArena.Game.Client.ViewMirror.Active ? 1f - _viewLocationCursor.X : _viewLocationCursor.X, _viewLocationCursor.Y);
                 NVec3 far = ViewLocationState.FreeAimRayEnd(mapCamera.Origin, mapCamera.Angles, cursor, frustum,
                     WeaponFiring.MaxShotDistance);
                 NVec3 hit = Api.Trace.Trace(mapCamera.Origin, NVec3.Zero, NVec3.Zero, far, MoveFilter.NoMonsters, null).EndPos;
@@ -19379,6 +19397,8 @@ public sealed partial class NetGame : Node3D
             var collision = new RemoteBrushCollision(es.Entities, bounds);
             _client.BrushesChanged += collision.Sync;
             collision.Sync(_client.BrushModels);
+            if (_carrier is not null)
+                _client.PlayerCollision = new RemotePlayerCollision(es.Entities, _carrier);
         }
     }
 

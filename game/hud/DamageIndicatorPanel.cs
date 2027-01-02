@@ -135,7 +135,7 @@ public partial class DamageIndicatorPanel : HudPanel
 
         for (int i = 0; i < _arcs.Count; i++)
         {
-            DamageIndicatorArc arc = _arcs[i];
+            DamageIndicatorArc arc = _arcs[i] with { AngleRad = _arcs[i].AngleRad * Client.ViewMirror.Sign };
             float finalAlpha = Math.Clamp(arc.Alpha * _alpha * hudAlpha, 0f, 1f);
             if (finalAlpha <= 0.01f)
                 continue;

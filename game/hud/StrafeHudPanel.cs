@@ -304,7 +304,7 @@ public partial class StrafeHudPanel : HudPanel
     private float PhysAirControlPower() => GlobalF("sv_aircontrol_power", 2f);
     private float PhysAirAccelQw() => GlobalF("sv_airaccel_qw", 1f);
     private float Ticrate() => GlobalF("sys_ticrate", 1f / 60f);
-    private bool VFlipped() => GlobalF("v_flipped", 0f) != 0f;
+    private static bool VFlipped() => Client.ViewMirror.Active;
     private bool HudConfigure() => GlobalF("_hud_configure", 0f) != 0f;
 
     // -------------------------------------------------------------------------------------------------

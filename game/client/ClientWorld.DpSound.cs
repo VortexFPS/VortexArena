@@ -167,7 +167,7 @@ public partial class ClientWorld
         if (cam is null) return _dpLastListener;
         Transform3D t = cam.GlobalTransform;
         Basis b = t.Basis.Orthonormalized();
-        _dpLastListener = new DpListener { Origin = Coords.ToQuake(t.Origin), Forward = Coords.ToQuake(-b.Z), Left = Coords.ToQuake(-b.X), Up = Coords.ToQuake(b.Y) };
+        _dpLastListener = new DpListener { Origin = Coords.ToQuake(t.Origin), Forward = Coords.ToQuake(-b.Z), Left = Coords.ToQuake(-b.X) * ViewMirror.Sign, Up = Coords.ToQuake(b.Y) };
         return _dpLastListener;
     }
 

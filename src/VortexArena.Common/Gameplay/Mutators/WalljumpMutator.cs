@@ -112,9 +112,10 @@ public sealed class WalljumpMutator : MutatorBase
         // effect/sound — emitting them here too would DOUBLE the server's networked smoke ring + voice
         // (a client-process EffectEmitter.Emit / SoundSystem call renders/plays locally via the client's
         // RenderSink and sound backend).
+        // The delay gate is part of the move, so prediction keeps its stamp too.
+        player.LastWallJumpTime = now;
         if (!args.Predicted)
         {
-            player.LastWallJumpTime = now;
             // QC: player.oldvelocity = player.velocity — the POST-impulse velocity, an anti-stick reference.
             // (Earlier the port wrote OldOrigin = Origin, which is the WRONG field: OldOrigin is the engine's
             // render-interpolation anchor, so stamping it cancelled interpolation on every wall jump. The shared

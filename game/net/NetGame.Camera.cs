@@ -417,7 +417,7 @@ public sealed partial class NetGame : Node3D
         bool fast = Input.IsPhysicalKeyPressed(Key.Shift);
         float up = BindTable.FlyUp(fast);
         return new CameraInput(dPitch, dYaw,
-            Math.Clamp(BindTable.Forward, -1f, 1f), Math.Clamp(BindTable.Side, -1f, 1f), up,
+            Math.Clamp(BindTable.Forward, -1f, 1f), Math.Clamp(BindTable.Side, -1f, 1f) * VortexArena.Game.Client.ViewMirror.Sign, up,
             fast, true);
     }
 

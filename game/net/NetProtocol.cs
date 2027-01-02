@@ -479,4 +479,9 @@ public enum NetControl : byte
     /// advertised <see cref="VortexArena.Net.HandshakeWire.ClientFeatures.MapPackageInfo"/>; unknown to older
     /// clients (dispatch falls through harmlessly), so no <see cref="NetProtocol.ProtocolVersion"/> bump.</summary>
     MapPackageInfo = VortexArena.Net.MapPackageWire.Control,
+
+    /// <summary>Server → client (reliable, on join and on change): the wall-jump, dodge and multijump settings in force,
+    /// so the client predicts those moves (<see cref="VortexArena.Net.MovementMutatorBlock"/>). Unknown to older clients
+    /// (dispatch falls through harmlessly), so no <see cref="NetProtocol.ProtocolVersion"/> bump.</summary>
+    MovementMutators = VortexArena.Net.MovementMutatorBlock.Control,
 }

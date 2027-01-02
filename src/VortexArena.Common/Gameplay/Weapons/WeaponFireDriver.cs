@@ -342,7 +342,7 @@ public static class WeaponFireDriver
                     player.LastWeaponId = st.CurrentWeaponId; // W_LastWeapon bookkeeping
                 Weapon newwep = Registry<Weapon>.ById(targetId);
                 st.SwitchingWeaponId = targetId;
-                st.CurrentWeaponId = targetId;
+                st.TakeInHand(targetId);
                 if (slot.Index == 0)
                 {
                     player.ActiveWeaponId = targetId; // keep the single-weapon mirror in sync

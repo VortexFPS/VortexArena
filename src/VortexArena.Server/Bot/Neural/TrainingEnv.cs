@@ -1732,7 +1732,7 @@ public sealed partial class TrainingEnv
         // Reset weapon slot timers, clip/reload store, and per-weapon scratch cleanly before granting stage loadout
         // so reused worlds never leak prior-episode clip/reload state into paired openings or ChooseWeapon().
         WeaponSlotState st = a.Player.WeaponState(new WeaponSlot(0));
-        st.AttackFinished = 0f;
+        st.ClearAttackFinished();
         st.WeaponNextThink = 0f;
         st.WeaponThink = null;
         st.Reloading = false;
@@ -1856,7 +1856,8 @@ public sealed partial class TrainingEnv
                 p.ActiveWeaponId = p.SwitchWeaponId = slot.CurrentWeaponId = slot.SwitchWeaponId =
                     slot.SwitchingWeaponId = weapon.RegistryId;
                 slot.State = WeaponFireState.Ready;
-                slot.AttackFinished = slot.WeaponNextThink = 0;
+                slot.ClearAttackFinished();
+                slot.WeaponNextThink = 0;
                 slot.WeaponThink = null;
                 slot.LastRocket = null;
                 weapon.WrSetup(p, new WeaponSlot(0));

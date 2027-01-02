@@ -68,6 +68,10 @@ public sealed partial class ClientNet : IDisposable
     internal IReadOnlyDictionary<int, NetEntityState> BrushModels => _brushModels;
     internal event Action<IReadOnlyDictionary<int, NetEntityState>>? BrushesChanged;
 
+    /// <summary>A remote client's solid bodies for the other players, in the world its movement is predicted in.
+    /// Null on a listen server, where the real players stand in that world.</summary>
+    internal RemotePlayerCollision? PlayerCollision { get; set; }
+
     internal sealed class BrushTrack
     {
         public readonly InterpolationBuffer Interp = new();
@@ -606,9 +610,11 @@ public sealed partial class ClientNet : IDisposable
         LocalMoveCarry = OwnerMoveCarry.None;
         _entityMovement?.SetMoveCarry(OwnerMoveCarry.None, default, hasGroundSnapOrigin: false);
         BrushesChanged?.Invoke(_brushModels);
+        PlayerCollision?.Sync(_brushModels, LocalNetId, playing: false);
         LocalState = null; // drop the captured local entcs slice across reconnect/map change
         // session-scoped replication state: a fresh session re-sends all cvars and starts override-free.
         MovementParameters.PredictionOverride = null;
+        ResetMovementMutators();
         _replicatedLastSent.Clear();
         _replicateSendAll = false;
         _radarPings.Clear();
@@ -976,6 +982,10 @@ public sealed partial class ClientNet : IDisposable
                 if (Accepted)
                     HandleWeaponBalance(ref r);
                 break;
+            case NetControl.MovementMutators:
+                if (Accepted)
+                    HandleMovementMutators(ref r);
+                break;
             case NetControl.DamageNumbers:
                 if (Accepted)
                     HandleDamageNumbers(ref r);
@@ -1278,6 +1288,32 @@ public sealed partial class ClientNet : IDisposable
         if (!SharesServerSettings)
             _weaponBalance.Apply(Api.Cvars, values);
         HasWeaponBalance = true;
+    }
+
+    private bool _serverMovementMutators;
+
+    private void HandleMovementMutators(ref BitReader r)
+    {
+        System.Span<float> values = stackalloc float[MovementMutatorBlock.Count];
+        if (!MovementMutatorBlock.TryRead(ref r, values))
+        {
+            GD.PrintErr("[ClientNet] rejected invalid movement settings from the server");
+            return;
+        }
+        if (SharesServerSettings)
+            return; // the server's own mutators are already the ones running here
+        MovementMutatorBlock.Apply(values);
+        _serverMovementMutators = true;
+        _reconciler.InvalidatePrediction();
+    }
+
+    /// <summary>Forget what the server said about wall jumps, dodging and multijump.</summary>
+    private void ResetMovementMutators()
+    {
+        if (!_serverMovementMutators)
+            return;
+        _serverMovementMutators = false;
+        MovementMutatorBlock.Reset();
     }
 
     // ---- end-of-match map / gametype vote ballot (S2C NetControl.MapVote) ----
@@ -2046,6 +2082,11 @@ public sealed partial class ClientNet : IDisposable
             }
             if (hadBrushes || _brushModels.Count > 0)
                 BrushesChanged?.Invoke(_brushModels);
+
+            if (PlayerCollision is { } others)
+                using (VortexArena.Common.Diagnostics.Prof.Sample("cn.players"))
+                    if (others.Sync(entities, LocalNetId, playing: SpectateeStatus == 0))
+                        _reconciler.InvalidatePrediction(); // somebody may stand where the last run passed
         }
 
         // Feed the fresh owner physics carry (gravity, conveyor, ground brush mover) and the ground brush's
@@ -2672,6 +2713,7 @@ public sealed partial class ClientNet : IDisposable
         // Drop the per-player physics override this session may have installed — it's session state, and a
         // later session (or a local GameDemo) must not predict with a stale preset.
         MovementParameters.PredictionOverride = null;
+        ResetMovementMutators();
         // Same for the server's weapon settings: put this player's own values back.
         if (_weaponBalance.Active && Api.Services is not null)
             _weaponBalance.Restore(Api.Cvars);

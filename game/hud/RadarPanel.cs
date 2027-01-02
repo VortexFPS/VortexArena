@@ -226,7 +226,6 @@ public partial class RadarPanel : HudPanel
     private float _cvFgAlpha = 0.8f;
     private int _cvRotation;
     private int _cvMaxRotation = 1;
-    private bool _cvVFlipped;
     private float _cvScale = 4096f;
     private float _cvMaxScale = 8192f;
     private int _cvZoomMode;
@@ -253,7 +252,6 @@ public partial class RadarPanel : HudPanel
         _cvRotation = float.IsFinite(rot) ? (int)rot : 0;
         float mrot = CvarF("maximized_rotation", 1f);
         _cvMaxRotation = float.IsFinite(mrot) ? (int)mrot : 1;
-        _cvVFlipped = GlobalF("v_flipped", 0f) != 0f;
         float sc = CvarF("scale", 4096f);
         _cvScale = (float.IsFinite(sc) && sc > 0f) ? sc : 4096f;
         float msc = CvarF("maximized_scale", 8192f);
@@ -479,7 +477,7 @@ public partial class RadarPanel : HudPanel
         int rotation = _maximized ? _cvMaxRotation : _cvRotation;
         float radarYawDeg = rotation != 0 ? 90f * rotation : localYaw - 90f;
 
-        bool vFlipped = _cvVFlipped;
+        bool vFlipped = Client.ViewMirror.Active;
         float flipX = vFlipped ? -1f : 1f;
         float yawRad = Mathf.DegToRad(radarYawDeg);
         float cos = Mathf.Cos(-yawRad);

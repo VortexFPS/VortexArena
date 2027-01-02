@@ -525,7 +525,7 @@ public partial class VehicleHud : HudPanel
         float scale = DropmarkLive ? size : size * 1.25f;
         Vector2 ts = tex.GetSize() * scale;
 
-        Vector2 screen = cam.UnprojectPosition(world);
+        Vector2 screen = Client.ViewMirror.Unproject(cam, world);
         if (!GetViewportRect().HasPoint(screen)) return;
         Vector2 local = screen - PanelRect.Position - ts * 0.5f;
         c.A = alpha * opacity;
@@ -551,7 +551,7 @@ public partial class VehicleHud : HudPanel
         foreach (AuxXhair x in _aux.Values)
         {
             if (cam.IsPositionBehind(x.World)) continue;
-            Vector2 screen = cam.UnprojectPosition(x.World);
+            Vector2 screen = Client.ViewMirror.Unproject(cam, x.World);
             if (!GetViewportRect().HasPoint(screen)) continue;
             // The panel is laid out at a fixed rect; aux crosshairs are screen-space, so convert to panel-local.
             Vector2 local = screen - PanelRect.Position;

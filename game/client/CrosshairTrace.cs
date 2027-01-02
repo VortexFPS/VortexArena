@@ -75,7 +75,7 @@ public static class CrosshairTrace
             screen = Vector2.Zero;
             return false;
         }
-        screen = camera.UnprojectPosition(g);
+        screen = ViewMirror.Unproject(camera, g);
         return true;
     }
 

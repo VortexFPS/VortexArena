@@ -343,7 +343,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         //       the QC point. Args: (player, ticrate=dt). -----
         if (MutatorHooks.PlayerPhysics.Count > 0)
         {
-            var pp = new MutatorHooks.PlayerPhysicsArgs(player, dt);
+            var pp = new MutatorHooks.PlayerPhysicsArgs(player, dt, input.Predicted);
             MutatorHooks.PlayerPhysics.Call(ref pp);
         }
 

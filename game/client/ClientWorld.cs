@@ -1249,6 +1249,28 @@ public partial class ClientWorld : Node3D
         return _camThisFrame;
     }
 
+    private AudioListener3D? _mirrorEars;
+
+    /// <summary><c>v_flipped</c> with the engine's own sound nodes: listen from the camera with left and right swapped.
+    /// The DarkPlaces mixer gets the same from <see cref="DpListenerNow"/>.</summary>
+    private void MirrorEars()
+    {
+        if (!ViewMirror.Active || VortexArena.Game.Audio.DpNative.Active || FrameCamera() is not { } cam)
+        {
+            _mirrorEars?.QueueFree(); // the camera listens again
+            _mirrorEars = null;
+            return;
+        }
+        if (_mirrorEars is null)
+        {
+            AddChild(_mirrorEars = new AudioListener3D { Name = "MirrorEars" });
+            _mirrorEars.MakeCurrent();
+        }
+        Transform3D at = cam.GlobalTransform;
+        at.Basis.X = -at.Basis.X;
+        _mirrorEars.GlobalTransform = at;
+    }
+
     /// <summary>The current listener position (the active <see cref="Camera3D"/>, which IS Godot's audio listener)
     /// in Godot space; falls back to the last known position when no camera is available this frame.</summary>
     private Godot.Vector3 ListenerPos()
@@ -1877,6 +1899,7 @@ public partial class ClientWorld : Node3D
         Godot.Vector3 listener = ListenerPos();
         using (FrameProfiler.Scope("cw.audio"))
         {
+            MirrorEars();
             DriveLoopingSounds((float)delta, listener);
             DriveOneShots(listener);
         }

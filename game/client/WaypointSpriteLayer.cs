@@ -80,7 +80,6 @@ public partial class WaypointSpriteLayer : Control
     private float _cvSaturation;
     private bool _cvForceText;
     private bool _cvUppercase = true;
-    private bool _cvFlipped;
     private int _cvItemTimes = 2;
     private float _cvNormalDist = 512f;
     private float _cvDistExp = 2f;
@@ -121,7 +120,6 @@ public partial class WaypointSpriteLayer : Control
         _cvSaturation = CvarF("g_waypointsprite_iconcolor", 0f);
         _cvForceText = CvarF("g_waypointsprite_text", 0f) != 0f;
         _cvUppercase = CvarF("g_waypointsprite_uppercase", 1f) != 0f;
-        _cvFlipped = CvarF("v_flipped", 0f) != 0f;
         _cvItemTimes = (int)CvarF("g_waypointsprite_itemstime", 2f);
         _cvNormalDist = CvarF("g_waypointsprite_normdistance", 512f);
         _cvDistExp = CvarF("g_waypointsprite_distancealphaexponent", 2f);
@@ -203,7 +201,7 @@ public partial class WaypointSpriteLayer : Control
         float saturation = _cvSaturation;
         bool forceText = _cvForceText;
         bool uppercase = _cvUppercase;
-        bool flipped = _cvFlipped;
+        bool flipped = ViewMirror.Active;
         int itemTimes = _cvItemTimes;
         float normal = _cvNormalDist;
         float distanceExponent = _cvDistExp;

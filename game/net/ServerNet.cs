@@ -5131,6 +5131,8 @@ public sealed partial class ServerNet : IDisposable
             rosterSig = unchecked(rosterSig * 31 + NetIdFor(rp));
             rosterSig = unchecked(rosterSig * 31 + status);
             rosterSig = unchecked(rosterSig * 31 + (int)rp.Team);
+            foreach (char c in _world.Commands.CountryOf(rp))
+                rosterSig = unchecked(rosterSig * 31 + c);
         }
         if (rosterSig != _lastRosterSig)
         {
@@ -5199,7 +5201,8 @@ public sealed partial class ServerNet : IDisposable
                 // score table. The port keeps the observer's last team color, so flag it explicitly here.
                 isSpectator: IsSpectatorRow(p),
                 packetLossByte: plByte,
-                pingMs: pingMs)); // QC SP_PING: the human's ENet RTT (-1 for bots / unmapped)
+                pingMs: pingMs, // QC SP_PING: the human's ENet RTT (-1 for bots / unmapped)
+                country: _world.Commands.CountryOf(p)));
         }
 
         _scoreTeams.Clear();

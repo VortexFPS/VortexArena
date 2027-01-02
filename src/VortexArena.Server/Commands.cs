@@ -290,6 +290,7 @@ public sealed partial class Commands
         "cl_allow_uidtracking",
         "cl_allow_uid2name",
         "cl_spawn_near_teammate",
+        "cl_country",
         // Gun alignment (common/weapons/all.qc:804 REPLICATE(cvar_cl_gunalign)): picks the shot-origin side when the
         // server leaves it to the client (g_shootfromeye/center/fixedorigin all off). Wired via
         // WeaponFiring.GunAlignProvider below.
@@ -410,6 +411,9 @@ public sealed partial class Commands
         value = null;
         return false;
     }
+
+    /// <summary>The country this player lets others see, or "" (also for everyone when <c>sv_country_flags</c> is 0).</summary>
+    public string CountryOf(Player p) => _world.Services.Cvars.GetFloat("sv_country_flags") != 0f ? GetClientCvar(p, "cl_country") : "";
 
     private static float ParseCvarFloat(string? v)
         => float.TryParse(v, System.Globalization.NumberStyles.Float,
@@ -4438,6 +4442,8 @@ public sealed partial class Commands
             value = Common.Gameplay.WeaponOrder.FixWeaponOrder(
                 Common.Gameplay.WeaponOrder.NumberWeaponOrder(value), complete: false);
         }
+        else if (name == "cl_country")
+            value = Countries.Normalize(value); // it goes out to every other player
 
         SetClientCvar(ctx.Caller, name, value);
 

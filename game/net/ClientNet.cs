@@ -1749,6 +1749,7 @@ public sealed partial class ClientNet : IDisposable
         // --- port-specific (not in Base REPLICATE) ---
         "cl_weaponpriority",
         "cl_physics",
+        "cl_country",           // sent as "none" unless cl_allow_country is on
     };
 
     /// <summary>QC <c>notification_CHOICE_*</c> replicated cvars (notifications/all.qh:889 ReplicateVars): one per
@@ -1790,6 +1791,11 @@ public sealed partial class ClientNet : IDisposable
     private readonly Random _replicateJitter = new();
 
     private string ReadReplicatedCvar(string name)
+        => name == "cl_country"
+            ? Countries.Outgoing(ReadLocalCvar(name), ReadLocalCvar("cl_allow_country") is not ("" or "0"))
+            : ReadLocalCvar(name);
+
+    private string ReadLocalCvar(string name)
         => ReplicatedCvarSource is not null
             ? (ReplicatedCvarSource(name) ?? "")
             : (Api.Services is not null ? Api.Cvars.GetString(name) : "");

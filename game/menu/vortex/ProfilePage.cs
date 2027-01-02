@@ -5,6 +5,7 @@ using VortexArena.Common.Gameplay;
 using VortexArena.Common.Menu;
 using VortexArena.Engine.Simulation;
 using VortexArena.Formats.Forge;
+using VortexArena.Game.Hud;
 using VortexArena.Game.Menu.Stage;
 using VortexArena.Legacy;
 using VortexArena.Legacy.Crypto;
@@ -43,6 +44,7 @@ public sealed partial class ProfilePage : VxPage
     private Label _nameError = null!;
     private VxItem _preview = null!;
     private VxButton _symbolButton = null!;
+    private VxItem _country = null!;
     private Control _symbols = null!;
     private Label _none = null!;
     private bool _symbolsOpen, _fromCursor;
@@ -176,6 +178,8 @@ public sealed partial class ProfilePage : VxPage
     {
         VBoxContainer col = Vx.Col(0f, VxPanel.Heading("Name", null, out _));
         BuildName(col);
+        col.AddChild(Vx.Gap(h: 28f));
+        BuildCountry(col);
         col.AddChild(Vx.Gap(h: 28f));
         BuildColors(col);
         Place(page, Vx.Scroll(Vx.Pad(col, 48f, 28f, 36f, 24f)), Inset, null, SideW, Vx.Side);
@@ -347,6 +351,24 @@ public sealed partial class ProfilePage : VxPage
             _symbols.AddChild(Vx.T("Special icon symbols and emojis are disabled in player names.", Vx.Face.Body, 16f, Vx.Muted, wrap: true));
         else
             _symbols.AddChild(grid);
+    }
+
+    private void BuildCountry(VBoxContainer col)
+    {
+        static string Mine() => Countries.Normalize(MenuState.Cvars.GetString("cl_country"));
+        static bool Allowed() => MenuState.Cvars.GetFloat("cl_allow_country") != 0f;
+
+        col.AddChild(VxPanel.Heading("Country", null, out _));
+        col.AddChild(_country = new VxItem(0f, 44f, x =>
+        {
+            string code = Mine();
+            x.DrawRect(x.Box, Vx.Light(x.Hot ? 0.18f : 0.08f));
+            float at = Vx.F(14), cy = x.Size.Y * 0.5f;
+            if (code.Length > 0) { CountryFlag.Draw(x, code, at, cy, Vx.F(21), Allowed() ? 1f : 0.35f); at += Vx.F(42); }
+            x.Put(at, cy, Localization.Tr(code.Length > 0 ? Countries.NameOf(code) : "None"), Vx.Face.Semi, 20f, code.Length > 0 && Allowed() ? Vx.Frost : Vx.Muted, x.Size.X - at - Vx.F(14));
+        }, () => VxCountryOverlay.Open(Host)) { SizeFlagsHorizontal = SizeFlags.ExpandFill });
+        col.AddChild(Vx.Gap(h: 8f));
+        col.AddChild(new VxCheck("Let other players see it", Allowed(), on => VxServers.Save("cl_allow_country", on ? "1" : "0")));
     }
 
     private void BuildColors(VBoxContainer col)
@@ -853,6 +875,11 @@ public sealed partial class ProfilePage : VxPage
     private void OnCvar(string name)
     {
         bool legacy = name is LegacyPlayerCvars.LegacyModel or LegacyPlayerCvars.LegacySkin;
+        if (name is "cl_country" or "cl_allow_country")
+        {
+            if (!Stale) _country.QueueRedraw();
+            return;
+        }
         // The match looks after these by itself (NetGame), and so does the scene.
         if (name is PlayerCosmetics.HatCvar or PlayerCosmetics.CapeCvar)
         {

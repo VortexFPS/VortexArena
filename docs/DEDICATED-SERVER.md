@@ -95,6 +95,12 @@ Use `--serverconfig <filename>` to execute a different config file.
 
 - **`sv_weather_fog_required 1`** makes every client draw the fog of the map's weather, also with weather effects switched off (`r_weather 0`). Default `0`: a player may turn the fog off and then sees further than others. See [ATMOSPHERE.md](ATMOSPHERE.md).
 
+### Countries
+
+Players can pick a country to show beside their name (**Profile → Country**, `cl_country`). Nothing is looked up from
+their address: without a choice there is no flag, and with **Let other players see it** (`cl_allow_country`) off their
+game does not send it. `sv_country_flags 0` shows nobody's. A demo recorded while a player shows a country keeps it.
+
 ### Dead players
 
 - **`g_ragdolls <N>`** sets how many dead players the server moves as ragdolls at once (default `8`), so that everybody sees a body in the same place and can hit it there. Deaths beyond that number, or all of them with `0`, are drawn as ragdolls by each client on its own. A moving body adds a few kilobytes per client per death.

@@ -582,6 +582,8 @@ public static class ClientSettings
         c.Register("cl_predict_projectile_hits", "0", CvarFlags.None,
             "predict hit feedback for close projectile impacts when cl_predict_hits is on (0 waits for server confirmation)");
         c.Register("cl_predict_kills", "0");
+        c.Register("cl_country", "", save, "the country to show beside your name, as its two-letter code (\"de\") or gb-eng, gb-nir, gb-sct, gb-wls; empty for none. The game never works it out by itself");
+        c.Register("cl_allow_country", "1", save, "let servers show other players your country (cl_country); 0 = your game does not send it");
         // Fly the projectiles of those weapons from the click on: 1 = and let them ease back to the server's time,
         // 2 = keep them ahead for the whole flight, 0 = show the server's only. And let the player's own explosions
         // push them at once, for blaster and rocket jumps.

@@ -53,8 +53,12 @@ public partial class NotifyPanel : HudPanel
         public string Attacker = "";
         public string Victim = "";
         public string Icon = "";
+        public string AttackerCountry = "", VictimCountry = "";
         public double Time;
     }
+
+    /// <summary>The country to show for a player's name, or "". Asked once, when the line comes in.</summary>
+    public System.Func<string, string>? CountryOf { get; set; }
 
     private readonly List<Entry> _entries = new();
     private double _now;
@@ -104,6 +108,7 @@ public partial class NotifyPanel : HudPanel
         c.Register("hud_panel_notify_time", "10", save);
         c.Register("hud_panel_notify_fadetime", "3", save);
         c.Register("hud_panel_notify_icon_aspect", "1", save);
+        c.Register("hud_panel_notify_country", "0", save, "the country of players who chose to show one, in the list of kills: 0 = do not show it, 1 = flag at the outer end of each name, 2 = flags beside the weapon, 3 = letters at the outer end");
     }
 
     /// <summary>
@@ -124,6 +129,8 @@ public partial class NotifyPanel : HudPanel
             Attacker = attacker ?? "",
             Victim = victim,
             Icon = icon,
+            AttackerCountry = string.IsNullOrEmpty(attacker) ? "" : CountryOf?.Invoke(attacker) ?? "",
+            VictimCountry = CountryOf?.Invoke(victim) ?? "",
             Time = _now - age,
         });
         if (_entries.Count > MaxEntries)
@@ -301,7 +308,7 @@ public partial class NotifyPanel : HudPanel
 
                 int slot = flip ? count : (entryCount - 1 - count);
                 float rowTop = posY + slot * entryHeight;
-                _drawRows.Add(($"Player {count + 1}", $"Player {count + 2}", ConfigurePreviewIcon(count), rowTop, alpha * fgAlpha));
+                _drawRows.Add(($"Player {count + 1}", $"Player {count + 2}", ConfigurePreviewIcon(count), rowTop, alpha * fgAlpha, "", ""));
             }
         }
         else
@@ -317,7 +324,7 @@ public partial class NotifyPanel : HudPanel
 
                 int slot = flip ? idx : (entryCount - 1 - idx);
                 float rowTop = posY + slot * entryHeight;
-                _drawRows.Add((e.Attacker, e.Victim, e.Icon, rowTop, alpha * fgAlpha));
+                _drawRows.Add((e.Attacker, e.Victim, e.Icon, rowTop, alpha * fgAlpha, e.AttackerCountry, e.VictimCountry));
             }
         }
 
@@ -341,11 +348,12 @@ public partial class NotifyPanel : HudPanel
         {
             var r = _drawRows[i];
             DrawObituaryText(r.Attacker, r.Victim, ResolveNotifyIcon(r.Icon) is not null, r.RowTop,
-                entryHeight, fontPx, r.Alpha, iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth);
+                entryHeight, fontPx, r.Alpha, iconSize, iconLeftX, attackerRightX, victimLeftX, nameMaxWidth,
+                r.AttackerCountry, r.VictimCountry);
         }
     }
 
-    private readonly List<(string Attacker, string Victim, string Icon, float RowTop, float Alpha)> _drawRows = new(MaxEntries);
+    private readonly List<(string Attacker, string Victim, string Icon, float RowTop, float Alpha, string AttackerCountry, string VictimCountry)> _drawRows = new(MaxEntries);
     private static string? s_iconCacheLiveSkin, s_iconCachePinnedSkin;
     private static int s_iconCacheTexGen = -1;
     private static readonly Dictionary<string, Texture2D?> s_notifyIconCache = new(System.StringComparer.Ordinal);
@@ -391,7 +399,8 @@ public partial class NotifyPanel : HudPanel
     /// </summary>
     private void DrawObituaryText(string attackerName, string victimName, bool hasIcon, float rowTop,
         float entryHeight, int fontPx, float alpha,
-        Vector2 iconSize, float iconLeftX, float attackerRightX, float victimLeftX, float nameMaxWidth)
+        Vector2 iconSize, float iconLeftX, float attackerRightX, float victimLeftX, float nameMaxWidth,
+        string attackerCountry, string victimCountry)
     {
         var baseColor = new Color(1f, 1f, 1f, alpha);
         float textTopY = rowTop + 0.5f * (entryHeight - fontPx);
@@ -404,16 +413,37 @@ public partial class NotifyPanel : HudPanel
         }
 
         // Victim: left-aligned at victimLeftX, shortened to the half width (QC textShortenToWidth).
-        List<HudText.Run> victim = ShortenRuns(HudText.Parse(victimName, baseColor), nameMaxWidth, fontPx);
-        DrawRuns(victim, victimLeftX, textTopY, fontPx, alpha);
+        int look = (int)CvarF("country", 0f);
+        float cy = rowTop + 0.5f * entryHeight, gap = fontPx * 0.35f;
+        float victimRoom = CountryWidth(victimCountry, look, fontPx);
+        List<HudText.Run> victim = ShortenRuns(HudText.Parse(victimName, baseColor), nameMaxWidth - victimRoom, fontPx);
+        float victimX = victimLeftX + (look == 2 ? victimRoom : 0f);
+        DrawRuns(victim, victimX, textTopY, fontPx, alpha);
+        if (victimRoom > 0f)
+            DrawCountry(victimCountry, look, look == 2 ? victimLeftX : victimX + RunsWidth(victim, fontPx) + gap, cy, fontPx, alpha);
 
         // Attacker: right-aligned to attackerRightX, shortened to the half width. Omitted for lone deaths.
         if (!string.IsNullOrEmpty(attackerName))
         {
-            List<HudText.Run> attacker = ShortenRuns(HudText.Parse(attackerName, baseColor), nameMaxWidth, fontPx);
-            float attW = RunsWidth(attacker, fontPx);
-            DrawRuns(attacker, attackerRightX - attW, textTopY, fontPx, alpha);
+            float room = CountryWidth(attackerCountry, look, fontPx);
+            List<HudText.Run> attacker = ShortenRuns(HudText.Parse(attackerName, baseColor), nameMaxWidth - room, fontPx);
+            float attX = attackerRightX - RunsWidth(attacker, fontPx) - (look == 2 ? room : 0f);
+            DrawRuns(attacker, attX, textTopY, fontPx, alpha);
+            if (room > 0f)
+                DrawCountry(attackerCountry, look, look == 2 ? attackerRightX - room + gap : attX - room, cy, fontPx, alpha);
         }
+    }
+
+    private static float CountryWidth(string country, int look, int fontPx) =>
+        country.Length == 0 || look is < 1 or > 3 ? 0f
+            : (look == 3 ? MeasureText(Countries.Letters(country), LettersPx(fontPx)) : CountryFlag.Width(fontPx * 0.8f)) + fontPx * 0.35f;
+
+    private static int LettersPx(int fontPx) => Mathf.Max(6, Mathf.RoundToInt(fontPx * 0.75f));
+
+    private void DrawCountry(string country, int look, float x, float cy, int fontPx, float alpha)
+    {
+        if (look == 3) DrawText(new Vector2(x, cy - LettersPx(fontPx) * 0.5f), Countries.Letters(country), new Color(0.75f, 0.75f, 0.75f, alpha), LettersPx(fontPx));
+        else CountryFlag.Draw(this, country, x, cy, fontPx * 0.8f, alpha);
     }
 
     /// <summary>Draw a list of colored runs left-to-right starting at <paramref name="x"/>, returning the

@@ -150,6 +150,13 @@ public partial class DialogMultiplayerProfile : MenuScreen, INexposeeDialog
         tab.TR();
         tab.TDempty(0.75f);
         tab.TD(1, 1.5f, QcLook.Button(Widgets.CommandButton("Select language...", "menu_cmd languageselect")));
+        tab.TR();
+        tab.TDempty(0.25f);
+        tab.TD(1, 1f, new QcLabel("Country code:"));
+        tab.TD(1, 0.75f, QcLook.InputBox(Widgets.InputBox("cl_country", "", "Two letters, such as DE, or empty for none. The game never works it out by itself."), clearButton: false, editColorCodes: false));
+        tab.TR();
+        tab.TDempty(0.25f);
+        tab.TD(1, 2.5f, QcLook.CheckBox(Widgets.CheckBox("cl_allow_country", "Let other players see your country")));
 
         tab.GotoRC(tab.Rows - 1f, 0f);
         tab.TD(1, tab.Columns, _apply);

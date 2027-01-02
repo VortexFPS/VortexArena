@@ -531,7 +531,7 @@ public partial class DemoFormatV3Tests
     {
         var w = new BitWriter();
         ScoreboardBlock.Serialize(w,
-            new[] { new ScoreRowWire(1, new[] { fragsOf1 }, "A", 5), new ScoreRowWire(2, new[] { fragsOf2 }, "B", 14) },
+            new[] { new ScoreRowWire(1, new[] { fragsOf1 }, "A", 5, country: "gb-sct"), new ScoreRowWire(2, new[] { fragsOf2 }, "B", 14) },
             new[] { (5, fragsOf1), (14, fragsOf2) });
         return w.ToArray();
     }
@@ -546,7 +546,7 @@ public partial class DemoFormatV3Tests
         for (int i = 0; i < rows; i++)
         {
             ids.Add(r.ReadUShort());
-            r.ReadString(); r.ReadByte(); r.ReadBool(); r.ReadByte(); r.ReadByte(); r.ReadUShort();
+            r.ReadString(); r.ReadByte(); r.ReadBool(); r.ReadByte(); r.ReadByte(); r.ReadUShort(); r.ReadString();
             for (int c = 0; c < n; c++) r.ReadInt24();
         }
         Assert.False(r.BadRead);

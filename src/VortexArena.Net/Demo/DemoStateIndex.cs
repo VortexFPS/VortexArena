@@ -87,7 +87,7 @@ public static class DemoStateIndex
         int rows = r.ReadByte();
         for (int i = 0; i < rows && !r.BadRead; i++)
         {
-            r.ReadUShort(); r.ReadString(); r.ReadByte(); r.ReadBool(); r.ReadByte(); r.ReadByte(); r.ReadUShort();
+            r.ReadUShort(); r.ReadString(); r.ReadByte(); r.ReadBool(); r.ReadByte(); r.ReadByte(); r.ReadUShort(); r.ReadString();
             for (int c = 0; c < columns; c++)
                 r.ReadInt24();
         }
@@ -135,6 +135,7 @@ public static class DemoStateIndex
             r.ReadByte();                    // packet loss
             r.ReadByte();                    // handicap
             r.ReadUShort();                  // ping
+            r.ReadString();                  // country
             for (int c = 0; c < columns; c++)
                 r.ReadInt24();
             if (r.BadRead)

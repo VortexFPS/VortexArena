@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using Godot;
 using VortexArena.Net;
+using VortexArena.Net.Transport;
 
 namespace VortexArena.Game.Net;
 
@@ -24,13 +25,15 @@ namespace VortexArena.Game.Net;
 /// <see cref="Poll"/> once per host frame (before reading game state) so queued packets are dispatched and
 /// connect/disconnect signals fire. <see cref="Send"/> queues an outgoing packet on the chosen channel.
 /// </summary>
-public abstract class NetTransport : IDisposable
+public abstract class NetTransport : INetTransport
 {
     /// <summary>The Godot peer ID Godot assigns the server itself (host) — peers are positive ids.</summary>
-    public const int ServerPeerId = 1;
+    public const int ServerPeerId = NetTransportConstants.ServerPeerId;
 
     /// <summary>Dedicated peer ID for an in-process listen-server local client bypassing ENet/UDP loopback.</summary>
-    public const int LocalLoopbackPeerId = 2_000_000_001;
+    public const int LocalLoopbackPeerId = NetTransportConstants.LocalLoopbackPeerId;
+
+    public abstract NetTransportKind Kind { get; }
 
     internal sealed class LoopbackLink
     {
@@ -91,8 +94,7 @@ public abstract class NetTransport : IDisposable
 
     /// <summary>Zero-allocation span callback for received packets: (sourcePeerId, channel, payload).
     /// When subscribed, loopback packets invoke this directly over a pooled buffer without allocating a byte[].</summary>
-    public delegate void SpanPacketHandler(int sourcePeerId, int channel, ReadOnlySpan<byte> payload);
-    public event SpanPacketHandler? PacketSpanReceived;
+    public event NetPacketSpanHandler? PacketSpanReceived;
 
     /// <summary>Raised for each received packet: (sourcePeerId, channel, payload). The payload span is only
     /// valid for the duration of the callback — copy out what you must retain.</summary>
@@ -429,10 +431,14 @@ public abstract class NetTransport : IDisposable
     /// The host side: an ENet server bound to a UDP port. Peers connect to it; the server addresses them by
     /// their Godot-assigned positive peer ids (and the server itself is <see cref="ServerPeerId"/>).
     /// </summary>
-    public sealed class Server : NetTransport
+    public sealed class Server : NetTransport, INetServerTransport
     {
+        public override NetTransportKind Kind => NetTransportKind.Enet;
+
         /// <summary>The connected client peer ids (excludes the server's own id).</summary>
         public IReadOnlyList<int> Peers => _peers;
+        public int MaxClients => _maxClients;
+        private int _maxClients = 32;
         private readonly List<int> _peers = new();
         private int _enetPeerCount;
         private long _nextIdleEnetPollTicks;
@@ -456,6 +462,8 @@ public abstract class NetTransport : IDisposable
             EnqueuePendingConnect(LocalLoopbackPeerId);
             return Client.CreateLoopback(link);
         }
+
+        INetClientTransport INetServerTransport.AttachLocalClient() => AttachLocalClient();
 
         public override void Poll()
         {
@@ -564,13 +572,13 @@ public abstract class NetTransport : IDisposable
                     GD.PrintErr($"[NetTransport.Server] in-process port {port} is already in use in this process.");
                     return null;
                 }
-                var local = new Server { _hub = hub };
+                var local = new Server { _hub = hub, _maxClients = maxClients };
                 local.PeerConnected += id => { if (!local._peers.Contains(id)) local._peers.Add(id); };
                 local.PeerDisconnected += id => local._peers.Remove(id);
                 GD.Print($"[NetTransport.Server] listening IN-PROCESS on {port} (max {maxClients}; no UDP socket).");
                 return local;
             }
-            var s = new Server();
+            var s = new Server { _maxClients = maxClients };
             s.Peer = new ENetMultiplayerPeer();
             Error err = s.Peer.CreateServer(port, maxClients, NetProtocol.ChannelCount);
             if (err != Error.Ok)
@@ -690,8 +698,10 @@ public abstract class NetTransport : IDisposable
     /// server). All <see cref="Send"/> targets are the server (<see cref="ServerPeerId"/>);
     /// <see cref="PacketReceived"/> always reports the server as source.
     /// </summary>
-    public sealed class Client : NetTransport
+    public sealed class Client : NetTransport, INetClientTransport
     {
+        public override NetTransportKind Kind => (_pipe is not null || Loopback is not null) ? NetTransportKind.Loopback : NetTransportKind.Enet;
+
         /// <summary>True once the connection handshake has completed (status == Connected, the [T65] in-process pipe
         /// connected, or loopback active).</summary>
         public bool IsConnected => _pipe is { IsConnected: true }
@@ -915,6 +925,12 @@ public abstract class NetTransport : IDisposable
         /// <summary>Send a packet to the server on the chosen channel.</summary>
         public void SendToServer(ReadOnlySpan<byte> payload, bool reliable)
             => Send(ServerPeerId, payload, reliable);
+
+        public NetTransportStats GetStats()
+        {
+            var (throttle, limit, loss, rtt) = DbgEnetStats();
+            return new NetTransportStats(throttle, limit, loss, rtt);
+        }
 
         /// <summary>Diagnostic (surfaced by net_input_trace): the server peer's ENet throttle/loss/RTT stats. The
         /// packet throttle (0..32, ENET_PEER_PACKET_THROTTLE_SCALE) gates UNRELIABLE sends — a low value drops most

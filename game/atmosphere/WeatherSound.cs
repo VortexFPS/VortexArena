@@ -41,9 +41,9 @@ internal sealed partial class WeatherSound : Node
             _set = _making.GetAwaiter().GetResult();
             AudioStreamWav[] streams = [_set.Rain, _set.Roof, _set.Wind, _set.Hail];
             for (int i = 0; i < 4; i++)
-                AddChild(_loops[i] = new AudioStreamPlayer { Bus = "SFX", Stream = streams[i], VolumeDb = -80f });
+                AddChild(_loops[i] = new AudioStreamPlayer { Bus = "Ambient", Stream = streams[i], VolumeDb = -80f });
             for (int i = 0; i < _thunder.Length; i++)
-                AddChild(_thunder[i] = new AudioStreamPlayer { Bus = "SFX" });
+                AddChild(_thunder[i] = new AudioStreamPlayer { Bus = "Ambient" });
         }
 
         _look -= f.Delta;
@@ -56,16 +56,26 @@ internal sealed partial class WeatherSound : Node
         _open = Mathf.MoveToward(_open, _openWanted, f.Delta * 1.6f);
 
         float drops = MathF.Sqrt(rain), wind = Mathf.Clamp((metres - 1.5f) / 22f, 0f, 1f);
-        Loop(0, volume * drops * _open * 0.55f, f.Delta);
-        Loop(1, volume * drops * (1f - _open) * 0.40f, f.Delta);
-        Loop(2, volume * wind * Mathf.Lerp(0.22f, 0.7f, _open), f.Delta);
-        Loop(3, hail ? volume * drops * Mathf.Lerp(0.25f, 0.5f, _open) : 0f, f.Delta);
+        bool muted = volume <= 0.0001f;
+        Loop(0, muted ? 0f : volume * drops * _open * 0.55f, f.Delta, muted);
+        Loop(1, muted ? 0f : volume * drops * (1f - _open) * 0.40f, f.Delta, muted);
+        Loop(2, muted ? 0f : volume * wind * Mathf.Lerp(0.22f, 0.7f, _open), f.Delta, muted);
+        Loop(3, !muted && hail ? volume * drops * Mathf.Lerp(0.25f, 0.5f, _open) : 0f, f.Delta, muted);
         _loops[2].PitchScale = 0.8f + wind * 0.45f;
+
+        if (muted)
+        {
+            _due.Clear();
+            for (int i = 0; i < _thunder.Length; i++)
+                if (_thunder[i].Playing)
+                    _thunder[i].Stop();
+            return;
+        }
 
         if (f.Strike.Light > 0.2f && f.Strike.Id != _lastStrike)
         {
             _lastStrike = f.Strike.Id;
-            if (volume > 0f && _due.Count < 4)
+            if (_due.Count < 4)
                 _due.Add((f.Server + 0.25 + f.Strike.Distance * 3.6, (1f - 0.65f * f.Strike.Distance) * volume, f.Strike.Id));
         }
         for (int i = _due.Count - 1; i >= 0; i--)
@@ -74,17 +84,20 @@ internal sealed partial class WeatherSound : Node
             if (f.Server < at && at - f.Server < 10.0)
                 continue;
             _due.RemoveAt(i);
+            float gain = loud * Mathf.Lerp(0.4f, 0.8f, _open);
+            if (gain <= 0.0001f)
+                continue;
             AudioStreamPlayer voice = _thunder[_nextVoice++ % _thunder.Length];
             voice.Stream = _set.Thunder[(pick & 0xffff) % _set.Thunder.Length];
             voice.PitchScale = 0.85f + (pick * 7 % 10) * 0.03f;
-            voice.VolumeDb = Mathf.LinearToDb(MathF.Max(loud * Mathf.Lerp(0.4f, 0.8f, _open), 0.001f));
+            voice.VolumeDb = Mathf.LinearToDb(gain);
             voice.Play();
         }
     }
 
-    private void Loop(int i, float wanted, float delta)
+    private void Loop(int i, float wanted, float delta, bool immediateMute)
     {
-        _loud[i] = Mathf.MoveToward(_loud[i], wanted, delta * 0.7f);
+        _loud[i] = immediateMute ? 0f : Mathf.MoveToward(_loud[i], wanted, delta * 0.7f);
         AudioStreamPlayer p = _loops[i];
         if (_loud[i] <= 0.001f)
         {

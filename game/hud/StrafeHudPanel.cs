@@ -914,6 +914,8 @@ public partial class StrafeHudPanel : HudPanel
 
     private void PlaySonar(string sample, float volume, float pitch)
     {
+        if (volume <= 0.0001f)
+            return;
         // CH_INFO (0) is an auto channel, so successive beeps can overlap.
         if (DpNative.Active)
         {

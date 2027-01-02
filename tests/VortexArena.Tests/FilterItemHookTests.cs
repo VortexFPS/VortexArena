@@ -28,7 +28,25 @@ namespace VortexArena.Tests;
 [Collection("GlobalState")]
 public class FilterItemHookTests : IDisposable
 {
-    public void Dispose() => MutatorActivation.DeactivateAll();
+    private readonly IEngineServices _previousServices = Api.Services;
+    private readonly IDamageSystem _previousCombat = Combat.System;
+    private readonly IPlayerPhysics _previousMovement = Movement.System;
+    private readonly bool _previousStopped = VehicleCommon.GameStopped;
+
+    public void Dispose()
+    {
+        try
+        {
+            MutatorActivation.DeactivateAll();
+        }
+        finally
+        {
+            VehicleCommon.GameStopped = _previousStopped;
+            Movement.System = _previousMovement;
+            Combat.System = _previousCombat;
+            Api.Services = _previousServices;
+        }
+    }
 
     private sealed class TestFacade : IEngineServices
     {
@@ -50,6 +68,9 @@ public class FilterItemHookTests : IDisposable
         var facade = new TestFacade();
         Api.Services = facade;
         GameRegistries.Reset();
+        // GameWorld normally publishes this each tick. This fixture drives the hooks
+        // directly, so a stopped match must not suppress BuffsMutator.OnPlayerPreThink.
+        VehicleCommon.GameStopped = false;
         StatusEffectsCatalog.RegisterAll();
         GameRegistries.Bootstrap();          // discovers the [Item] pickups + the Weapon/Mutator registries
         Combat.System = new DamageSystem();
@@ -89,9 +110,12 @@ public class FilterItemHookTests : IDisposable
         return e;
     }
 
-    [Fact]
-    public void PredictionAndServerResolveBuffsConcurrently()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PredictionAndServerResolveBuffsConcurrently(bool previousMatchStopped)
     {
+        VehicleCommon.GameStopped = previousMatchStopped;
         Boot(("g_buffs", "1"), ("g_buffs_jump_velocity", "617"));
         var prediction = Api.Entities.Spawn();
         var server = Api.Entities.Spawn();

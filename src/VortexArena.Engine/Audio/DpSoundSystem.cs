@@ -662,6 +662,18 @@ public sealed class DpSoundSystem
     }
 
     /// <summary>
+    /// Re-spatialise every active channel against the current <see cref="Settings"/> and the last known
+    /// listener without moving the listener or advancing the underwater filter. Called when volume cvars
+    /// change while no game frame is driving <see cref="Update(in DpListener, double, bool)"/> (for example
+    /// in menus or while paused) so already-playing channels mute or rescale immediately.
+    /// </summary>
+    public void RefreshVolumes()
+    {
+        lock (_lock)
+            Update(_listener, 0, _underwaterIntensity > 0f);
+    }
+
+    /// <summary>
     /// The per-frame half of S_Update: take the listener, re-spatialise every channel that has a sample,
     /// fold each static sound into the first static channel playing the same sample ("so we don't mix five
     /// torches every frame"), and move the under-water filter towards its target.

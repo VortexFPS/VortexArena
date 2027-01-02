@@ -9,6 +9,7 @@ namespace VortexArena.Common.Framework
 {
     public partial class Entity
     {
+        public Physics.LedgeMotion Ledge;
         // --- spectator free-flight (ecs/systems/sv_physics.qc) ---
 
         /// <summary>

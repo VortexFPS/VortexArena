@@ -1305,23 +1305,8 @@ public partial class ClientWorld : Node3D
     /// Map a <see cref="SoundChannel"/> value to the corresponding Godot audio bus name. Provides per-channel
     /// volume control (QC <c>snd_channel&lt;N&gt;volume</c> → dedicated buses created by <c>ClientSettings</c>).
     /// </summary>
-    private static string BusForChannel(int channel)
-    {
-        // SoundChannel enum values:
-        //   WeaponSingle=1/WeaponAuto=-1 → Weapon
-        //   Voice=2/VoiceAuto=-2          → Voice
-        //   Body=4/Player=7/Pain=6        → Player
-        //   Item=3/TriggerAuto=-3         → Ambient (SFX fallback)
-        //   Auto=0/ShotsAuto=-4           → SFX
-        return channel switch
-        {
-            1 or -1 => "Weapon",                    // WeaponSingle, WeaponAuto
-            2 or -2 => "Voice",                     // Voice, VoiceAuto
-            4 or 6 or 7 or -6 or -7 => "Player",    // Body, Pain, Player (+ PainAuto, PlayerAuto)
-            3 or -3 or MapEmitterAmbientChannel => "Ambient", // Item and map effects
-            _ => "SFX",                             // Auto (0), ShotsAuto (-4), Tuba (5), Bgm (8), etc.
-        };
-    }
+    private static string BusForChannel(int channel) =>
+        VortexArena.Engine.Audio.AudioBusVolumes.BusForChannel(channel);
 
     /// <summary>
     /// Start (or refresh, or replace) a LOOPING positional sound keyed by (<paramref name="netId"/>,
@@ -1389,6 +1374,7 @@ public partial class ClientWorld : Node3D
         var player = new AudioStreamPlayer3D
         {
             Name = $"loop_{netId}_{channel}",
+            Bus = BusForChannel(channel),
             Stream = looping,
             // Godot attenuation off — the DP linear curve is applied each frame in DriveLoopingSounds.
             AttenuationModel = AudioStreamPlayer3D.AttenuationModelEnum.Disabled,
@@ -3698,6 +3684,7 @@ public partial class ClientWorld : Node3D
         var np = new AudioStreamPlayer3D
         {
             Name = $"sfx{_audioPool.Count}",
+            Bus = "SFX",
             AttenuationModel = AudioStreamPlayer3D.AttenuationModelEnum.Disabled,
             MaxDistance = 0f,
             AttenuationFilterCutoffHz = 20500f, // disable Godot's distance low-pass (DP has none — no far muffling)

@@ -242,6 +242,7 @@ public sealed partial class NetGame : Node3D
     private ViewEffects _viewEffects = null!;   // SEAM: T4's reusable screen-effects layer, on the net play path
     private AssetLoader? _assets;
     private AssetLoader? _injectedAssets;        // shared process-lifetime loader from MenuState — persists model/sound/material/texture/shader caches across maps & servers; null (or cl_persist_asset_cache 0) → build a fresh per-match loader
+    private LedgeHand _ledgeHand = null!;
     private ViewModel _viewModel = null!;       // first-person weapon view-model (CSQC viewmodel / wepent)
     private int _equippedWeaponId = int.MinValue; // weapon id currently in the viewmodel; rebuild only on a change
     private string _equippedVmOverride = "";       // per-weapon wr_viewmodel override (Tuba note model); rebuild on change
@@ -301,6 +302,9 @@ public sealed partial class NetGame : Node3D
     // matches stock Xonotic exactly. The port's adaptive stair offset + error-comp glide is the alternative
     // (faithful 0). Reset on respawn/teleport via the same path that clears the reconciler smoothing.
     private readonly VortexArena.Net.FaithfulViewSmoothing _faithfulSmoothing = new();
+    // One for the own view and body, one for all other players: they live on different clocks.
+    private readonly VortexArena.Net.StairSmoother _stairs = new();
+    private readonly VortexArena.Net.StairProbe _stairProbe = new(Client.PlayerGround.SweepHull);
 
     // The zoom scope reticle overlay (QC crosshair.qc DrawReticle), fed each frame in _Process from the networked
     // active weapon (ClientNet.ActiveWeaponId) + the zoom/button state — the net-path twin of PlayerController's.
@@ -4049,6 +4053,8 @@ public sealed partial class NetGame : Node3D
         _viewModel.FireOutside = FireOutside;
         _render.OwnShotStart = StartShotAtGun;
         _camera.AddChild(_viewModel);
+        _ledgeHand = new LedgeHand { Name = "LedgeHand" };
+        _camera.AddChild(_ledgeHand);
         _render.ViewModel = _viewModel;
         _render.Muzzles.Source = TryGetMuzzlePose;
         _render.Projectiles.ShooterOf = ShooterOfProjectile;
@@ -4471,11 +4477,12 @@ public sealed partial class NetGame : Node3D
                 Crouched = FollowedPlayerCrouched,
             };
         }
+        (NVec3 velocity, bool onGround) = DrawnMotion(_client?.PredictedVelocity ?? default, _carrier?.OnGround ?? false);
         return new ViewModel.ViewState
         {
-            VelocityQuake = _client?.PredictedVelocity ?? default,
+            VelocityQuake = velocity,
             ViewAnglesQuake = _viewAngles,
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = onGround,
             Crouched = _carrier?.IsDucked ?? false,
         };
     }
@@ -9261,7 +9268,7 @@ public sealed partial class NetGame : Node3D
             else if (state.Kind != NetEntityKind.Generic || state.Health <= 0 || (state.TurFlags & 2) != 0
                 || !AimHulls.TryModelHull(state.Model, out mins, out maxs))
                 continue;
-            if (!_client.SampleRemote(id, time, out NVec3 origin, out _)) origin = state.Origin;
+            if (!_client.SampleRemoteHull(id, time, out NVec3 origin)) origin = state.Origin;
             _aimHulls.Add(new AimHull(origin + mins, origin + maxs));
         }
         return System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_aimHulls);
@@ -17429,6 +17436,59 @@ public sealed partial class NetGame : Node3D
     // Ordinary teleporter smoothing pulse.
     private float _lastSmoothedTeleportTime = -1f;
 
+    private bool TeleportedSinceSmoothing()
+    {
+        if (_carrier is null) return false;
+        bool teleported = _carrier.FixAngle;
+        if (_carrier.LastTeleportTime != _lastSmoothedTeleportTime)
+        {
+            _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
+            teleported |= _carrier.LastTeleportTime > 0f;
+        }
+        return teleported;
+    }
+
+    private void ConfigureStairs(VortexArena.Common.Services.ICvarService cv)
+    {
+        float time = CvarOr(cv, "cl_stairsmoothspeed", 200f) > 0f ? CvarOr(cv, "cl_stairsmooth_time", 0.22f) : 0f;
+        _stairProbe.StepHeight = CvarOr(cv, "sv_stepheight", 31f);
+        _stairs.Probe = _stairProbe;
+        _stairs.StepHeight = _stairProbe.StepHeight;
+        _client!.PlayerJumpStepHeight = CvarOr(cv, "sv_jump_stepheight", 0f);
+        _stairs.JumpStepHeight = MovementParameters.PredictionOverride?.JumpStepHeight ?? _client.PlayerJumpStepHeight;
+        _stairs.EaseTime = time;
+        _client!.PlayerStairs = time > 0f && CvarOr(cv, "cl_stairsmooth_players", 1f) != 0f ? _stairProbe : null;
+        _client.PlayerStairTime = time;
+    }
+
+    /// <summary>What to add to the height of the own view and body, so that stairs are a slope to them.</summary>
+    private float OwnStairOffset(VortexArena.Common.Services.ICvarService cv, NVec3 origin, float eye, NVec3 velocity,
+        float dt, bool dead)
+    {
+        using var scope = VortexArena.Common.Diagnostics.Prof.Sample("ng.stairs");
+        bool snap = TeleportedSinceSmoothing() || IsLocalObserving || _fullHud?.Vehicle.InVehicle == true;
+        // A corpse follows the server's steps, and the view stands still at the end of a match. Only finish the glide.
+        if (dead || _client!.MatchIntermission) _stairs.CrossWarp();
+        // Without a command for every frame, the height is that of the last tick.
+        _stairs.ClockSlack = _perFrameInput ? 0.002f : SimulationLoop.TicRate + 0.002f;
+        bool carried = _client!.PredictedOnGroundMover;
+        float offset = _stairs.Advance(new(origin, velocity, dt, _carrier?.OnGround ?? true)
+        {
+            GroundNormal = _carrier?.GroundNormal ?? default,
+            OnMover = carried || _client.LocalGroundBrushNetId != 0 || _carrier is { OnGround: true, GroundEntity.Solid: Solid.Bsp },
+            MoverRise = carried ? _client.LocalGroundVelocity.Z : 0f,
+            // The pull-up already moves continuously. A second stair glide would drag
+            // the eye and the local body below the hand planted on the lip.
+            Snap = snap || _client.PredictedLedge.Climbing,
+        });
+        return offset > 0f ? _stairProbe.UnderCeiling(origin + new NVec3(0f, 0f, eye), offset) : offset;
+    }
+
+    // The motion that goes with the drawn height. Hopping up stairs the view climbs evenly, so neither it nor the
+    // weapon may nod at every jump and landing on the way.
+    private (NVec3 Velocity, bool OnGround) DrawnMotion(NVec3 velocity, bool onGround)
+        => _stairs.Hopping ? (velocity with { Z = _stairs.DrawnRise }, false) : (velocity, onGround);
+
     private WarpFrame _viewFrame;
     private bool _levelPortalRoll;
 
@@ -17444,6 +17504,7 @@ public sealed partial class NetGame : Node3D
             && z.Linked && NVec3.DistanceSquared(z.InOrigin, _client.PredictedOrigin) < 128f * 128f);
         _client.ResetSmoothing();
         _faithfulSmoothing.CrossWarp();
+        _stairs.CrossWarp();
         _view.NotifyTeleported();
         if (_viewModel is not null && GodotObject.IsInstanceValid(_viewModel))
             _viewModel.NotifyTeleported();
@@ -18167,6 +18228,8 @@ public sealed partial class NetGame : Node3D
     {
         if (_client is null || _camera is null)
             return;
+        if (_ledgeHand.Visible) _ledgeHand.Visible = false;
+        ConfigureStairs(Api.Cvars);
         float dtSim = dt * slowmo;
         _chaseAim = null; // set again below, and only by the player's own shoulder camera
         if (_killerCam.Active && (_client.Health > 0 || _client.MatchIntermission || IsLocalObserving
@@ -18357,7 +18420,11 @@ public sealed partial class NetGame : Node3D
             forceWindow: faithfulSmoothing ? 0f : CvarOr(cv, "cl_movement_errorcompensation_force_time", 0.12f));
 
         float eyeOfsZ = _carrier?.ViewOfs.Z ?? EyeHeight;
-        if (faithfulSmoothing)
+        bool lookAhead = CvarOr(cv, "cl_stairsmooth_predict", 1f) != 0f;
+        if (!lookAhead) _stairs.Reset();
+        if (lookAhead)
+            predicted.Z += OwnStairOffset(cv, predicted, eyeOfsZ, viewVelocity, dtSim, localDead);
+        else if (faithfulSmoothing)
         {
             // Faithful stair smoothing on the predicted origin (driven by the real frame dt). The smoothed origin Z
             // feeds OriginQuake.Z. The PredictionErrorOffset above is 0 here (errorcomp forced off).
@@ -18367,13 +18434,7 @@ public sealed partial class NetGame : Node3D
             bool groundNetworkEntity = _client.LocalGroundBrushNetId != 0
                 || (onground && _carrier?.GroundEntity is { Solid: Solid.Bsp });
             // ApplyWarpFrame resets the smoother directly for map crossings.
-            bool teleported = _carrier?.FixAngle ?? false;
-            if (_carrier is not null && _carrier.LastTeleportTime != _lastSmoothedTeleportTime)
-            {
-                _lastSmoothedTeleportTime = _carrier.LastTeleportTime;
-                if (_carrier.LastTeleportTime > 0f)
-                    teleported = true;
-            }
+            bool teleported = TeleportedSinceSmoothing();
             VortexArena.Net.FaithfulViewSmoothing.Result r =
                 _faithfulSmoothing.Apply(predicted.Z, dtSim, onground, eyeOfsZ, teleported, groundNetworkEntity);
             predicted.Z = r.StairZ;
@@ -18400,10 +18461,11 @@ public sealed partial class NetGame : Node3D
 
         UpdateKillerCam(dt, localDead && !IsLocalObserving, predicted, eyeOfsZ);
 
+        (NVec3 viewMotion, bool viewOnGround) = DrawnMotion(viewVelocity, _carrier?.OnGround ?? false);
         var st = new Client.FirstPersonView.ViewState
         {
             OriginQuake = predicted,
-            VelocityQuake = viewVelocity, // zeroed while dead (see localDead above) so a corpse has no bob/sway
+            VelocityQuake = viewMotion, // zeroed while dead (see localDead above) so a corpse has no bob/sway
             // QC `view_angles += view_punchangle` (cl_player.qc): the recoil kick is added to the rendered VIEW
             // only — _viewAngles (the aim sent to the server) stays unpunched so shots still land on the crosshair.
             // Dead, the view turns to the killer instead (_viewAngles stays: the server sets it anew at respawn).
@@ -18428,7 +18490,7 @@ public sealed partial class NetGame : Node3D
             EyeHeightZ = eyeOfsZ,
             // QC IS_ONGROUND / (input_buttons & BIT(1)): drive the horizontal view-bob smooth ramp (cl_bob2, off
             // by default) and the fall-bob swing trigger (cl_bobfall 0.05 — ON in stock Xonotic: the landing dip).
-            OnGround = _carrier?.OnGround ?? false,
+            OnGround = viewOnGround,
             JumpHeld = BindTable.JumpHeld,
         };
         // QC cl_eventchase_vehicle: while seated in a vehicle the shared view engages the cockpit/chase pull-back
@@ -18464,6 +18526,10 @@ public sealed partial class NetGame : Node3D
             && _client.SpectatingNetId == 0 && !_client.MatchIntermission && !_view.InVehicle
             && _client.ActiveViewLocation is null);
         bool showLocalBody = !IsLocalObserving && (_view.ChaseActive || _client.ActiveViewLocation is not null);
+        if (_client.PredictedLedge is { Climbing: true } grip && !showLocalBody && !localDead
+            && !IsLocalObserving && _client.SpectatingNetId == 0 && !_client.MatchIntermission
+            && !_view.InVehicle && _viewModel is { Visible: true })
+            _ledgeHand.Pose(grip, _camera, _viewModel.GunAlign == 4);
         if (_entityView is not null)
         {
             // r_drawexteriormodel keeps the body in first person too, for its shadow (or, at 2, all of it).

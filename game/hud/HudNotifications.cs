@@ -530,12 +530,12 @@ public sealed class HudNotifications
         _lastAnnouncerSound = soundName;
         _lastAnnouncerTime = now;
 
-        if (stream is null)
+        if (stream is null || AnnouncerVolume <= 0.0001f)
             return;
 
         EnsureAnnouncer();
         _announcer!.Stream = stream;
-        _announcer.VolumeDb = Mathf.LinearToDb(Mathf.Clamp(AnnouncerVolume, 0.001f, 1f));
+        _announcer.VolumeDb = Mathf.LinearToDb(Mathf.Min(AnnouncerVolume, 1f));
         _announcer.Play();
     }
 
@@ -569,7 +569,7 @@ public sealed class HudNotifications
     {
         if (_announcer is not null && GodotObject.IsInstanceValid(_announcer))
             return;
-        _announcer = new AudioStreamPlayer { Name = "Announcer", Bus = "Master" };
+        _announcer = new AudioStreamPlayer { Name = "Announcer", Bus = "SFX" };
         _hud.AddChild(_announcer);
     }
 

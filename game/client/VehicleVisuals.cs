@@ -508,10 +508,11 @@ public partial class VehicleVisuals : Node3D
         var p = new AudioStreamPlayer3D
         {
             Name = name,
+            Bus = "SFX",
             Stream = looping,
             MaxDistance = 3072f,
-            VolumeDb = startVol <= 0f ? -80f : Mathf.LinearToDb(startVol),
-            Autoplay = true,
+            VolumeDb = startVol <= 0.001f ? -80f : Mathf.LinearToDb(startVol),
+            Autoplay = startVol > 0.001f,
         };
         if (!nativeLoop)
             p.Finished += () => { if (GodotObject.IsInstanceValid(p)) p.Play(); }; // keep the loop alive (WAV/other)
@@ -522,7 +523,13 @@ public partial class VehicleVisuals : Node3D
     private static void SetVol(AudioStreamPlayer3D? p, float linear)
     {
         if (p is null || !GodotObject.IsInstanceValid(p)) return;
-        p.VolumeDb = linear <= 0.001f ? -80f : Mathf.LinearToDb(Mathf.Clamp(linear, 0.001f, 1f));
+        if (linear <= 0.001f)
+        {
+            if (p.Playing) p.Stop();
+            return;
+        }
+        p.VolumeDb = Mathf.LinearToDb(Mathf.Clamp(linear, 0.001f, 1f));
+        if (!p.Playing) p.Play();
     }
 
     private void PlayOneShot(string sample)
@@ -537,7 +544,7 @@ public partial class VehicleVisuals : Node3D
         }
         AudioStream? stream = LoadStream(sample);
         if (stream is null) return;
-        var p = new AudioStreamPlayer3D { Name = "death", Stream = stream, MaxDistance = 4096f, Autoplay = true };
+        var p = new AudioStreamPlayer3D { Name = "death", Bus = "SFX", Stream = stream, MaxDistance = 4096f, Autoplay = true };
         AddChild(p);
     }
 

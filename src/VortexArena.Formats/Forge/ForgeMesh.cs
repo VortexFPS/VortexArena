@@ -648,98 +648,19 @@ public sealed class ForgeMesh
         layers[inner] = layers[inner] with { Part = part with { Faces = faces.ToArray() } };
     }
 
-    private static void SplitBody(
-        ForgeLayer skin,
-        HashSet<ushort> hide,
-        ForgeDesign d,
-        List<ForgeLayer> layers
-    )
+    // The body shows where no clothes cover it, as skin or as what is worn closest to it.
+    private void SplitBody(ForgeLayer skin, HashSet<ushort> hide, ForgeDesign d, List<ForgeLayer> layers)
     {
-        var groups = new Dictionary<string, List<int>>();
         ForgePart p = skin.Part;
         bool Hidden(int i) => hide.Contains(p.BodyIds[i]);
+        var faces = new List<int>(p.Faces.Length);
         for (int i = 0; i < p.Faces.Length; i += 3)
-        {
-            int a = p.Faces[i],
-                b = p.Faces[i + 1],
-                c = p.Faces[i + 2];
-            if (Hidden(a) && Hidden(b) && Hidden(c))
-                continue;
-            var v = (p.Points[a] + p.Points[b] + p.Points[c]) / 3;
-            float x = Math.Abs(v.X);
-            string slot = "Skin";
-            if (
-                v.Z > 9
-                && v.Z < (d.Pick("Under top") == "High collar" ? 29 : 26)
-                && x < (d.Pick("Under top") == "Long sleeve" ? 28 : 7.7)
-            )
-                slot = "Under top";
-            if (
-                v.Z <= 9
-                && v.Z
-                    > (
-                        d.Pick("Under bottom") switch
-                        {
-                            "Leggings" => -21,
-                            "Cycling" => -4,
-                            _ => 2,
-                        }
-                    )
-            )
-                slot = "Under bottom";
-            if (
-                d.Pick("Socks") != ""
-                && v.Z
-                    < (
-                        d.Pick("Socks") switch
-                        {
-                            "High" => -10,
-                            "Crew" => -15,
-                            _ => -20,
-                        }
-                    )
-            )
-                slot = "Socks";
-            if (
-                d.Pick("Markings") is { Length: > 0 } mark
-                && v.Y < 0
-                && (
-                    mark switch
-                    {
-                        "Stripe" => v.Z > 32 && Math.Abs(v.X - 1) < .45f,
-                        "Circuit" => v.Z > 30 && v.Z < 35 && Math.Abs(x - 2) < .38f,
-                        _ => Math.Abs(v.Z - 33 + x * .3f) < .56f && x > .65f,
-                    }
-                )
-            )
-                slot = "Markings";
-            if (!groups.TryGetValue(slot, out var list))
-                groups[slot] = list = [];
-            list.Add(a);
-            list.Add(b);
-            list.Add(c);
-        }
-        foreach (var (slot, faces) in groups)
-            layers.Add(new(slot, slot == "Skin" ? skin.Texture : "fabric", Compact(p, faces)));
-    }
-
-    private static ForgePart Compact(ForgePart p, List<int> faces)
-    {
-        var map = new Dictionary<int, int>();
-        foreach (int i in faces)
-            map.TryAdd(i, map.Count);
-        var keys = map.Keys;
-        return new(
-            keys.Select(i => p.Points[i]).ToArray(),
-            keys.Select(i => p.Uv[i]).ToArray(),
-            keys.SelectMany(i => p.Bones[(4 * i)..(4 * i + 4)]).ToArray(),
-            keys.SelectMany(i => p.Weights[(4 * i)..(4 * i + 4)]).ToArray(),
-            faces.Select(i => map[i]).ToArray()
-        )
-        {
-            Normals = p.Normals is { } normals ? keys.Select(i => normals[i]).ToArray() : null,
-            Tangents = p.Tangents is { } tangents ? keys.Select(i => tangents[i]).ToArray() : null,
-        };
+            if (!(Hidden(p.Faces[i]) && Hidden(p.Faces[i + 1]) && Hidden(p.Faces[i + 2])))
+                faces.AddRange(p.Faces.AsSpan(i, 3));
+        bool suit = layers.Any(l => l.Slot == "Suit");
+        bool Bare(string slot) => !(suit && slot is ("Top" or "Bottom")) && layers.All(l => l.Slot != slot);
+        foreach (var (slot, part) in ForgeLinen.Cut(p, faces, d, Bare, _stood!))
+            layers.Add(new(slot, slot == "Skin" ? skin.Texture : "fabric", part));
     }
 
     public IqmData Assemble(

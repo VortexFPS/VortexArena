@@ -617,9 +617,11 @@ public static class Inventory
     /// Port of <c>W_SwitchToOtherWeapon</c> (server/weapons/selection.qc): switch to the best weapon OTHER than
     /// the one currently held (temporarily mask it out of the owned set so <c>w_getbestweapon</c> can't pick it).
     /// </summary>
-    public static void SwitchToOtherWeapon(Entity e)
+    public static void SwitchToOtherWeapon(Entity e) => SwitchToOtherWeapon(e, CurrentWeapon(e));
+
+    /// <summary>Switch to the best weapon other than <paramref name="cur"/>, if there is a usable one.</summary>
+    public static void SwitchToOtherWeapon(Entity e, Weapon? cur)
     {
-        Weapon? cur = CurrentWeapon(e);
         Weapon? ww;
         if (cur is not null && e.OwnedWeaponSet.Has(cur))
         {

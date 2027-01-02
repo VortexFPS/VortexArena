@@ -260,7 +260,14 @@ public static class MutatorHooks
     {
         public readonly Entity Player;   // MUTATOR_ARGV_0_entity
         public readonly float TicRate;   // MUTATOR_ARGV_1_float
-        public PlayerPhysicsArgs(Entity player, float ticRate) { Player = player; TicRate = ticRate; }
+        // True on the client's own prediction, which runs a command more than once: leave sounds to the server.
+        public readonly bool Predicted;
+        public PlayerPhysicsArgs(Entity player, float ticRate, bool predicted = false)
+        {
+            Player = player;
+            TicRate = ticRate;
+            Predicted = predicted;
+        }
     }
     public static readonly HookChain<PlayerPhysicsArgs> PlayerPhysics = new();
 

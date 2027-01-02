@@ -33,6 +33,40 @@ public class ConfigInterpreterTests
         Assert.Equal(2, interp.CvarsAssigned);
     }
 
+    [Theory]
+    [InlineData("reset")]
+    [InlineData("cvar_reset")]
+    public void Reset_RestoresLockedConfigDefault_AndUnsetStillClears(string verb)
+    {
+        var cvars = new CvarService();
+        cvars.Register("sv_gravity", "800");
+        cvars.Set("sv_gravity", "730");
+        cvars.LockDefaults();
+        var interp = New(cvars);
+        interp.ExecuteLine($"sv_gravity 650; {verb} sv_gravity; {verb} absent");
+        Assert.Equal("730", cvars.GetString("sv_gravity"));
+        Assert.False(cvars.Has("absent"));
+        interp.ExecuteLine("unset sv_gravity");
+        Assert.Equal("", cvars.GetString("sv_gravity"));
+    }
+
+    [Fact]
+    public void PreloadedServerReset_MatchesDirectConfigLoad()
+    {
+        const string name = "sv_player_softcollision_pushspeed";
+        string? Read(string path) => path == ConfigLoader.ServerEntry
+            ? $"{name} 0; cvar_reset {name}; set extra first; set extra second; reset extra" : null;
+        var direct = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(direct);
+        ConfigLoader.LoadServerConfig(direct, Read);
+        var replay = new CvarService();
+        ConfigLoader.ServerConfigSnapshot.Build(Read, VortexArena.Server.Cvars.RegisterDefaultsInto).ApplyTo(replay, Read);
+        Assert.Equal("250", direct.GetString(name));
+        Assert.Equal("first", direct.GetString("extra"));
+        Assert.Equal(direct.GetString(name), replay.GetString(name));
+        Assert.Equal(direct.GetString("extra"), replay.GetString("extra"));
+    }
+
     [Fact]
     public void LineComments_BlockComments_And_TrailingComments_Are_Stripped()
     {
@@ -341,5 +375,121 @@ public class ConfigRealDataTests
         // Prove FromCvars reads the live cvar (not just its matching default): override and re-read.
         interp.ExecuteLine("set sv_maxspeed 999");
         Assert.Equal(999f, MovementParameters.FromCvars().MaxSpeed);
+    }
+
+    [Fact]
+    public void PrivateServer_And_Snapshot_Match_Menu_VotemodeRestriction()
+    {
+        if (!HaveData) return;
+
+        var menuCvars = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(menuCvars);
+        ConfigLoader.Load(menuCvars, DiskReader,
+            "commands.cfg", "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
+            ConfigLoader.VortexCommonEntry);
+
+        var serverCvars = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(serverCvars);
+        ConfigLoader.LoadServerConfig(serverCvars, DiskReader);
+
+        var snapshotCvars = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(snapshotCvars);
+        var snap = ConfigLoader.ServerConfigSnapshot.Build(DiskReader, VortexArena.Server.Cvars.RegisterDefaultsInto);
+        snap.ApplyTo(snapshotCvars, DiskReader);
+
+        var bareCvars = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(bareCvars);
+
+        string expected = menuCvars.GetString("sv_vote_command_restriction_votemode");
+        Assert.Equal(181, expected.Length);
+        Assert.Equal(expected, serverCvars.GetString("sv_vote_command_restriction_votemode"));
+        Assert.Equal(expected, snapshotCvars.GetString("sv_vote_command_restriction_votemode"));
+        Assert.Equal(expected, bareCvars.GetString("sv_vote_command_restriction_votemode"));
+    }
+
+    [Fact]
+    public void MovementCvars_And_InactiveCompatibilityHelp_SurviveFullConfigAndEngineHelpPass()
+    {
+        if (!HaveData) return;
+
+        var cvars = new CvarService();
+        VortexArena.Server.Cvars.RegisterDefaultsInto(cvars);
+        ConfigLoader.Load(cvars, DiskReader,
+            archiveHook: name => cvars.MarkArchived(name),
+            descriptionHook: (name, desc) => cvars.SetDescription(name, desc, overwrite: true),
+            "commands.cfg", "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
+            ConfigLoader.VortexCommonEntry);
+        VortexArena.Engine.Console.CvarHelpTable.Load(cvars, DiskReader);
+
+        // All five previously-absent movement cvars are present with their exact fallback values.
+        Assert.True(cvars.Has("sv_gameplayfix_nudgeoutofsolid"));
+        Assert.Equal(1f, cvars.GetFloat("sv_gameplayfix_nudgeoutofsolid"));
+        Assert.True(cvars.Has("sv_warsowbunny_airforwardaccel"));
+        Assert.Equal(1.00001f, cvars.GetFloat("sv_warsowbunny_airforwardaccel"), 5);
+        Assert.True(cvars.Has("sv_wallfriction"));
+        Assert.Equal(1f, cvars.GetFloat("sv_wallfriction"));
+        Assert.True(cvars.Has("sv_wallclip"));
+        Assert.Equal(0f, cvars.GetFloat("sv_wallclip"));
+        Assert.True(cvars.Has("sv_nostep"));
+        Assert.Equal(0f, cvars.GetFloat("sv_nostep"));
+
+        // Inactive controls and sv_slick_applygravity keep explicit no-effect labels even after xonotic-server.cfg + engine-cvar-help.txt.
+        foreach (string inactive in new[] { "sv_wallfriction", "sv_wallclip", "sv_nostep", "sv_slick_applygravity" })
+            Assert.Contains("no effect", cvars.GetDescription(inactive), System.StringComparison.OrdinalIgnoreCase);
+
+        // MoveVarsBlock capture + FromValues stays identical to MovementParameters.FromCvars.
+        var svc = new EngineServices(new CollisionWorld(), cvars);
+        Api.Services = svc;
+        MovementParameters fromCvars = MovementParameters.FromCvars();
+        float[] wire = VortexArena.Net.MoveVarsBlock.Capture(cvars);
+        MovementParameters fromWire = MovementParameters.FromValues(wire);
+        Assert.Equal(fromCvars.NudgeOutOfSolid, fromWire.NudgeOutOfSolid);
+        Assert.Equal(fromCvars.WarsowBunnyAirForwardAccel, fromWire.WarsowBunnyAirForwardAccel, 5);
+        Assert.Equal(fromCvars.WallFriction, fromWire.WallFriction);
+        Assert.Equal(fromCvars.WallClip, fromWire.WallClip);
+        Assert.Equal(fromCvars.NoStep, fromWire.NoStep);
+        Assert.Equal(fromCvars.SlickApplyGravity, fromWire.SlickApplyGravity);
+    }
+
+    [Fact]
+    public void Registered_GameRules_And_AdminCvars_PreserveEmptyLimitInheritance()
+    {
+        var svc = new EngineServices(new CollisionWorld());
+        Api.Services = svc;
+        VortexArena.Server.Cvars.RegisterDefaults();
+
+        // Empty g_dmlimit / g_duellimit inherit fraglimit; explicit 0 means unlimited.
+        Assert.True(svc.CvarsImpl.Has("g_dmlimit"));
+        Assert.True(svc.CvarsImpl.Has("g_duellimit"));
+        Assert.Equal("", svc.CvarsImpl.GetString("g_dmlimit"));
+        Assert.Equal("", svc.CvarsImpl.GetString("g_duellimit"));
+
+        svc.CvarsImpl.Set("fraglimit", "25");
+        var dm = new VortexArena.Common.Gameplay.Deathmatch();
+        var duel = new VortexArena.Common.Gameplay.Duel();
+        Assert.Equal(25f, dm.FragLimit);
+        Assert.Equal(25f, duel.FragLimit);
+
+        svc.CvarsImpl.Set("g_dmlimit", "0");
+        svc.CvarsImpl.Set("g_duellimit", "0");
+        Assert.Equal(0f, dm.FragLimit);
+        Assert.Equal(0f, duel.FragLimit);
+
+        // Key game-rule and admin cvars are registered and carry searchable help.
+        string[] expectedNames =
+        {
+            "sv_adminnick", "g_playerstats_gametype", "sv_warpzone_trace",
+            "g_invasion_rounds", "g_race_respawn_delay",
+            "g_kick_teamkiller_severity", "g_kick_teamkiller_bantime",
+            "g_start_items", "g_balance_blaster_primary_ammo", "g_debug_items_start_unavailable",
+            "g_weapon_overkill_rpc_weaponstart", "g_weapon_overkill_hmg_weaponstart",
+            "g_mapinfo_q3compat", "sv_mapformat_is_quake3",
+        };
+        foreach (string name in expectedNames)
+        {
+            Assert.True(svc.CvarsImpl.Has(name), $"expected {name} to be registered");
+            Assert.False(string.IsNullOrWhiteSpace(svc.CvarsImpl.GetDescription(name)),
+                $"expected {name} to have help text");
+        }
     }
 }

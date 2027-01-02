@@ -74,6 +74,7 @@ public sealed partial class SettingsPage
         S.Group("Menu"),
         S.Choice("Menu background", Stage.MenuStage.QualityCvar, "The battle behind this menu. Still pictures cost nothing. The others draw it live, with more light and shadow the higher they are.",
             ("Still pictures", "0"), ("Low", "1"), ("Medium", "2"), ("High", "3")),
+        S.Toggle("Full-resolution menu", Stage.MenuStage.FullResolutionCvar, "Draws the scene behind the menu, and the player standing in it, at your screen's own resolution. Off lets the Low background draw fewer pixels and enlarge them, which is faster and softer. Medium and High are always full resolution.").If(Stage.MenuStage.QualityCvar),
         S.Toggle("Keep 3D menu loaded in matches", "menu_stage_keep_warm", "The menu is there at once when a match ends, for about 500 MB of video memory during it. Off frees that memory and loads the menu again afterwards.").If(Stage.MenuStage.QualityCvar),
     };
 

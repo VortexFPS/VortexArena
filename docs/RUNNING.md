@@ -209,6 +209,7 @@ The picker reads geometry from the selected file. Textures and models still come
 | `menu_style` | `vortex` (default), or `classic` for Xonotic's fan of dialogs. Run `menu_restart` after changing it in the console |
 | `menu_size` | How large the Vortex menu is drawn, in percent: `85` large, `75` medium (default), `65` small |
 | `cl_menu_stage_quality` | The battle scene behind the menu: `0` still pictures, `1` low, `2` medium (default), `3` high |
+| `cl_menu_full_resolution` | `1` draws that scene at the screen's own resolution at every quality. `0` (default) lets `low` draw 77% of the width and height and enlarge the picture; `medium` and `high` are always full resolution. Also in **Settings → Video → Full-resolution menu** |
 | `menu_stage_keep_warm` | `1` (default) keeps that scene in memory during a match, paused, so the menu is there at once when the match ends. `0` frees its video memory (about half a gigabyte at medium quality) and loads it again afterwards |
 | `cl_menu_maxfps` | The highest frame rate while that scene is up: `120` by default, `0` for no limit of its own. `cl_maxfps` applies as well, and a match is not affected |
 

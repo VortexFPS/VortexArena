@@ -33,6 +33,26 @@ public class ServerClientCommandsTests
         => new() { NetName = name, Flags = EntFlags.Client, PlayerId = 1 };
 
     [Fact]
+    public void ServerConsole_CanTuneAndResetPushSpeed_ButAPlayerCannot()
+    {
+        const string name = "sv_player_softcollision_pushspeed";
+        var world = new GameWorld(new CollisionWorld())
+        {
+            ConfigReader = path => path == "vortex-common.cfg" ? "set sv_gravity 730" : null
+        };
+        world.Boot("dm", applyStartupOverrides: c => c.Set("sv_gravity", "600"));
+        Assert.Contains("250", world.Commands.Execute(name, isServerConsole: true).Output);
+        world.Commands.Execute($"{name} 100", isServerConsole: true);
+        world.Commands.Execute($"cvar_reset {name}", isServerConsole: false, caller: NewCaller());
+        Assert.Equal("100", Cvars.String(name));
+        world.Commands.Execute($"cvar_reset {name}", isServerConsole: true);
+        Assert.Equal("250", Cvars.String(name));
+        Assert.Equal("600", Cvars.String("sv_gravity"));
+        world.Commands.Execute("cvar_reset sv_gravity", isServerConsole: true);
+        Assert.Equal("730", Cvars.String("sv_gravity"));
+    }
+
+    [Fact]
     public void HereCrosshair_PublishesVisibleMarkerAndDirectedBotGoal()
     {
         var world = NewWorld();

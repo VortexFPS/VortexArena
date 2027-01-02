@@ -835,7 +835,7 @@ public partial class ShowNamesLayer : Control
             screen = GetViewportRect().Size * 0.5f;
             return false;
         }
-        screen = cam.UnprojectPosition(g);
+        screen = ViewMirror.Unproject(cam, g);
         return float.IsFinite(screen.X) && float.IsFinite(screen.Y);
     }
 

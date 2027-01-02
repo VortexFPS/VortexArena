@@ -148,7 +148,7 @@ public sealed class DodgingMutator : MutatorBase
     private bool OnPlayerPhysics(ref MutatorHooks.PlayerPhysicsArgs args)
     {
         CheckPressedKeys(args.Player);
-        PMDodging(args.Player, args.TicRate);
+        PMDodging(args.Player, args.TicRate, args.Predicted);
         return false;
     }
 
@@ -352,7 +352,7 @@ public sealed class DodgingMutator : MutatorBase
     }
 
     // void PM_dodging(entity this)
-    private void PMDodging(Entity player, float ticRate)
+    private void PMDodging(Entity player, float ticRate, bool predicted)
     {
         if (player.DodgingAction == 0f) return;
 
@@ -386,7 +386,7 @@ public sealed class DodgingMutator : MutatorBase
             player.Flags &= ~EntFlags.OnGround; // QC UNSET_ONGROUND
             player.Velocity += UpSpeed * up;
             // QC: if autocvar_sv_dodging_sound, PlayerSound(playersound_jump). (The sound is gated by the cvar.)
-            if (Api.Services is not null && Api.Cvars.GetFloat("sv_dodging_sound") != 0f)
+            if (!predicted && Api.Services is not null && Api.Cvars.GetFloat("sv_dodging_sound") != 0f)
                 Api.Sound.Play(player, SoundChannel.Body, "player/jump.wav");
             // QC also calls animdecide_setaction(this, ANIMACTION_JUMP, true) UNCONDITIONALLY here (outside the
             // sound guard). In Base, ANIMACTION_JUMP = -1 sets anim_lower_action on the server entity, but

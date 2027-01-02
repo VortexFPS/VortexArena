@@ -432,6 +432,82 @@ public class PlayerForgeTests
     }
 
     [Fact]
+    public void ABorrowedPieceShowsItsOwnPaintAndTakesItsOwnColour()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var d = catalog.Presets["Cipher"].Copy();
+        string red = ForgeLook.Factory(catalog.Kits, d, "Shins")!;
+        d.Parts["Shins"] = "drifter";
+        string khaki = ForgeLook.Factory(catalog.Kits, d, "Shins")!;
+        Assert.NotEqual(red, khaki);
+        Assert.Equal(red, ForgeLook.Factory(catalog.Kits, d, "Thighs"));
+        d.Dye("Shins", "20c020");
+        Assert.Equal(khaki, ForgeLook.Factory(catalog.Kits, d, "Shins"));
+        Vector3 Coat(string slot) =>
+            ForgeLook.Inks(catalog.Kits[d.Parts[slot]], d, slot)[Array.IndexOf(ForgeLook.Materials, "coat")].Color;
+        Assert.True(Coat("Shins").Y > 5 * Coat("Shins").X);
+        Assert.False(Coat("Thighs").Y > Coat("Thighs").X);
+        Assert.Null(ForgeLook.Factory(catalog.Kits, d, "Coat"));
+        Assert.Null(ForgeLook.Factory(catalog.Kits, catalog.Presets[ForgeCatalog.Civilian], "Top"));
+    }
+
+    [Fact]
+    public void UnderwearIsAGarmentWithStrapsAndEvenHems()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var forge = new ForgeMesh(files);
+        var d = catalog.Presets[ForgeCatalog.Civilian].Copy();
+        Assert.Equal("shoes05", d.Pick("Shoes"));
+        foreach (string slot in new[] { "Top", "Bottom", "Shoes", "Socks" })
+            d.Parts.Remove(slot);
+        var layers = forge.Dress(d);
+        var top = layers.Single(l => l.Slot == "Under top").Part;
+        var shorts = layers.Single(l => l.Slot == "Under bottom").Part;
+        var skin = layers.Single(l => l.Slot == "Skin").Part;
+        Assert.True(top.Points.Max(p => p.Z) > 27, "no straps");
+        // They meet all around the waist, and nothing of the body shows between them.
+        Assert.InRange(top.Points.Min(p => p.Z) - shorts.Points.Max(p => p.Z), -.6f, .6f);
+        for (int i = 0; i < skin.Faces.Length; i += 3)
+        {
+            var c = (skin.Points[skin.Faces[i]] + skin.Points[skin.Faces[i + 1]] + skin.Points[skin.Faces[i + 2]]) / 3;
+            Assert.False(Math.Abs(c.X) < 5 && c.Z is > 3 and < 19, "bare at " + c);
+        }
+        foreach (var part in new[] { top, shorts, skin })
+        {
+            Assert.All(part.Points, p => Assert.True(float.IsFinite(p.LengthSquared())));
+            Assert.All(part.Weights.Chunk(4), w => Assert.Equal(255, w.Sum(b => b)));
+        }
+    }
+
+    [Fact]
+    public void StubbleGrowsOnTheHeadOnly()
+    {
+        using var files = Files();
+        var body = ForgePart.Read(files.ReadBytes("forge/human.vxp"), new ForgeMesh(files).Rig.Joints.Length);
+        int head = 0;
+        for (int i = 0; i < body.Points.Length; i++)
+        {
+            if (!ForgeLook.Head(body.Uv[i].X, body.Uv[i].Y))
+                continue;
+            head++;
+            Assert.True(body.Points[i].Z > 30 && Math.Abs(body.Points[i].X) < 4, "not on the head: " + body.Points[i]);
+        }
+        Assert.InRange(head, 3000, 3400);
+    }
+
+    [Fact]
+    public void ThingsThatLookAlikeAreOfferedOnce()
+    {
+        using var files = Files();
+        var wardrobe = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, List<string[]>>>(files.ReadBytes("forge/wardrobe.json"))!;
+        string[] jeans = wardrobe["Bottom"].Where(i => i[0].StartsWith("male_casualsuit")).Where(i => !ForgeCatalog.Twin(i)).Select(i => i[0]).ToArray();
+        Assert.Contains("male_casualsuit06__bottom", jeans);
+        Assert.DoesNotContain("male_casualsuit03__bottom", jeans);
+    }
+
+    [Fact]
     public void PeopleWearAnOutfitOfTheRosterInTheirOwnColours()
     {
         using var files = Files();
@@ -454,6 +530,7 @@ public class PlayerForgeTests
         using var files = Files();
         var catalog = new ForgeCatalog(files);
         var d = catalog.Presets["Meridian"].Copy();
+        d.Parts["Team coverage"] = ForgeLook.Classic;
         Assert.Equal((4, 4, 3, 2, 1), Teams("Chest"));
         d.Team.Remove("Panels");
         Assert.Equal((0, 0, 0, 2, 1), Teams("Chest"));
@@ -477,6 +554,59 @@ public class PlayerForgeTests
                 Ink(inks, "glow").Team
             );
         }
+    }
+
+    [Fact]
+    public void TeamSchemesGiveWholePiecesOneTone()
+    {
+        using var files = Files();
+        var catalog = new ForgeCatalog(files);
+        var d = catalog.Presets["Meridian"].Copy();
+        Assert.Equal(ForgeLook.Coverages.Select(c => c.Name), catalog.Items["Team coverage"].Select(x => x[0]));
+        string[] own = ["skin", "hair", "eye", "iris", "glow", "void", "print"];
+        var shown = new Dictionary<string, (int Inks, float Light)>();
+        foreach (var (name, _) in ForgeLook.Coverages)
+        {
+            catalog.Select(d, "Team coverage", name);
+            Assert.Equal(name, ForgeLook.Coverage(catalog.Decode(d.Encode())));
+            foreach (string slot in ForgeKit.Slots.Append("Undersuit"))
+            {
+                var inks = ForgeLook.Inks(catalog.Kits["meridian"], d, slot);
+                // A plate is never half in one tone and half in another: that is what made a team look scattered.
+                Assert.Equal(Ink(inks, "coat").Band, Ink(inks, "mark").Band);
+                Assert.All(own, m => Assert.Equal(0, Ink(inks, m).Band));
+                // Bare metal keeps a figure from becoming one flat blot, whatever the team.
+                Assert.Equal(name == ForgeLook.Classic ? 0 : 1, Ink(inks, "metal").Band);
+                var (count, light) = shown.GetValueOrDefault(name);
+                var team = inks.Where(i => i.Band > 1).ToArray();
+                shown[name] = (count + team.Length, light + team.Sum(i => ForgeLook.Level(i.Band)));
+            }
+        }
+        Assert.Equal(0, shown[ForgeLook.Classic].Inks);
+        foreach (var (less, more) in new[] { ("Plates", "Bold"), ("Bold", "Full") })
+            Assert.True(shown[less].Inks <= shown[more].Inks && shown[less].Light < shown[more].Light, more);
+        // Three tones color more of the figure than one does, with less light.
+        Assert.True(shown["Three-tone"].Inks > shown["Plates"].Inks && shown["Three-tone"].Light < shown["Bold"].Light);
+        // Without the panels' signal nobody asked for a scheme.
+        d.Team.Remove("Panels");
+        Assert.All(ForgeLook.Inks(catalog.Kits["meridian"], d, "Chest"), i => Assert.Equal(0, i.Band));
+        Assert.Equal("Three-tone", ForgeLook.Coverage(new ForgeDesign()));
+        foreach (var (name, _) in ForgeLook.Coverages)
+            Assert.Equal(name == ForgeLook.Classic ? 0 : 4, ForgeLook.Worn(name, "Top"));
+        Assert.Equal(0, ForgeLook.Worn("Full", "Hair"));
+    }
+
+    [Fact]
+    public void ThreeTonesRunFromTheHeadDown()
+    {
+        Assert.Equal(4, ForgeLook.Band("Three-tone", "coat", "Helmet"));
+        Assert.Equal(4, ForgeLook.Band("Three-tone", "coat3", "Helmet"));
+        Assert.Equal(4, ForgeLook.Band("Three-tone", "coat", "Chest"));
+        Assert.Equal(2, ForgeLook.Band("Three-tone", "coat3", "Chest"));
+        Assert.Equal(3, ForgeLook.Band("Three-tone", "coat", "Thighs"));
+        Assert.Equal(2, ForgeLook.Band("Three-tone", "suit", "Undersuit"));
+        Assert.Equal(2, ForgeLook.Band("Three-tone", "nylon", "Waist"));
+        Assert.Equal(1, ForgeLook.Band("Three-tone", "metal", "Waist"));
     }
 
     private static ForgeInk Ink(ForgeInk[] inks, string material) =>

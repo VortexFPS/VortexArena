@@ -1764,6 +1764,7 @@ public sealed partial class TrainingEnv
         st.SwitchWeaponId = w.SwitchId;
         st.SwitchingWeaponId = w.SwitchId;
         st.State = (WeaponFireState)w.SlotState;
+        st.ClearAttackFinished();
         st.AttackFinished = w.AttackReadyIn > 0f ? now + w.AttackReadyIn : 0f;
         st.Reloading = w.Reloading;
 

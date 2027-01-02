@@ -367,6 +367,8 @@ public sealed partial class ServerNet : IDisposable
         public uint LastMoveVarsHash;
         /// <summary>Hash of the weapon settings this client last received (<see cref="WeaponBalanceBlock"/>); 0 = none.</summary>
         public uint LastWeaponBalanceHash;
+        /// <summary>Which version of the wall-jump, dodge and multijump settings this client last received; 0 = none.</summary>
+        public int LastMovementMutators;
 
         /// <summary>The hash of the preset-RESOLVED movevar vector last sent to this client (v7, T54 —
         /// g_physics_clientselect). 0 = no per-client override outstanding; when a peer's resolved physics stops
@@ -1059,6 +1061,7 @@ public sealed partial class ServerNet : IDisposable
         SendChangedServerFlags();
         SendChangedWeather();
         SendChangedWeaponBalance();
+        SendChangedMovementMutators();
         SendDamageNumbers();
         SendScoreboardIgnores();
         SendMinigameState(); // [T38] push per-peer minigame session snapshots (reliable channel)
@@ -2521,6 +2524,32 @@ public sealed partial class ServerNet : IDisposable
             _scratchWriter.Reset();
             _scratchWriter.WriteByte((byte)NetControl.WeaponBalance);
             _scratchWriter.WriteBytes(_weaponBalancePacked);
+            SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
+        }
+    }
+
+    private readonly float[] _movementMutators = new float[MovementMutatorBlock.Count];
+    private int _movementMutatorsVersion;
+
+    /// <summary>Send the wall-jump, dodge and multijump settings to every client whose copy is missing or out of date.</summary>
+    private void SendChangedMovementMutators()
+    {
+        System.Span<float> now = stackalloc float[MovementMutatorBlock.Count];
+        MovementMutatorBlock.Capture(now);
+        if (_movementMutatorsVersion == 0 || !now.SequenceEqual(_movementMutators))
+        {
+            now.CopyTo(_movementMutators);
+            _movementMutatorsVersion++;
+        }
+
+        foreach (PeerState peer in _peers.Values)
+        {
+            if (!peer.Accepted || peer.LastMovementMutators == _movementMutatorsVersion)
+                continue;
+            peer.LastMovementMutators = _movementMutatorsVersion;
+            _scratchWriter.Reset();
+            _scratchWriter.WriteByte((byte)NetControl.MovementMutators);
+            MovementMutatorBlock.Write(_scratchWriter, _movementMutators);
             SendPacket(peer.PeerId, _scratchWriter.WrittenSpan, reliable: true);
         }
     }

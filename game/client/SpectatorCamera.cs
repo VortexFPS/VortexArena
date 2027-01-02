@@ -59,7 +59,7 @@ public sealed partial class SpectatorCamera : Camera3D
             float s = Api.Services is not null ? Api.Cvars.GetFloat("sensitivity") : 0f;
             float sens = s > 0f ? s * 0.025f : 0.15f;
             float pitchSign = Api.Services is not null && Api.Cvars.GetFloat("m_pitch") < 0f ? -1f : 1f;
-            _lookYaw -= motion.Relative.X * sens;
+            _lookYaw -= motion.Relative.X * sens * ViewMirror.Sign;
             _lookPitch += motion.Relative.Y * sens * pitchSign;
         }
 
@@ -117,7 +117,7 @@ public sealed partial class SpectatorCamera : Camera3D
             up = -1f;
         return new CameraInput(pitch, yaw,
             Math.Clamp(BindTable.Forward, -1f, 1f),
-            Math.Clamp(BindTable.Side, -1f, 1f),
+            Math.Clamp(BindTable.Side, -1f, 1f) * ViewMirror.Sign,
             up,
             fast,
             true);

@@ -300,7 +300,7 @@ public partial class DamageTextLayer : Control
     private bool ProjectedOnScreen(Vector3 worldG)
     {
         if (Camera is null || Camera.IsPositionBehind(worldG)) return false;
-        Vector2 p = Camera.UnprojectPosition(worldG);
+        Vector2 p = ViewMirror.Unproject(Camera, worldG);
         Vector2 v = ViewportSize();
         return p.X >= 0f && p.Y >= 0f && p.X <= v.X && p.Y <= v.Y;
     }
@@ -357,7 +357,7 @@ public partial class DamageTextLayer : Control
                 Vector3 worldPosM = it.WorldPos
                     + (wo.X * forward + wo.Y * right + wo.Z * up) * 0.0254f;
                 if (Camera.IsPositionBehind(worldPosM)) continue;
-                Vector2 projected = Camera.UnprojectPosition(worldPosM);
+                Vector2 projected = ViewMirror.Unproject(Camera, worldPosM);
                 pos = projected + new Vector2(cfg.VelocityScreen.X, cfg.VelocityScreen.Y) * since
                     + new Vector2(cfg.OffsetScreen.X, cfg.OffsetScreen.Y);
             }

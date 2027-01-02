@@ -126,5 +126,5 @@ public sealed partial class DamageEdgeOverlay : CanvasLayer
     private static Shader ShaderFor(DamageEdgeStyle style)
         => s_shaders[(int)style] ??= new Shader { Code = DamageEdgeShader.Code(style) };
 
-    private static Vector4 V(System.Numerics.Vector4 v) => new(v.X, v.Y, v.Z, v.W);
+    private static Vector4 V(System.Numerics.Vector4 v) => new(v.X * ViewMirror.Sign, v.Y, v.Z, v.W);
 }

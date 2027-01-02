@@ -15,6 +15,10 @@ namespace VortexArena.Game.Menu.Stage;
 public sealed partial class MenuStage
 {
     public const string QualityCvar = "cl_menu_stage_quality";
+
+    /// <summary>1 draws the scene at the screen's own resolution at every quality. Without it Low draws 77% of the
+    /// width and height and enlarges that, which shows as softness on models and edges.</summary>
+    public const string FullResolutionCvar = "cl_menu_full_resolution";
     public const int Still = 0, Low = 1, Medium = 2, High = 3;
 
     private readonly List<Light3D> _shadowLamps = new();
@@ -33,6 +37,9 @@ public sealed partial class MenuStage
         Viewport.Scaling3DModeEnum Mode, bool Disable3D)? s_before;
 
     private static int s_live;                      // the quality the live scene was last set to
+
+    private static bool FullResolution => MenuState.Cvars.GetFloat(FullResolutionCvar) != 0f;
+    private bool _full;
 
     private static int WantedQuality => Mathf.Clamp((int)MenuState.Cvars.GetFloat(QualityCvar), Still, High);
 
@@ -94,8 +101,7 @@ public sealed partial class MenuStage
         vp.UseTaa = q >= Medium;
         vp.ScreenSpaceAA = q == Low ? Viewport.ScreenSpaceAAEnum.Fxaa : Viewport.ScreenSpaceAAEnum.Disabled;
         vp.PositionalShadowAtlasSize = q == Low ? 2048 : 4096;
-        vp.Scaling3DMode = q == Low ? Viewport.Scaling3DModeEnum.Fsr : Viewport.Scaling3DModeEnum.Bilinear;
-        vp.Scaling3DScale = q == Low ? 0.77f : 1f;
+        SetResolution(vp, q);
 
         env.SsrEnabled = q >= Medium;
         env.SsrMaxSteps = q == High ? 96 : 40;
@@ -104,6 +110,21 @@ public sealed partial class MenuStage
         env.VolumetricFogEnabled = q >= Medium && _def.Fog > 0f;
         // Low swaps the lit haze for plain distance fog, so the far wall still sits back.
         env.FogEnabled = q == Low && _def.Fog > 0f;
+    }
+
+    private void SetResolution(Viewport vp, int q)
+    {
+        _full = FullResolution;
+        bool small = q == Low && !_full;
+        vp.Scaling3DMode = small ? Viewport.Scaling3DModeEnum.Fsr : Viewport.Scaling3DModeEnum.Bilinear;
+        vp.Scaling3DScale = small ? 0.77f : 1f;
+    }
+
+    /// <summary>The setting can change while the scene is up. Nothing is loaded for it, so it shows at once.</summary>
+    private void FollowResolution()
+    {
+        if (_quality > Still && _env is not null && FullResolution != _full)
+            SetResolution(GetViewport(), _quality);
     }
 
     /// <summary>Set the anti-aliasing of the world (vid_samples). The scene never uses more than its quality is

@@ -429,7 +429,7 @@ public sealed class Minelayer : Weapon
     // W_MineLayer_Explode/DoRemoteExplode tail (minelayer.qc:80-92, :122-134): after the last mine's blast, if the
     // owner still wields the Mine Layer and the rocket resource is now depleted (and not IT_UNLIMITED_AMMO), force a
     // switch to the best other owned weapon. SwitchToOtherWeapon (WeaponFireGate) ports w_getbestweapon + the
-    // ATTACK_FINISHED/m_switchweapon assignment.
+    // m_switchweapon assignment.
     private void ForceSwitchIfOutOfAmmo(Entity? owner)
     {
         if (owner is null || owner.IsFreed) return;
@@ -439,8 +439,10 @@ public sealed class Minelayer : Weapon
         for (int i = 0; i < MutatorConstants.MaxWeaponSlots; ++i)
         {
             var slot = new WeaponSlot(i);
-            if (owner.WeaponState(slot).CurrentWeaponId == RegistryId)
+            WeaponSlotState st = owner.WeaponState(slot);
+            if (st.CurrentWeaponId == RegistryId)
             {
+                st.AttackFinished = WeaponTime.Now(owner);
                 SwitchToOtherWeapon(owner, slot);
                 return;
             }

@@ -27,6 +27,7 @@ public class NetControlIdTests
         ["VortexArena.Net.Relay.RelayTimelineWire.Control"] = RelayTimelineWire.Control,
         ["VortexArena.Net.ModeHud.Control"] = ModeHud.Control,
         ["VortexArena.Net.MapPackageWire.Control"] = MapPackageWire.Control,
+        ["VortexArena.Net.MovementMutatorBlock.Control"] = MovementMutatorBlock.Control,
     };
 
     [Fact]

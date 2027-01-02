@@ -16,7 +16,7 @@
 > convention changes. The scanner reads `src/` and `game/` (`.cs` only), skips
 > `.claude/`, `.godot/`, `obj/`, `bin/`, and the worktree copies.
 
-As of the last run: **4477 distinct cvars**. The count is high because the weapon /
+As of the last run: **4479 distinct cvars**. The count is high because the weapon /
 monster / turret / vehicle **balance** corpus (`g_balance_*`, `g_monsters_*`, …) is
 read by the gameplay code as string literals (e.g.
 [`Vortex.cs`](../../src/VortexArena.Common/Gameplay/Weapons/Vortex.cs),
@@ -37,11 +37,43 @@ cvars are merely *read* through one facade (`Api.Cvars` / the `Cvars.*` helpers 
 | ~30 per-subsystem `RegisterDefaults` | every HUD panel, `crosshair_*`, vignette, reticle, chat, frame-profiler, … |
 | read-only (no registration) | the balance corpus + many `sv_*` movement tunables — values come from `.cfg` or `MovementParameters` fallbacks |
 
-**3249 of the 4467 are read but never registered in C#.** Most are intentional (the
-balance corpus and the per-tick `sv_*` movement tunables, whose single source of
-truth is [`MovementParameters.FromCvars`](../../src/VortexArena.Common/Physics/MovementParameters.cs)
-fallbacks + the shipped cfgs). `--show-rejects` and the "read but never registered"
-list in the text report are the audit tools for finding genuinely *invisible* ones.
+**The scanner found no direct C# registration for 3209 of 4478 names.** The
+`unregistered` label below describes that source scan. Shipped configs also define
+cvars, and registrations in loops or through constants can escape the scan. Some
+matches are commands or compatibility names. Run `cvar_orphans` after exercising
+a feature to see names actually read while absent and still missing from that
+console's store. A threaded server can have a separate store.
+
+## Soft player collision
+
+| Server cvar | Default | Effect |
+|---|---|---|
+| `sv_player_softcollision` | `1` | Players can pass through each other. Set to `0` for solid blocking. The server sends this switch to predicting clients. |
+| `sv_player_softcollision_pushspeed` | `250` | Total horizontal separation in units per second while bodies overlap. Two movable players each get half. Set to `0` to pass through with no push. |
+| `sv_player_softcollision_slowdown` | `0` | Fraction of horizontal speed above running pace trimmed once per direct pass through another player (`0` = off, `0.1` = trim 10%; scaled down for shoulder brushes, leaves stationary players and jump height untouched). |
+
+The [server](../../src/VortexArena.Common/Physics/PlayerSeparation.cs) runs both
+passes after movement each tick, independently of each other. Push speed moves
+overlapping players apart positionally without changing velocity; slowdown trims
+excess horizontal speed above running pace once per crossing (e.g. at `0.1` and
+a `360` running pace, `900` becomes `846` and `500` becomes `486`). In the host
+console, use `search horizontal separation` to find push speed,
+`sv_player_softcollision_pushspeed 100` to try a gentler push,
+`sv_player_softcollision_slowdown 0.1` to enable high-speed pass slowdown, and
+`cvar_reset <name>` to restore defaults. Put persistent server overrides in
+`server.cfg`.
+
+## Inactive movement compatibility cvars
+
+Four replicated movement cvars are registered and carried in
+[`MoveVarsBlock`](../../src/VortexArena.Net/MoveVarsBlock.cs) for upstream and
+wire compatibility, but currently have **no effect** in Vortex Arena player
+physics ([`PlayerPhysics.cs`](../../src/VortexArena.Common/Physics/PlayerPhysics.cs)):
+
+- `sv_slick_applygravity` (`0`) — replicated to clients, but player physics currently fixes slick gravity to off (`PlayerPhysics.SlickApplyGravity`); changing this cvar in the console does not alter sliding on slick surfaces.
+- `sv_wallfriction` (`1`) — matches DarkPlaces' default; the wall-friction routine is a no-op, matching upstream Xonotic.
+- `sv_wallclip` (`0`) — replicated for compatibility; no active movement consumer.
+- `sv_nostep` (`0`) — replicated for compatibility; no active movement consumer.
 
 ## Persistence (`~/XonData/config.cfg`)
 
@@ -75,9 +107,9 @@ are both normal; see [Cross-boundary cvars](#cross-boundary-cvars).
 | Prefix | Meaning / should-mean | Authority | Count | Example |
 |---|---|---|---|---|
 | `g_` | **Gameplay logic** — match rules, balance, mutators, items/powerups, bans, chat policy, maplist | Server | 1797 | `g_balance_*`, `g_instagib`, `g_maplist`, `g_friendlyfire` |
-| `cl_` | **Client settings / preferences / feel** | Client | 693 | `cl_particles`, `cl_zoomfactor`, `cl_weaponpriority` |
+| `cl_` | **Client settings / preferences / feel** | Client | 694 | `cl_particles`, `cl_zoomfactor`, `cl_weaponpriority` |
 | `r_` | Renderer | Client | 477 | `r_drawparticles_*`, `r_map_tint`, `r_weather` |
-| `sv_` | **Server settings + movement physics** | Server | 361 | `sv_gravity`, `sv_maxspeed`, `sv_vote_*` |
+| `sv_` | **Server settings + movement physics** | Server | 362 | `sv_gravity`, `sv_maxspeed`, `sv_vote_*` |
 | `hud_panel_` | Per-panel HUD layout/behaviour (`hud_panel_<id>_*`) | Client | 242 | `hud_panel_physics_speed_max` |
 | `hud_` | Global HUD config (skin, dock, colorset, progressbars) | Client | 96 | `hud_skin`, `hud_progressbar_alpha` |
 | `snd_` | Sound mixer / spatialization | Client | 82 | `snd_channel0volume`, `snd_attenuation_exponent` |
@@ -92,7 +124,7 @@ are both normal; see [Cross-boundary cvars](#cross-boundary-cvars).
 | `vid_` | Video / display mode | Client | 37 | `vid_fullscreen`, `vid_vsync` |
 | `net_` | Networking | Both | 35 | `net_slist_pause` |
 | `m_` | Mouse input | Client | 25 | `m_pitch` |
-| `_`-leading | **Private / internal / transient** — set by code, not user-facing | Either | 24 | `_cl_name`, `_hud_configure`, `_campaign_index` |
+| `_`-leading | **Private / internal / transient** — set by code, not user-facing | Either | 32 | `_cl_name`, `_hud_configure`, `_campaign_index` |
 | `con_` | Console (chat overlay) | Client | 32 | `con_chatsize` |
 | `prvm_` | QuakeC VM | Engine | 20 | `prvm_language` |
 | `sys_` | System / OS | Client | 14 | `sys_priority_boost` |
@@ -225,7 +257,7 @@ that go with it, is in [docs/CONSOLE.md](../CONSOLE.md).
 
 ## Full inventory
 
-_Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
+_Generated by `python tools/find-cvars.py` - 4479 distinct cvars._
 
 ### `g_` (1797)
 
@@ -288,7 +320,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_balance_armor_rotlinear`
 - `g_balance_armor_rotstable`
 - `g_balance_armor_start`
-- `g_balance_blaster_primary_ammo`  _( unregistered )_
+- `g_balance_blaster_primary_ammo`
 - `g_balance_blaster_primary_animtime`  _( unregistered )_
 - `g_balance_blaster_primary_damage`  _( unregistered )_
 - `g_balance_blaster_primary_delay`  _( unregistered )_
@@ -1155,9 +1187,9 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_cts_selfdamage`  _( unregistered )_
 - `g_cts_send_rankings_cnt`  _( unregistered )_
 - `g_debug_bot_commands`  _( unregistered )_
-- `g_debug_items_start_unavailable`  _( unregistered )_
+- `g_debug_items_start_unavailable`
 - `g_dm`  _( unregistered )_
-- `g_dmlimit`  _( unregistered )_
+- `g_dmlimit`
 - `g_dodging`  _( unregistered, cross-boundary )_
 - `g_domination`  _( unregistered )_
 - `g_domination_default_teams`  _( unregistered )_
@@ -1175,7 +1207,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_duel`  _( unregistered )_
 - `g_duel_not_dm_maps`  _( unregistered )_
 - `g_duel_with_powerups`  _( unregistered )_
-- `g_duellimit`  _( unregistered )_
+- `g_duellimit`
 - `g_dynamic_handicap`  _( unregistered )_
 - `g_dynamic_handicap_exponent`  _( unregistered )_
 - `g_dynamic_handicap_max`  _( unregistered )_
@@ -1261,7 +1293,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_invasion_monster_count`  _( unregistered )_
 - `g_invasion_point_limit`  _( unregistered )_
 - `g_invasion_round_timelimit`  _( unregistered )_
-- `g_invasion_rounds`  _( unregistered )_
+- `g_invasion_rounds`
 - `g_invasion_spawn_delay`  _( unregistered )_
 - `g_invasion_spawnpoint_spawn_delay`  _( unregistered )_
 - `g_invasion_type`  _( unregistered )_
@@ -1298,10 +1330,10 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_keyhunt_team_spawns`  _( unregistered )_
 - `g_keyhunt_teams`  _( unregistered )_
 - `g_keyhunt_teams_override`  _( unregistered )_
-- `g_kick_teamkiller_bantime`  _( unregistered )_
+- `g_kick_teamkiller_bantime`
 - `g_kick_teamkiller_lower_limit`  _( unregistered )_
 - `g_kick_teamkiller_rate`  _( unregistered )_
-- `g_kick_teamkiller_severity`  _( unregistered )_
+- `g_kick_teamkiller_severity`
 - `g_leanplayer_acceleration`
 - `g_leanplayer_acceleration_fade`
 - `g_leanplayer_acceleration_max`
@@ -1339,7 +1371,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_lms_start_armor`  _( unregistered )_
 - `g_lms_start_health`  _( unregistered )_
 - `g_lms_weaponarena`  _( unregistered )_
-- `g_mapinfo_q3compat`  _( unregistered )_
+- `g_mapinfo_q3compat`  _( cross-boundary )_
 - `g_mapinfo_settemp_acl`
 - `g_maplist`  _( cross-boundary )_
 - `g_maplist_allow_frustrating`  _( unregistered )_
@@ -1676,7 +1708,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_playerclip_collisions`  _( unregistered )_
 - `g_playerstats_gamereport_ladder`  _( unregistered )_
 - `g_playerstats_gamereport_uri`
-- `g_playerstats_gametype`  _( unregistered )_
+- `g_playerstats_gametype`
 - `g_playerstats_playerbasic_uri`  _( unregistered )_
 - `g_powerups`
 - `g_powerups_drop`  _( unregistered )_
@@ -1699,7 +1731,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_race_qualifying`  _( unregistered )_
 - `g_race_qualifying_timelimit`  _( unregistered )_
 - `g_race_qualifying_timelimit_override`  _( unregistered )_
-- `g_race_respawn_delay`  _( unregistered )_
+- `g_race_respawn_delay`
 - `g_race_teams`  _( unregistered )_
 - `g_ragdolls`
 - `g_random_gravity`  _( unregistered )_
@@ -1810,7 +1842,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_start_ammo_rockets`  _( unregistered )_
 - `g_start_ammo_shells`  _( unregistered )_
 - `g_start_delay`
-- `g_start_items`  _( unregistered )_
+- `g_start_items`
 - `g_start_weapon_okhmg`  _( unregistered )_
 - `g_start_weapon_okrpc`  _( unregistered )_
 - `g_superspectate`  _( unregistered )_
@@ -2013,8 +2045,8 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `g_waypointsprite_text`  _( unregistered )_
 - `g_waypointsprite_timealphaexponent`  _( unregistered )_
 - `g_waypointsprite_uppercase`  _( unregistered )_
-- `g_weapon_overkill_hmg_weaponstart`  _( unregistered )_
-- `g_weapon_overkill_rpc_weaponstart`  _( unregistered )_
+- `g_weapon_overkill_hmg_weaponstart`
+- `g_weapon_overkill_rpc_weaponstart`
 - `g_weapon_stay`  _( cross-boundary )_
 - `g_weapon_throwable`  _( unregistered )_
 - `g_weaponarena`  _( unregistered, cross-boundary )_
@@ -2556,7 +2588,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `r_debug_frustum_probe`  _( cross-boundary )_
 - `r_deformvertexes`  _( unregistered )_
 - `r_depthfirst`  _( unregistered )_
-- `r_dlight_tier_split`  _( unregistered )_
+- `r_dlight_tier_split`
 - `r_draw2d`  _( unregistered )_
 - `r_drawdecals`  _( unregistered )_
 - `r_drawdecals_drawdistance`  _( unregistered )_
@@ -2735,7 +2767,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `r_pvs_cull_emitters`
 - `r_pvs_cull_entities`
 - `r_pvs_cull_entities_margin`
-- `r_pvs_frustum_cull`  _( unregistered )_
+- `r_pvs_frustum_cull`
 - `r_q1bsp_lightmap_updates_combine`  _( unregistered )_
 - `r_q1bsp_lightmap_updates_enabled`  _( unregistered )_
 - `r_q1bsp_lightmap_updates_hidden_surfaces`  _( unregistered )_
@@ -2797,7 +2829,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `r_shadow_deferred`  _( unregistered )_
 - `r_shadow_dlight_max`
 - `r_shadow_dlight_shadow_budget`
-- `r_shadow_dlight_unshaded`  _( unregistered )_
+- `r_shadow_dlight_unshaded`
 - `r_shadow_frontsidecasting`  _( unregistered )_
 - `r_shadow_gloss`  _( unregistered )_
 - `r_shadow_gloss2exponent`  _( unregistered )_
@@ -2993,7 +3025,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `r_world_cell_merge`
 - `r_world_cell_min`
 - `r_world_cell_size`
-- `r_world_megabatch`  _( unregistered )_
+- `r_world_megabatch`
 
 ### `menu` (84)
 
@@ -3484,7 +3516,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `_teams_available`  _( unregistered )_
 - `_termsofservice_accepted`  _( unregistered )_
 
-### `(bare / no prefix)` (84)
+### `(bare / no prefix)` (85)
 
 - `bgmvolume`
 - `capturelimit`  _( unregistered )_
@@ -3569,6 +3601,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `utf8_enable`
 - `v_deathtilt`  _( unregistered )_
 - `v_deathtiltangle`  _( unregistered )_
+- `v_flipped`
 - `volume`
 
 ### `cl` (697)
@@ -3612,11 +3645,11 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_bob`  _( unregistered )_
 - `cl_bob2`  _( unregistered )_
 - `cl_bob2cycle`  _( unregistered )_
-- `cl_bob2smooth`  _( unregistered )_
-- `cl_bob_limit`  _( unregistered )_
+- `cl_bob2smooth`
+- `cl_bob_limit`
 - `cl_bob_limit_heightcheck`  _( unregistered )_
 - `cl_bob_limit_heightcheck_dontcrosswatersurface`  _( unregistered )_
-- `cl_bob_velocity_limit`  _( unregistered )_
+- `cl_bob_velocity_limit`
 - `cl_bobcycle`  _( unregistered )_
 - `cl_bobfall`  _( unregistered )_
 - `cl_bobfallcycle`  _( unregistered )_
@@ -3627,7 +3660,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_bobmodel_side`  _( unregistered )_
 - `cl_bobmodel_speed`  _( unregistered )_
 - `cl_bobmodel_up`  _( unregistered )_
-- `cl_bobup`  _( unregistered )_
+- `cl_bobup`
 - `cl_buffs_autoreplace`  _( unregistered )_
 - `cl_camera_director`
 - `cl_camera_follow_firstperson`
@@ -3662,12 +3695,12 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_casings_ticrate`  _( unregistered )_
 - `cl_clippedspectating`  _( unregistered, cross-boundary )_
 - `cl_connect_spectate`
-- `cl_crosshair_trueaim_rate`  _( unregistered )_
+- `cl_crosshair_trueaim_rate`
 - `cl_csqc_generatemousemoveevents`  _( unregistered )_
 - `cl_curl`  _( unregistered )_
 - `cl_curl_enabled`
 - `cl_curl_maxdownloads`  _( unregistered )_
-- `cl_curl_maxspeed`  _( unregistered )_
+- `cl_curl_maxspeed`
 - `cl_curl_useragent`  _( unregistered )_
 - `cl_curl_useragent_append`  _( unregistered )_
 - `cl_damageeffect`  _( unregistered )_
@@ -3929,7 +3962,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_hitsound_max_pitch`  _( unregistered )_
 - `cl_hitsound_min_pitch`  _( unregistered )_
 - `cl_hitsound_nom_damage`  _( unregistered )_
-- `cl_idle_warmup`  _( unregistered )_
+- `cl_idle_warmup`
 - `cl_input_hints`  _( unregistered )_
 - `cl_interp_cushion`
 - `cl_iplog`  _( unregistered )_
@@ -3970,6 +4003,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_maxfps`  _( unregistered, cross-boundary )_
 - `cl_maxfps_alwayssleep`  _( unregistered )_
 - `cl_maxidlefps`  _( cross-boundary )_
+- `cl_menu_full_resolution`
 - `cl_menu_maxfps`
 - `cl_menu_stage_quality`
 - `cl_minfps`
@@ -4119,7 +4153,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_rimlight_teams`
 - `cl_rollangle`  _( unregistered )_
 - `cl_rollkillspeed`  _( unregistered )_
-- `cl_rollspeed`  _( unregistered )_
+- `cl_rollspeed`
 - `cl_serverextension_download`  _( unregistered )_
 - `cl_showblur`  _( unregistered )_
 - `cl_showdate`
@@ -4271,10 +4305,10 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `cl_zoomsensitivity`  _( cross-boundary )_
 - `cl_zoomspeed`  _( cross-boundary )_
 
-### `sv` (366)
+### `sv` (367)
 
 - `sv_accelerate`  _( unregistered, cross-boundary )_
-- `sv_adminnick`  _( unregistered )_
+- `sv_adminnick`
 - `sv_aim`  _( unregistered )_
 - `sv_airaccel_qw`  _( unregistered, cross-boundary )_
 - `sv_airaccel_qw_stretchfactor`  _( unregistered )_
@@ -4406,7 +4440,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `sv_gameplayfix_nogravityonground`  _( unregistered )_
 - `sv_gameplayfix_nosquashentities`  _( unregistered )_
 - `sv_gameplayfix_nostepmoveonsteepslopes`  _( unregistered )_
-- `sv_gameplayfix_nudgeoutofsolid`  _( unregistered )_
+- `sv_gameplayfix_nudgeoutofsolid`
 - `sv_gameplayfix_nudgeoutofsolid_separation`  _( unregistered )_
 - `sv_gameplayfix_q1bsptracelinereportstexture`  _( unregistered )_
 - `sv_gameplayfix_q2airaccelerate`  _( unregistered )_
@@ -4447,7 +4481,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `sv_logscores_filename`
 - `sv_mapchange_delay`
 - `sv_mapformat_is_quake2`  _( unregistered )_
-- `sv_mapformat_is_quake3`  _( unregistered )_
+- `sv_mapformat_is_quake3`
 - `sv_mapvote_again`
 - `sv_mapvote_pairs`
 - `sv_mapvote_random`
@@ -4498,12 +4532,13 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `sv_motd`
 - `sv_name_maxlength`
 - `sv_namechangetimer`  _( unregistered )_
-- `sv_nostep`  _( unregistered )_
+- `sv_nostep`
 - `sv_onlycsqcnetworking`  _( unregistered )_
 - `sv_overload_timedrop`
 - `sv_password`
 - `sv_player_softcollision`
 - `sv_player_softcollision_pushspeed`
+- `sv_player_softcollision_slowdown`
 - `sv_playerphysicsqc`  _( unregistered )_
 - `sv_predict_hits`
 - `sv_predict_kills`
@@ -4550,7 +4585,7 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `sv_sendentities_csqc_randomize_order`  _( unregistered )_
 - `sv_show_entnum`  _( unregistered )_
 - `sv_simple_items`  _( unregistered )_
-- `sv_slick_applygravity`  _( unregistered )_
+- `sv_slick_applygravity`
 - `sv_slickaccelerate`  _( unregistered )_
 - `sv_sound_land`  _( unregistered )_
 - `sv_sound_watersplash`  _( unregistered )_
@@ -4616,12 +4651,12 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `sv_vote_stop`
 - `sv_vote_timeout`
 - `sv_vote_wait`
-- `sv_wallclip`  _( unregistered )_
-- `sv_wallfriction`  _( unregistered )_
+- `sv_wallclip`
+- `sv_wallfriction`
 - `sv_warpzone_allow_selftarget`
-- `sv_warpzone_trace`  _( unregistered, cross-boundary )_
+- `sv_warpzone_trace`  _( cross-boundary )_
 - `sv_warsowbunny_accel`  _( unregistered )_
-- `sv_warsowbunny_airforwardaccel`  _( unregistered )_
+- `sv_warsowbunny_airforwardaccel`
 - `sv_warsowbunny_backtosideratio`  _( unregistered )_
 - `sv_warsowbunny_topspeed`  _( unregistered )_
 - `sv_warsowbunny_turnaccel`  _( unregistered )_
@@ -4648,8 +4683,8 @@ _Generated by `python tools/find-cvars.py` - 4477 distinct cvars._
 - `chase_dynamic_fov`
 - `chase_front`  _( unregistered )_
 - `chase_muzzle_indicator`
-- `chase_overhead`  _( unregistered )_
-- `chase_pitchangle`  _( unregistered )_
+- `chase_overhead`
+- `chase_pitchangle`
 - `chase_right`
 - `chase_shoulder`
 - `chase_smart_fade`

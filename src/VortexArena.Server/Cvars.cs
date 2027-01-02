@@ -21,7 +21,7 @@ public readonly struct CvarDef
     /// <summary>Engine cvar flags (QC the <c>set</c> vs <c>seta</c> archive/notify distinction).</summary>
     public readonly CvarFlags Flags;
 
-    /// <summary>One-line description (QC the trailing config comment); diagnostics only.</summary>
+    /// <summary>Console help when the shipped config and engine help table have no description.</summary>
     public readonly string Description;
 
     public CvarDef(string name, string defaultValue, CvarFlags flags = CvarFlags.None, string description = "")
@@ -92,7 +92,19 @@ public static class Cvars
         new("sv_step_upspeed_scale", "1", "step-up upward-velocity multiplier (1 = vanilla launch, 0 = step up without launching)"),
         new("sv_step_upspeed_max", "-1", "step-up upward-velocity hard cap in u/s (-1 = disabled/uncapped)"),
         new("sv_uphill_recovery", "0", "fraction of lost uphill speed recovered along a walkable ramp on landing (0 = stock, 1 = carry horizontal approach speed along the ramp)"),
+        new("sv_jump_stepheight", "0", "maximum step during a recent jump (0 = normal steps only)"),
+        new("sv_ledge_climb_height", "0", "maximum ledge pull-up height above feet after a jump (0 = off, max 72)"),
         new("sv_ramp_boost_max", "0", "soft limit on extra upward speed from a ramp jump or crest in units/s (0 = off, 200 leaves the first 150 unchanged)"),
+
+        // Replicated movement cvars absent from physicsX.cfg — registered with their exact MovementParameters.Defaults
+        // fallbacks so server/client consoles can inspect, complete, and reset them without altering stock physics.
+        // The three inactive controls and sv_slick_applygravity are explicitly labeled so tuning advice is never misleading.
+        new("sv_gameplayfix_nudgeoutofsolid", "1", "attempt to free a player or entity stuck inside solid geometry (1 = on, 0 = off)"),
+        new("sv_warsowbunny_airforwardaccel", "1.00001", "forward air acceleration factor when Warsow-style air movement is enabled (sv_warsowbunny_turnaccel != 0)"),
+        new("sv_wallfriction", "1", "currently has no effect in Vortex Arena movement (kept at 1 for upstream compatibility)"),
+        new("sv_wallclip", "0", "currently has no effect in Vortex Arena movement (replicated for compatibility; 0 = off)"),
+        new("sv_nostep", "0", "currently has no effect in Vortex Arena movement (replicated for compatibility; 0 = off)"),
+        new("sv_slick_applygravity", "0", "currently has no effect in Vortex Arena player physics (replicated for compatibility; slick gravity stays off)"),
 
         // Global time scale (Darkplaces host_timescale / Xonotic slowmo): the real->sim time mapping for the WHOLE
         // simulation. <1 = slow motion, >1 = fast, 1 = real time, 0 = paused. ServerNet.StepWorld feeds it to
@@ -123,11 +135,25 @@ public static class Cvars
         // correct without this entry (Warpzone.cs reads it via Api.Cvars.GetFloat, which returns 0 when unset), but
         // registering it makes it visible to cvarlist/the menu and lets the listen-server `set` bridge apply changes.
         new("sv_warpzone_allow_selftarget", "0", "1 = a warpzone may target itself (default 0: never self-link)"),
+        new("sv_warpzone_trace", "0", "log warpzone portal crossing and render-gate diagnostics (0 = off, 1 = on)"),
 
         // ---- match flow / limits (mapinfo + xonotic-server.cfg) ----
         new("timelimit", "20", Notify, "match time limit in minutes (0 = none)"),
         new("fraglimit", "0", Notify, "score limit (0 = none)"),
+        new("g_dmlimit", "", "deathmatch frag limit override (empty = inherit fraglimit, 0 = unlimited)"),
+        new("g_duellimit", "", "duel frag limit override (empty = inherit fraglimit, 0 = unlimited)"),
         new("leadlimit", "0", Notify, "lead margin to win (0 = none)"),
+        new("g_invasion_rounds", "15", "number of rounds in Invasion mode before the match ends"),
+        new("g_race_respawn_delay", "0", "delay in seconds before respawning in Race mode (0 = immediate)"),
+        new("g_kick_teamkiller_severity", "0", "action when g_kick_teamkiller_rate is exceeded (0 = force spectate/play-ban, 1 = kick, 2 = IP ban)"),
+        new("g_kick_teamkiller_bantime", "0", "IP ban duration in seconds for teamkillers when g_kick_teamkiller_severity is 2"),
+        new("g_start_items", "0", "starting item flags bitfield granted on player spawn (0 = mode default)"),
+        new("g_balance_blaster_primary_ammo", "0", "ammo cost for the Vaporizer secondary blaster shot (0 = free)"),
+        new("g_debug_items_start_unavailable", "", "debug filter marking matching permanent pickups unavailable at spawn (substring or \"all\", empty = off)"),
+        new("g_weapon_overkill_rpc_weaponstart", "0", "grant the Overkill Rocket Propelled Chainsaw on spawn when Overkill is enabled (0 = off, 1 = on)"),
+        new("g_weapon_overkill_hmg_weaponstart", "0", "grant the Overkill Heavy Machine Gun on spawn when Overkill is enabled (0 = off, 1 = on)"),
+        new("g_mapinfo_q3compat", "1", "Q3 .arena/.defi fallback when no .mapinfo exists (0 = entities only, 1 = read directly, 2 = generate with entities, 3 = generate from arena/defi only)"),
+        new("sv_mapformat_is_quake3", "1", "treat the loaded map as Quake 3 BSP format for legacy item remaps (1 = Quake 3, 0 = Quake 1/other)"),
         // overtime / sudden death (xonotic-server.cfg:273-275; gametypes-server.cfg leadlimit_and_fraglimit).
         // Read by OverTimeManager (QC world.qc InitiateSuddenDeath / InitiateOvertime / WinningCondition_Scores):
         // a tied timed match adds normal overtimes (up to timelimit_overtimes) then enters suddendeath.
@@ -479,12 +505,15 @@ public static class Cvars
         // ---- soft player collision (Vortex port extension) ----
         // Players slip through each other's movement hulls while the server gently slides overlapping hulls apart.
         new("sv_player_softcollision", "1", "soft player-vs-player collision (1 = pass-through with gentle push-apart, 0 = hard blocking)"),
-        new("sv_player_softcollision_pushspeed", "250", "total horizontal separation speed in qu/s when overlapping players are pushed apart (0 = pure pass-through)"),
+        new("sv_player_softcollision_pushspeed", "250", "horizontal separation speed shared by overlapping players in units per second (0 = pass through without a push, does not change velocity)"),
+        new("sv_player_softcollision_slowdown", "0", "fraction of horizontal speed above running pace trimmed once per direct pass through another player when soft collision is on (0 = off, 0.1 = trim 10%, scaled down for glancing passes)"),
 
         // ---- server identity / admin (xonotic-server.cfg) ----
         new("sv_dedicated", "0", CvarFlags.ReadOnly),
         new("sv_spectate", "1"),
         new("hostname", "Vortex Arena Server", Save),
+        new("sv_adminnick", "", "nickname shown for server admin messages (empty = SERVER ADMIN)"),
+        new("g_playerstats_gametype", "", "override gametype name reported to player stats (empty = current mode)"),
         new("g_maplist", "", Save, "the map rotation"),
         // QC server/client.qh:53 / xonotic-server.cfg:5: max player name length (not counting color codes)
         // enforced by PlayerFrame; a longer name is truncated and the player warned. 0 = no limit.
@@ -571,7 +600,7 @@ public static class Cvars
         new("sv_vote_call", "1", "allow players to call votes"),
         new("sv_vote_change", "1", "allow changing a vote after casting"),
         new("sv_vote_commands", "restart fraglimit gotomap nextmap endmatch reducematchtime extendmatchtime allready resetmatch kick cointoss movetoauto shuffleteams rebalanceplayer bots nobots votemode", "votable command whitelist"),
-        new("sv_vote_command_restriction_votemode", "1;;", "votemode takes a mode and maybe a map"),
+        new("sv_vote_command_restriction_votemode", $"1;{VortexArena.Common.Config.ConfigLoader.VoteIsGraph};{VortexArena.Common.Config.ConfigLoader.VoteIsGraph}", "votemode takes a mode and maybe a map"),
         new("sv_vote_menu", "1", "1 = offer players the vote menu, made from sv_vote_commands and sv_vote_menu_file; 0 = no menu, the vote command still works"),
         new("sv_vote_menu_file", "vote_menu.json", "file in the server's own folder with extra sections and votes for the menu; no such file = the built-in menu"),
         new("sv_vote_menu_title", "", "heading of the vote menu ('' = the server's name)"),
@@ -859,8 +888,15 @@ public static class Cvars
     {
         if (Api.Services is null)
             return;
+        RegisterDefaultsInto(Api.Cvars);
+    }
+
+    /// <summary>Register every entry of <see cref="Defaults"/> plus <c>g_vortexversion</c> into an explicit
+    /// <see cref="ICvarService"/> (thread-safe when <paramref name="cvars"/> is thread-local).</summary>
+    public static void RegisterDefaultsInto(ICvarService cvars)
+    {
         foreach (CvarDef d in Defaults)
-            Api.Cvars.Register(d.Name, d.DefaultValue, d.Flags);
+            cvars.Register(d.Name, d.DefaultValue, d.Flags, d.Description);
 
         // g_vortexversion: this build's version string, the counterpart of upstream's g_xonoticversion.
         //
@@ -872,15 +908,6 @@ public static class Cvars
         // is also simply absent here — it is set only in xonotic-common.cfg, which the port's boot chain
         // does not exec, so `$g_xonoticversion` expanded to nothing and took the default hostname's version
         // with it.)
-        Api.Cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
-    }
-
-    /// <summary>Register every entry of <see cref="Defaults"/> plus <c>g_vortexversion</c> into an explicit
-    /// <see cref="ICvarService"/> (thread-safe when <paramref name="cvars"/> is thread-local).</summary>
-    public static void RegisterDefaultsInto(ICvarService cvars)
-    {
-        foreach (CvarDef d in Defaults)
-            cvars.Register(d.Name, d.DefaultValue, d.Flags);
         cvars.Register("g_vortexversion", VortexArena.Common.BuildInfo.Version);
     }
 

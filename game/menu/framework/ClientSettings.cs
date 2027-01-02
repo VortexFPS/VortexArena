@@ -81,6 +81,8 @@ public static class ClientSettings
         c.Register("chase_aim_converge", "1", save, "in third person, shots go to the point under the crosshair in the middle of the screen; 0 moves the crosshair to where the shot goes instead, as in Xonotic");
         c.Register("chase_muzzle_indicator", "1", save, "in third person, move the crosshair to where a wall you can see past would stop your shot (needs chase_aim_converge)");
         c.Register("chase_smart_fade", "1", save, "in third person, fade your character to crosshair_chase_playeralpha when a wall pushes the camera against it");
+        c.Register("chase_overhead", "0", save, "third-person overhead camera mode (0 = off, 1 = look down from above)");
+        c.Register("chase_pitchangle", "55", save, "camera pitch angle in degrees when chase_overhead is enabled");
         c.Register("r_drawexteriormodel", "0", save, "your own body in first person: 0 is not there, 1 throws a shadow, 2 is drawn in full (it will cover part of the view)");
     }
 
@@ -360,6 +362,14 @@ public static class ClientSettings
         c.Register("r_pvs_cull", "1");
         c.Register("r_bsp_pvs_index", "1", CvarFlags.None,
             "consolidate opaque world surfaces per material/megabatch and stream per-leaf PVS + frustum-culled front-to-back index buffers (0 = legacy 1024-unit cell grid; takes effect at next map load)");
+        c.Register("r_world_megabatch", "1", CvarFlags.None,
+            "combine compatible atlas-lightmapped world materials into Texture2DArray mega-batches (0 = off, 1 = on; takes effect at next map load)");
+        c.Register("r_pvs_frustum_cull", "", CvarFlags.None,
+            "per-frame CPU frustum culling on PVS world index buffers (empty = automatic: on for software GPUs, off for hardware GPUs; 0 = off, 1 = on)");
+        c.Register("r_dlight_tier_split", "", CvarFlags.None,
+            "split zero-dlight and packed-dlight world shaders at runtime (empty = automatic: on for software GPUs, off for hardware GPUs; 0 = off, 1 = on)");
+        c.Register("r_shadow_dlight_unshaded", "1", CvarFlags.None,
+            "allow the unshaded packed-light fast path for world and model dynamic lights (0 = force standard lit path, 1 = allow fast path)");
         c.Register("r_hud_cache", "-1", CvarFlags.None,
             "cache unchanged 2D HUD panels/layers in a dirty-driven transparent SubViewport (-1 = auto: software GPUs only, 0 = off, 1 = force on)");
         // (§12.8 A/B) Godot-native occlusion culling — orthogonal to r_pvs_cull, OFF by default (PVS is the
@@ -440,6 +450,23 @@ public static class ClientSettings
             "base URL of the Conductor master server the server browser fetches from (empty = classic dpmaster UDP fallback)");
         c.Register("cl_curl_enabled", "1", save,
             "automatically download missing map .pk3 packages over HTTPS when joining a server (0 = disabled)");
+        c.Register("cl_curl_maxspeed", "0", save,
+            "maximum map download speed in KB/s (0 = unlimited)");
+        // View bobbing, strafe roll, and crosshair trueaim rate (DarkPlaces engine defaults + Vortex trueaim throttle).
+        c.Register("cl_bob2smooth", "0.05", save,
+            "how fast view bobbing settles back after leaving the ground");
+        c.Register("cl_bob_limit", "7", save,
+            "maximum view bobbing distance from view offset in game units");
+        c.Register("cl_bob_velocity_limit", "400", save,
+            "maximum horizontal speed used to drive view bobbing");
+        c.Register("cl_bobup", "0.5", save,
+            "fraction of the bob cycle spent rising versus falling");
+        c.Register("cl_rollspeed", "200", save,
+            "horizontal strafe speed at which view roll reaches cl_rollangle");
+        c.Register("cl_crosshair_trueaim_rate", "30", CvarFlags.None,
+            "trueaim crosshair trace refresh rate in Hz (default 30; 0 = trace every frame)");
+        c.Register("cl_idle_warmup", "1", CvarFlags.None,
+            "warm remaining sounds and player models on a background thread during a match (0 = disabled)");
         // The bookmarked servers, as a space-separated list of addresses / public-key fingerprints. A cvar in
         // Base too (commands.cfg's addfav/delfav aliases append to and remove from exactly this one), which is
         // why the browser keeps its favourites here rather than in a file of its own. Archived, so a bookmark

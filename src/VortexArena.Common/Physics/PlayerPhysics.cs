@@ -33,7 +33,7 @@ namespace VortexArena.Common.Physics;
 /// single-precision throughout, matching the QC. The gravity half-step
 /// (<c>GAMEPLAYFIX_GRAVITYUNAFFECTEDBYTICRATE</c>) is ON, as in Xonotic.
 /// </summary>
-public sealed class PlayerPhysics : IPlayerPhysics
+public sealed partial class PlayerPhysics : IPlayerPhysics
 {
     // --- engine gameplayfix constants matching the stock Xonotic config ---------------------------
     private const bool GravityUnaffectedByTicrate = true;
@@ -195,6 +195,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // positions without replaying movement input or extrapolating the death camera.
         if (player.DeadState != DeadFlag.No)
         {
+            player.Ledge = default;
             player.Velocity = Vector3.Zero;
             return;
         }
@@ -463,6 +464,12 @@ public sealed class PlayerPhysics : IPlayerPhysics
         // ----- determine onground -----
         bool onground = DetermineOnGround(player, mp);
 
+        // A landing, movement override or change of medium ends the jump window.
+        if (onground || customStep || frozen || jetpackActive || player.WaterLevel != 0
+            || player.LadderEntity is not null || player.MoveType != MoveType.Walk
+            || onConveyor || player is Player { IsObserver: true } || (player.Flags & EntFlags.WaterJump) != 0)
+            player.Ledge = default;
+
         // ===== branch selection (QC sys_phys_update) =====
         if (customStep)
         {
@@ -485,6 +492,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         }
         else if (MutatorHooks.PMPhysics.Count > 0 && CallPmPhysics(player, maxspeedMod, dt))
         {
+            player.Ledge = default;
             // PM_Physics mutator hook (QC physics.qc:108 `else if (MUTATOR_CALLHOOK(PM_Physics, this,
             // maxspeed_mod, dt)) { /* handled */ }`). A true return means a mutator (bugrigs, vehicle drive
             // physics, ...) FULLY REPLACED the move — the whole branch chain below is skipped (QC's empty
@@ -495,6 +503,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         else if (player.MoveType is MoveType.Noclip or MoveType.Fly or MoveType.FlyWorldOnly
                  || (MutatorHooks.IsFlying.Count > 0 && CallIsFlying(player)))
         {
+            player.Ledge = default;
             // free flight: PM_Accelerate with air friction, no ground. The IsFlying hook (QC physics.qc:113,
             // the last `||` term) FORCES this branch even on a walking player (e.g. a mutator that grants
             // temporary flight). Count>0 gate keeps it inert by default.
@@ -523,6 +532,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
             RestoreConveyor();
             Integrate(player, mp, dt, viewAngles, zones, input.Predicted, applyGravity: false, noCollide: false);
         }
+        else if (player.Ledge.Climbing && AdvanceClimb(player, mp, viewAngles, move, dt))
+        {
+            // The full hull followed the pull-up path. Keep normal post-move bookkeeping.
+        }
         else if (onground && (!player.OnSlick || !SlickApplyGravity))
         {
             GroundBranch(player, mp, dt, viewAngles, move, input.Predicted);
@@ -535,7 +548,11 @@ public sealed class PlayerPhysics : IPlayerPhysics
             RestoreConveyor();
             WalkMove(player, mp, dt, applyGravity: true, viewAngles, zones, input.Predicted,
                 uphillRecovery: !onground && player.WaterLevel == 0 ? mp.UphillRecovery : 0f,
-                rampExitSpeed: rampExitSpeed);
+                rampExitSpeed: rampExitSpeed, jumpMove: move);
+            if (player.OnGround || player.Ledge.JumpTime > 0f && player.Ledge.JumpTime <= dt)
+                player.Ledge = default;
+            else if (player.Ledge.JumpTime > 0f)
+                player.Ledge.JumpTime -= dt;
         }
 
         // ----- end-of-tick bookkeeping (QC sys_phys_postupdate) -----
@@ -1357,6 +1374,10 @@ public sealed class PlayerPhysics : IPlayerPhysics
             SoundSystem.PlayPlayerSound(player, "jump", Sounds.ModelSoundsFile(player.Model, (int)player.Skin),
                 SoundLevels.VolBase, SoundLevels.AttenNorm);
 
+        if (player.OnGround && !doublejump && !input.ButtonJetpack && mp.StepHeight > 0f
+            && (mp.JumpStepHeight > mp.StepHeight || mp.LedgeClimbHeight > mp.StepHeight))
+            player.Ledge = new LedgeMotion { JumpTime = 0.65f };
+
         player.Flags &= ~EntFlags.OnGround;     // UNSET_ONGROUND
         player.OnSlick = false;                 // UNSET_ONSLICK
         player.GroundEntity = null;
@@ -1632,7 +1653,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     //  WalkMove / FlyMove — SV_WalkMove + SV_FlyMove slide-and-step (movetypes.qc / walk.qc)
     // ===============================================================================================
     private void WalkMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, Vector3 viewAngles, WarpzoneManager? zones, bool predicted,
-        float uphillRecovery = 0f, float rampExitSpeed = 0f)
+        float uphillRecovery = 0f, float rampExitSpeed = 0f, Vector3 jumpMove = default)
     {
         bool oldOnGround = (player.Flags & EntFlags.OnGround) != 0;
         Vector3 startOrigin = player.Origin;
@@ -1640,8 +1661,13 @@ public sealed class PlayerPhysics : IPlayerPhysics
 
         // Primary slide (with immediate stair-stepping when stepmultipletimes is on). steppedUp latches if the
         // in-loop stair-step actually lifted the hull over an obstacle this tick (for the step-up velocity clamp).
-        int clip = FlyMove(player, mp, dt, applyGravity, StepMultipleTimes ? mp.StepHeight : 0f, out Vector3 stepNormal, out bool steppedUp, zones, predicted, uphillRecovery);
-        if ((clip & 8) != 0) return;
+        Vector3 approach = default;
+        if (player.Ledge.JumpTime > 0f && mp.LedgeClimbHeight > mp.StepHeight)
+            approach = ClimbInput(viewAngles, jumpMove, mp);
+        int clip = FlyMove(player, mp, dt, applyGravity, StepMultipleTimes ? mp.StepHeight : 0f,
+            out Vector3 stepNormal, out bool steppedUp, zones, predicted, uphillRecovery, approach);
+        if ((clip & 8) != 0) { player.Ledge = default; return; }
+        if (player.Ledge.Climbing) return;
         // Grounded motion can pass over a floor portal without any downward sweep.
         if (zones is not null && player.OnGround && player.Velocity.Z <= 0f
             && zones.CrossGunPortal(player, Vector3.UnitZ, predicted, Api.Trace)) return;
@@ -1866,7 +1892,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
     /// </summary>
     private int FlyMove(Entity player, in MovementParameters mp, float dt, bool applyGravity, float stepheight,
         out Vector3 stepNormal, out bool steppedUp, WarpzoneManager? zones = null, bool predicted = false,
-        float uphillRecovery = 0f)
+        float uphillRecovery = 0f, Vector3 approach = default)
     {
         stepNormal = Vector3.Zero;
         steppedUp = false; // latches when the in-loop stair-step lifts the hull over an obstacle (for the up-speed clamp)
@@ -1897,6 +1923,7 @@ public sealed class PlayerPhysics : IPlayerPhysics
         Vector3 originalVelocity = player.Velocity;
         Vector3 primalVelocity = player.Velocity;
         Vector3 slideOffset = Vector3.Zero;
+        Vector3 steppedFloor = default;
 
         for (int bump = 0; bump < MaxClipPlanes; ++bump)
         {
@@ -1967,11 +1994,24 @@ public sealed class PlayerPhysics : IPlayerPhysics
             {
                 // immediate stair-step: up, forward, back down
                 Vector3 org = player.Origin;
+                bool jumpLip = player.Ledge.JumpTime > 0f && bump == 0
+                    && trace.Ent is null && !trace.StartSolid && !player.OnGround;
+                float reach = jumpLip ? MathF.Max(stepheight, mp.JumpStepHeight) : stepheight;
                 Vector3 steppush = new(0f, 0f, stepheight);
                 push = player.Velocity * timeLeft;
 
-                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out _)) { blockedflag |= 8; break; }
+                if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out TraceResult up)) { blockedflag |= 8; break; }
                 if (!PushEntity(player, push, mp.PlayerSoftCollision, predicted, out TraceResult fwd)) { blockedflag |= 8; break; }
+                // Keep the original sweep (including its rounding and contacts) on
+                // ordinary stairs. Extend only a clean, fully blocked world step.
+                if (reach > stepheight && up.Fraction == 1f && !up.StartSolid
+                    && fwd.Fraction == 0f && !fwd.StartSolid && fwd.Ent is null && fwd.PlaneNormal.Z == 0f)
+                {
+                    Vector3 extra = Vector3.UnitZ * (reach - stepheight);
+                    if (!PushEntity(player, extra, mp.PlayerSoftCollision, predicted, out up)
+                        || !PushEntity(player, push, mp.PlayerSoftCollision, predicted, out fwd))
+                    { blockedflag |= 8; break; }
+                }
                 float trace2Fraction = fwd.Fraction;
                 steppush = new Vector3(0f, 0f, org.Z - player.Origin.Z);
                 if (!PushEntity(player, steppush, mp.PlayerSoftCollision, predicted, out TraceResult down)) { blockedflag |= 8; break; }
@@ -1990,6 +2030,17 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 {
                     timeLeft *= 1f - trace2Fraction;
                     numplanes = 0;
+                    // Only the immediately following contact with this same walkable world
+                    // surface may receive recovery. Never carry it across a crease or mover.
+                    float lift = player.Origin.Z - org.Z;
+                    if (bump == 0 && lift > 0.03125f && trace.Ent is null && !trace.StartSolid
+                        && up.Fraction == 1f && !up.StartSolid && !fwd.StartSolid && fwd.Ent is null
+                        && down.Fraction < 1f && down.Ent is null && !down.StartSolid
+                        && down.PlaneNormal.Z > OnGroundNormalZ
+                        && (down.DpHitQ3SurfaceFlags & Q3SurfaceFlagSlick) == 0)
+                        steppedFloor = down.PlaneNormal;
+                    if (lift > stepheight + 0.03125f)
+                        player.Ledge = default;
                     steppedUp = true; // a stair-step over an obstacle was accepted this tick
                     continue;
                 }
@@ -2002,6 +2053,9 @@ public sealed class PlayerPhysics : IPlayerPhysics
                     // (as this port did) skipped the step-down whenever the tick touched a wall, so running along a
                     // wall off a ledge went airborne where Base stays on the ground (golden: wall_scrape_stepdown).
                     player.Origin = org;
+                    if (jumpLip && !landedOnSteep && trace2Fraction == 0f && fwd.Ent is null
+                        && TryGrab(player, mp, reach, -myPlaneNormal, approach))
+                        return blockedflag;
                 }
             }
             else
@@ -2063,9 +2117,9 @@ public sealed class PlayerPhysics : IPlayerPhysics
                 break;
             }
 
-            // Only the first clean world impact of a normal airborne move. Never reapply on a
-            // crease, stair retry, portal exit, mover, or slick. Subsequent sweeps still clip normally.
-            if (uphillRecovery > 0f && bump == 0 && myPlaneNormal.Z > OnGroundNormalZ
+            // A clean step may precede the first real landing in the same tick.
+            if (uphillRecovery > 0f && (bump == 0 || (bump == 1 && steppedFloor == myPlaneNormal))
+                && myPlaneNormal.Z > OnGroundNormalZ
                 && trace.Ent is null && !trace.StartSolid && (trace.DpHitQ3SurfaceFlags & Q3SurfaceFlagSlick) == 0)
             {
                 Vector3 stock = player.Velocity;

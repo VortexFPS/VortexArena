@@ -235,7 +235,7 @@ public static class MenuState
                 // `set name value "help text"`. The shipped tree writes ~3000 of them and they were being
                 // discarded, which is why `search` could only ever match cvar NAMES.
                 _interp = ConfigLoader.Load(_cvars, reader, name => _cvars.MarkArchived(name),
-                    (name, desc) => _cvars.SetDescription(name, desc),
+                    (name, desc) => _cvars.SetDescription(name, desc, overwrite: true),
                     "commands.cfg", "xonotic-client.cfg", "xonotic-server.cfg", "notifications.cfg",
                     ConfigLoader.VortexCommonEntry);
                 VortexArena.Common.Diagnostics.Log.Info($"[MenuState] config: {_interp.CvarsAssigned} cvars from {_interp.FilesExecuted} cfg files " +

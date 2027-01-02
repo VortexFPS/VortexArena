@@ -1337,9 +1337,10 @@ public partial class LegacyGame : Node
     public void ConsoleCommand(string line)
     {
         if (_session is null || string.IsNullOrWhiteSpace(line) || line.Length > 2048) return;
-        // The chat line (keys.c Key_Message: "say %s" / "say_team %s" straight to the server) and a typed
-        // "say ...": the words are the player's, not console text. Through the buffer a ";" ended the message
-        // and ran the rest as a command (";)" is common in chat), "//" cut it off, a "$" was a cvar.
+        // The chat line (keys.c Key_Message: "say %s" / "say_team %s" straight to the server, and commandmode
+        // "tell ..." via Cmd_ExecuteString rather than Cbuf_AddText so semicolons in args survive): the words are
+        // the player's, not console text. Through the buffer a ";" ended the message and ran the rest as a command
+        // (";)" is common in chat), "//" cut it off, a "$" was a cvar.
         if (IsChatLine(line))
         {
             SendToServer(line.Trim());
@@ -1361,7 +1362,9 @@ public partial class LegacyGame : Node
     private static bool IsChatLine(string line)
     {
         ReadOnlySpan<char> text = line.AsSpan().TrimStart();
-        return (text.StartsWith("say ", StringComparison.OrdinalIgnoreCase) || text.StartsWith("say_team ", StringComparison.OrdinalIgnoreCase))
+        return (text.StartsWith("say ", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("say_team ", StringComparison.OrdinalIgnoreCase)
+                || text.StartsWith("tell ", StringComparison.OrdinalIgnoreCase))
             && text.IndexOfAny('\n', '\r') < 0;
     }
 

@@ -93,6 +93,17 @@ public class ConfigInterpreterTests
         Assert.Equal("one; two; three", cvars.GetString("msg")); // the ; inside quotes is data, not a separator
     }
 
+    [Fact]
+    public void Unquoted_DoubleSlash_MidToken_IsNot_A_Comment()
+    {
+        // DP Cbuf_ParseText (cmd.c:232) only starts a // comment at command start or after whitespace,
+        // so unquoted URLs like https://example.com are preserved.
+        var cvars = new CvarService();
+        New(cvars).ExecuteScript("set url https://example.com/path // trailing comment");
+
+        Assert.Equal("https://example.com/path", cvars.GetString("url"));
+    }
+
     [Theory]
     [InlineData("\n")]
     [InlineData("\r")]

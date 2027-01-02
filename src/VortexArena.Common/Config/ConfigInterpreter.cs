@@ -742,7 +742,10 @@ public sealed class ConfigInterpreter
             }
 
             // not in quotes
-            if (c == '/' && i + 1 < n && text[i + 1] == '/')
+            // Match DP Cbuf_ParseText (cmd.c:232): only start a // line comment at start of command or after
+            // whitespace so URLs like `https://example.com` are not truncated at `//`.
+            if (c == '/' && i + 1 < n && text[i + 1] == '/'
+                && (sb.Length == 0 || char.IsWhiteSpace(sb[^1])))
             {
                 while (i < n && text[i] is not ('\r' or '\n'))
                     i++;

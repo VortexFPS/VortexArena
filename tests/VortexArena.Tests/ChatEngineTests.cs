@@ -570,4 +570,88 @@ public class ChatEngineTests
         Assert.True(Received(inbox, blue) > 0);                      // the tell itself was still delivered
         Assert.True(Received(inbox, red2) > 0);
     }
+
+    // ============================================================================== semicolon parity with Xonotic
+
+    [Fact]
+    public void DirectChatCommands_PreserveSemicolons_LikeXonoticMessageModeAndCommandMode()
+    {
+        // Xonotic keys.c Key_Message bypasses Cbuf_ParseText for messagemode/messagemode2 (CL_ForwardToServer)
+        // and commandmode (Cmd_ExecuteString), so semicolons in chat messages are never cut off.
+        var world = NewWorld("tdm");
+        Player alice = AddPlayer(world, "Alice", Teams.Red);
+        Player teammate = AddPlayer(world, "Cara", Teams.Red);
+        Player bob = AddPlayer(world, "Bob", Teams.Blue);
+        var inbox = CaptureDelivery(world);
+
+        world.Commands.Execute("say hello; world ;)", isServerConsole: false, caller: alice);
+        world.Commands.Execute("say_team watch mid; need help", isServerConsole: false, caller: alice);
+        world.Commands.Execute("tell Bob hi; bye", isServerConsole: false, caller: alice);
+
+        Assert.Contains(inbox[bob], line => line.Contains("hello; world ;)"));
+        Assert.Contains(inbox[teammate], line => line.Contains("watch mid; need help"));
+        Assert.Contains(inbox[bob], line => line.Contains("hi; bye"));
+    }
+
+    [Fact]
+    public void DeveloperConsole_SplitsUnquotedSemicolonInSay_AndKeepsQuotedSemicolon()
+    {
+        // Xonotic keys.c Key_Console runs Cbuf_InsertText -> Cbuf_ParseText, which splits on unquoted `;`
+        // (so `say hello; world` broadcasts `hello` and executes `world`), while quotes keep `;` literal.
+        var world = NewWorld("dm");
+        Player alice = AddPlayer(world, "Alice");
+        var inbox = CaptureDelivery(world);
+        var cvars = new CvarService();
+        var interp = new ConfigInterpreter(cvars, _ => null);
+        var consoleOutput = new List<string>();
+        _ = new ConsoleCommands(interp, cvars, consoleOutput.Add,
+            localRouter: line => world.Commands.Execute(line, isServerConsole: true, caller: alice).Output);
+
+        interp.ExecuteLine("say hello; world");
+
+        Assert.Single(inbox[alice]);
+        Assert.Contains("hello", inbox[alice][0]);
+        Assert.DoesNotContain("world", inbox[alice][0]);
+        Assert.Contains(consoleOutput, line => line.Contains("Unknown command \"world\""));
+
+        inbox[alice].Clear();
+        consoleOutput.Clear();
+
+        interp.ExecuteLine("say \"hello; world\"");
+
+        Assert.Single(inbox[alice]);
+        Assert.Contains("hello; world", inbox[alice][0]);
+        Assert.Empty(consoleOutput);
+    }
+
+    [Fact]
+    public void DedicatedServerConsoleLine_SplitsUnquotedSemicolon_AndKeepsQuotedSemicolonAndUrls()
+    {
+        // Xonotic cmd.c Cbuf_Frame_Input runs stdin through Cbuf_InsertText -> Cbuf_ParseText, splitting
+        // unquoted `;` into separate commands while keeping quoted `;` intact.
+        var world = NewWorld("dm");
+        Player alice = AddPlayer(world, "Alice");
+        var inbox = CaptureDelivery(world);
+        var broadcasts = new List<string>();
+        world.Commands.ChatHandler = (_, msg, _) => broadcasts.Add(msg);
+
+        string unquotedOut = world.Commands.ExecuteConsoleLine("say hello; world");
+        Assert.Single(inbox[alice]);
+        Assert.Contains("hello", inbox[alice][0]);
+        Assert.DoesNotContain("world", inbox[alice][0]);
+        Assert.Contains("Unknown command \"world\"", unquotedOut);
+
+        inbox[alice].Clear();
+        string chainedOut = world.Commands.ExecuteConsoleLine("say \"hello; world\"; set fraglimit 17");
+        Assert.Equal("", chainedOut);
+        Assert.Single(inbox[alice]);
+        Assert.Contains("hello; world", inbox[alice][0]);
+        Assert.Equal(17f, Cvars.Float("fraglimit"));
+
+        inbox[alice].Clear();
+        string urlOut = world.Commands.ExecuteConsoleLine("say https://example.com/a");
+        Assert.Equal("", urlOut);
+        Assert.Single(inbox[alice]);
+        Assert.Contains("https://example.com/a", inbox[alice][0]);
+    }
 }

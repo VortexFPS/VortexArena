@@ -2664,13 +2664,13 @@ public sealed partial class NetGame : Node3D
         {
             threaded.RunOnSimThread(() =>
             {
-                string outp = cmds.Execute(line, isServerConsole: true, caller: LocalServerPlayer).Output;
+                string outp = cmds.ExecuteConsoleLine(line, caller: LocalServerPlayer);
                 if (!string.IsNullOrEmpty(outp)) GD.Print(outp.TrimEnd('\n'));
             });
         }
         else
         {
-            string outp = cmds.Execute(line, isServerConsole: true, caller: LocalServerPlayer).Output;
+            string outp = cmds.ExecuteConsoleLine(line, caller: LocalServerPlayer);
             if (!string.IsNullOrEmpty(outp)) GD.Print(outp.TrimEnd('\n'));
         }
     }
